@@ -357,10 +357,12 @@ def _enqueue(sid: str, item: dict, *, reset_cron: bool = False) -> bool:
             m.pop("jarvis_archived", None)    # archived by Jarvis once its work was done: followed up
         busy = m.get("state") == "running" and store.runner_alive(sid, m)
         held = not busy and _handoff_held(m)     # runner._handoff puts the seed first and starts it
+        # a runner keeping its Claude after the last turn (runner._wait_warm) takes the message from the queue
+        warm = not busy and not held and (_num(m.get("warm_until")) or 0) > time.time() and store.runner_alive(sid, m)
         if not busy and not held:                # pid=None: a dead runner's pid is never signalled (it may be reused)
             m.update(state="running", spawned_at=time.time(), error=None, pid=None)
         busy = busy or held
-    if not busy:
+    if not busy and not warm:
         _spawn(sid)
     bus.invalidate("sessions", "workspace")
     return busy
@@ -1539,6 +1541,9 @@ def move_session(sid: str, path: str, meta: dict | None = None) -> None:
             raise SessionError(409, "busy", "Wait for the current turn to finish before moving the session")
         old = mm.get("path") or ""
         mm["path"] = new
+        # its own mode (set by a cron or an agent) came from the old topic: the new topic's mode applies, so a
+        # session moved into a sandboxed topic never keeps a bypass of its own
+        mm.pop("permission_mode", None)
         csid = mm.get("csid") or sid
     _move_transcript(csid, root / old if old else root, root / new if new else root)
     bus.invalidate("sessions", "workspace")

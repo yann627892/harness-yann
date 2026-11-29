@@ -44,7 +44,8 @@ that read outside content: a hand-over then asks for your OK before risky action
   (free inside the topic folder, see below), `acceptEdits` (edits files, refuses commands), `ask` (asks you before anything but reading: **Allow** / **Deny** in the
   session, the notifications or Telegram), `default` (refuses edits and commands), `plan` (reads only, proposes a
   plan). Set them for the whole server (Settings -> Claude), a topic (topic menu -> **Permissions**) or a
-  scheduled job. Put every topic and job that reads untrusted content in a stricter mode.
+  scheduled job. Put every topic and job that reads untrusted content in a stricter mode. A topic whose mode cannot be
+  read (a typo in its `.maxxing.json`, a file cut by a crash) uses `default`, never the server's mode.
 - Each session and job runs in its own systemd unit with a memory cap and a few protections that never get in
   the way of administering the server: it cannot set the system clock, change the process personality or use
   realtime scheduling (config `unit_hardening`, on for installations made from 2.0.0-alpha.70, off on older ones). These do not make root less than root.
@@ -70,7 +71,8 @@ follow: do not feed it untrusted content with the bypass mode on. Topics and job
 forwarded messages are the ones to put in a stricter mode.
 
 **Protect the secrets** (Settings -> Claude, on by default) makes Claude's tools refuse to read or edit
-`secrets.json` and `~/.ssh` in every mode. It is a speed bump, not a wall: a script written on purpose to open the
+`secrets.json`, `~/.ssh`, the Harness SSH key of your other servers and Claude Code's sign-in
+(`~/.claude/.credentials.json`) and the Harness Browser's profiles (the cookies of the sites you signed in to) in every mode. It is a speed bump, not a wall: a script written on purpose to open the
 file still can.
 
 ## Who can reach the UI
@@ -161,7 +163,8 @@ Recommended on top: SSH keys instead of passwords (`PasswordAuthentication no` o
     for its 30 seconds and the 30 before and after, and only once. It needs no Telegram: with both on, the sign-in
     page takes the Telegram code or the app code in the same field, and still works when Telegram is down.
   - **Recovery codes**: 10 one-time codes, shown once when the app is turned on (or with **New codes**, which asks
-    for the password and ends the previous ones; available with Telegram alone too). Each replaces a second-step
+    for the password - plus an app or recovery code while the app is on - and ends the previous ones; available
+    with Telegram alone too, reported in Alerts). Each replaces a second-step
     code once; only their hash is stored. Signing in with one is reported in Alerts with the number left.
   - Wrong codes are delayed and blocked like wrong passwords (8 in 15 minutes per address). Turning the app off
     asks for the current password **and** an app or recovery code.

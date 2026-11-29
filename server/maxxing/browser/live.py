@@ -100,13 +100,15 @@ class Watcher:
         self.sleeping: set[str] = set()             # targetIds closed to sleep (their tab stays)
         self.tab_page: dict[str, str] = {}          # "tab" targetId -> the page it holds (Puppeteer attaches to tabs)
         self.tab_sessions: dict[str, str] = {}      # our session on a tab target -> its targetId
-        self._tab_ev: dict[str, asyncio.Event] = {}
+        self._tab_ev: dict[str, list] = {}         # tab targetId -> [its Event, how many page_of wait on it]
         self._lock = asyncio.Lock()
         self.sized: dict[int, tuple[int, int]] = {}   # windowId -> the size it was given
         self.extra: tuple[int, int] = (0, 0)          # window size - page size (headless still counts a toolbar)
         self.dialogs: dict[str, dict] = {}            # targetId -> its alert / confirm / prompt {type, message, default}
         self.choosers: dict[str, dict] = {}           # targetId -> its file request {node, multiple}
         self._opened: dict[str, asyncio.Future] = {}  # targetId of a page asked to open a tab -> that tab's targetId
+        self._attaching: dict[str, asyncio.Future] = {}   # targetId -> its attach under way
+        self._gone_attaching: set[str] = set()     # pages closed while their attach was under way
 
     on_state: Callable[[], Any] | None = None
     on_move: Callable[[str, str, str], None] | None = None     # (targetId, url, title) of a page that changed
@@ -163,9 +165,15 @@ class Watcher:
         """The page a tab target holds (waits a little for a new tab)."""
         if tab in self.tab_page or wait <= 0:
             return self.tab_page.get(tab)
-        ev = self._tab_ev.setdefault(tab, asyncio.Event())
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(ev.wait(), wait)
+        w = self._tab_ev.setdefault(tab, [asyncio.Event(), 0])
+        w[1] += 1
+        try:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(w[0].wait(), wait)
+        finally:
+            w[1] -= 1
+            if w[1] <= 0 and self._tab_ev.get(tab) is w:   # a tab never attached (closed first) leaves nothing
+                del self._tab_ev[tab]
         return self.tab_page.get(tab)
 
     async def stop(self) -> None:
@@ -212,6 +220,8 @@ class Watcher:
             if self.registry is not None:
                 self.registry.gone(tid, keep=tid in self.sleeping)
             self.sleeping.discard(tid)
+            if tid in self._attaching and tid not in self.sessions:   # its attachToTarget is under way
+                self._gone_attaching.add(tid)
             self.pages.pop(tid, None)
             self.sessions.pop(tid, None)
             for sc in self.screens.values():
@@ -236,14 +246,17 @@ class Watcher:
                 self.tab_page[tab] = str(info.get("targetId") or "")
                 if self.registry is not None:
                     self.registry.resolve(info)
-                ev = self._tab_ev.pop(tab, None)
-                if ev:
-                    ev.set()
+                w = self._tab_ev.pop(tab, None)
+                if w:
+                    w[0].set()
         elif method == "Target.detachedFromTarget":
             sid = p.get("sessionId")
             tab = self.tab_sessions.pop(str(sid or ""), None)
             if tab:
                 self.tab_page.pop(tab, None)
+                w = self._tab_ev.pop(tab, None)          # the tab is gone: its waiters need not wait longer
+                if w:
+                    w[0].set()
             for k, v in list(self.sessions.items()):
                 if v == sid:
                     self.sessions.pop(k, None)
@@ -275,10 +288,40 @@ class Watcher:
     async def _session(self, tid: str) -> str:
         if tid in self.sessions:
             return self.sessions[tid]
+        # two callers at once (the screencast starting and a mouse move) share one attach: a second session would
+        # get the pictures nobody reads
+        t = self._attaching.get(tid)
+        if t is None:
+            t = self._attaching[tid] = asyncio.ensure_future(self._attach(tid))
+            t.add_done_callback(lambda f, tid=tid: self._attached(tid, f))
+        return await asyncio.shield(t)
+
+    def _attached(self, tid: str, f: asyncio.Future) -> None:
+        if self._attaching.get(tid) is f:
+            self._attaching.pop(tid)
+            # a close seen while it was failing (Page.enable, its detach) says nothing about the next attach
+            self._gone_attaching.discard(tid)
+
+    async def _attach(self, tid: str) -> str:
         assert self.cdp
-        s = (await self.cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
-        self.sessions[tid] = s
-        await self.cdp.call("Page.enable", session=s)
+        try:
+            s = (await self.cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+        finally:
+            gone = tid in self._gone_attaching         # (closed during Page.enable: its handler drops the session)
+            self._gone_attaching.discard(tid)
+        if gone:                                       # closed meanwhile: no session kept for a dead page
+            with contextlib.suppress(Exception):
+                await self.cdp.call("Target.detachFromTarget", {"sessionId": s}, timeout=5)
+            raise RuntimeError("page gone")
+        self.sessions[tid] = s                         # before Page.enable: its first events find their page
+        try:
+            await self.cdp.call("Page.enable", session=s)
+        except Exception:                              # half attached (no dialogs, no file chooser): the next call retries
+            if self.sessions.get(tid) == s:
+                self.sessions.pop(tid)
+            with contextlib.suppress(Exception):
+                await self.cdp.call("Target.detachFromTarget", {"sessionId": s}, timeout=5)
+            raise
         with contextlib.suppress(Exception):           # a file input clicked by the person: we hand it the files
             await self.cdp.call("Page.setInterceptFileChooserDialog", {"enabled": True}, session=s)
         return s
@@ -663,13 +706,15 @@ class Watcher:
         tid = self._asking_tid(self.dialogs, nav)
         if not tid or not self.cdp:
             return None
-        d = self.dialogs.pop(tid)
+        d = self.dialogs[tid]                       # forgotten once answered: a timeout leaves it to answer again
         ds = await self._session(tid)
         params: dict = {"accept": bool(ev.get("accept"))}
         if d["type"] == "prompt" and ev.get("accept"):
             params["promptText"] = str(ev.get("text") or "")[:2000]
         with contextlib.suppress(RuntimeError):     # already closed by the page or by Claude
             await self.cdp.call("Page.handleJavaScriptDialog", params, session=ds)
+        if self.dialogs.get(tid) is d:
+            del self.dialogs[tid]
         await self._state()
         return None
 

@@ -37,6 +37,13 @@ def test_pages_that_can_never_be_opened():
         assert rules.page_refusal(url, None) is None, url
 
 
+def test_a_public_address_written_another_way_is_still_an_address():
+    from maxxing.browser import rules
+    for url in ("https://8.8.8.8./", "https://\uff18.\uff18.\uff18.\uff18/", "https://8.8.8.8\u3002/",
+                "https://1.1.1.1\uff0e/", "https://\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12/"):
+        assert rules.page_refusal(url, None) == "Open sites by their name, not by an IP address.", url
+
+
 def test_a_list_of_domains_allows_only_its_sites_and_their_subdomains():
     from maxxing.browser import rules
     sites = [rules.clean_site(x) for x in ["Example.com", "https://shop.acme.io/path", "*.blog.dev"]]
@@ -58,7 +65,9 @@ def test_devtools_commands_that_are_refused():
                 {"id": 4, "method": "Page.navigate", "params": {"url": "file:///etc/shadow"}},
                 {"id": 5, "method": "Target.createTarget", "params": {"url": "http://127.0.0.1:8787/"}},
                 {"id": 6, "method": "Extensions.loadUnpacked", "params": {"path": "/tmp"}},
-                {"id": 7, "method": "Input.dispatchDragEvent", "params": {"data": {"files": ["/x"]}}}):
+                {"id": 7, "method": "Input.dispatchDragEvent", "params": {"data": {"files": ["/x"]}}},
+                {"id": 10, "method": "Page.navigate", "params": "x"},          # answered, the relay goes on
+                {"id": 11, "method": "Target.createTarget", "params": ["https://example.org/"]}):
         fwd, err = relay.filter_command(json.dumps(cmd), None)
         assert fwd is None and json.loads(err)["id"] == cmd["id"], cmd
     fwd, err = relay.filter_command(json.dumps({"id": 8, "method": "Page.navigate",
@@ -746,6 +755,13 @@ def test_a_run_stopped_at_another_site_offers_to_add_it(client, topic, mx):
     assert rules.off_domains("https://www.example.com/", ["example.com"]) is None        # allowed
     assert rules.off_domains("http://127.0.0.1/", ["example.com"]) is None               # never: not a domain to add
     assert rules.off_domains("file:///etc/passwd", ["example.com"]) is None
+    for url in ("https://evil.com\u3002/", "https://\uff45vil.com/", "https://EVIL.com./"):   # proposed as it is added
+        site = rules.off_domains(url, ["example.com"])
+        assert site == rules.clean_site(site) == "evil.com", url
+        assert rules.page_refusal(url, ["example.com", site]) is None, url
+    # read as Chromium reads it: the host proposed is the one refused, never the one after a backslash
+    assert rules.off_domains("https://good.org\\@evil.com/", ["x.com"]) == "good.org"
+    assert rules.off_domains("https://ev\til.com/", ["x.com"]) == "evil.com"
     assert domains.blocked(f"session:x", "https://example.org/", None) is None            # a session: free
     assert domains.blocked(f"agent:{A}", "https://example.org/a", ["example.com"]) == "example.org"
     domains.blocked(f"agent:{A}", "https://example.org/b", ["example.com"])                # once a day
@@ -875,6 +891,17 @@ def test_a_new_page_belongs_to_who_asked(mx):
     assert {x["url"] for x in t2.ordered()} == {"https://shop.example.com/", "https://a.example.com/"}
     assert all(not x["target"] for x in t2.ordered())
     assert Tabs("other").file() != t2.file()
+
+
+@pytest.mark.parametrize("content", ['{"tabs": 5}', '{"tabs": {"a": 1}}', '{"tabs": true}', "[" * 100000])
+def test_a_damaged_tabs_file_does_not_stop_the_browser(mx, content):
+    from maxxing import browser
+    from maxxing.browser.tabs import Tabs
+    t = Tabs("main")
+    browser.tabs_dir().mkdir(parents=True, exist_ok=True)
+    t.file().write_text(content)
+    t.load()
+    assert t.items == {}
 
 
 def test_a_turn_sees_only_the_tabs_of_its_own_browser(mx):
@@ -1967,6 +1994,26 @@ def test_network_events_never_carry_the_sites_cookies():
     assert relay.no_cookies(other) == other
 
 
+def test_a_refused_address_of_another_scheme_is_logged_without_its_credentials():
+    from maxxing.browser import replays
+    assert replays.page("ftp://u:SECRETPW@h/x") == "ftp:"
+    assert replays.summary("navigate_page", {"url": "javascript:fetch('https://x/?k=SECRET2')"}) == {"url": "javascript:"}
+    assert replays.page("about:blank") == "about:blank" and replays.page("chrome://newtab/") == "chrome://newtab/"
+    assert replays.page("https://u:p@a.example/x?t=1") == "https://a.example/x"
+
+
+def test_cookie_headers_in_capitals_are_dropped_too():
+    from maxxing.browser import relay
+    ev = {"method": "Fetch.requestPaused", "params": {"responseHeaders": [{"name": "SET-COOKIE", "value": "sid=SECRET1"}]}}
+    assert "SECRET1" not in relay.cookies_out(json.dumps(ev))
+    ev = {"method": "Network.responseReceivedExtraInfo", "params": {"headers": {"SET-COOKIE": "sid=SECRET2"}}}
+    assert "SECRET2" not in relay.cookies_out(json.dumps(ev))
+    ev = {"method": "Network.webSocketWillSendHandshakeRequest", "params": {"request": {"headers": {"COOKIE": "a=SECRET3"}}}}
+    assert "SECRET3" not in relay.cookies_out(json.dumps(ev))
+    other = json.dumps({"method": "Page.screencastFrame", "params": {"data": "AAAA"}})
+    assert relay.cookies_out(other) == other
+
+
 def test_a_link_planted_in_place_of_the_uploads_folder_is_never_followed(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from maxxing.browser import pool as pool_mod, unit
@@ -1982,3 +2029,296 @@ def test_a_link_planted_in_place_of_the_uploads_folder_is_never_followed(tmp_pat
     assert not list(victim.iterdir()) and (victim.stat().st_mode & 0o777) == 0o755
     assert not (run / "uploads").is_symlink() and out.startswith("/mxrun/uploads/")
     assert (run / "uploads" / out.split("/")[3] / "a.txt").read_bytes() == b"hello"
+
+
+def test_two_callers_at_once_attach_to_a_page_once():
+    """The screencast starting and a mouse move at the same moment: one DevTools session, not two (the pictures would
+    go to the session nobody reads)."""
+    from maxxing.browser import live
+
+    class FakeCdp:
+        def __init__(self):
+            self.attached = 0
+
+        async def call(self, method, params=None, session=None, timeout=30.0):
+            if method == "Target.attachToTarget":
+                self.attached += 1
+                await asyncio.sleep(0.05)
+                return {"sessionId": f"s{self.attached}"}
+            return {}
+
+    async def run():
+        w = live.Watcher(None, "", lambda: None)
+        w.cdp = FakeCdp()
+        assert await asyncio.gather(w._session("t1"), w._session("t1")) == ["s1", "s1"]
+        assert w.cdp.attached == 1 and w.sessions == {"t1": "s1"} and not w._attaching
+        assert await w._session("t1") == "s1" and w.cdp.attached == 1
+    asyncio.run(run())
+
+
+def test_a_dialog_answer_that_fails_leaves_the_dialog_to_answer():
+    """Answering an alert / confirm times out: the dialog stays shown (the page still waits for an answer)."""
+    from maxxing.browser import live
+
+    class FakeCdp:
+        fail: BaseException | None = asyncio.TimeoutError()
+
+        async def call(self, method, params=None, session=None, timeout=30.0):
+            if method == "Page.handleJavaScriptDialog" and self.fail:
+                raise self.fail
+            return {}
+
+    async def run():
+        w = live.Watcher(None, "")
+        w.cdp, w.sessions = FakeCdp(), {"t1": "s1"}
+        w.dialogs["t1"] = {"type": "confirm", "message": "Sure?", "default": ""}
+        with pytest.raises(asyncio.TimeoutError):
+            await w._answer_dialog(w.nav_of("t1"), {"accept": True})
+        assert "t1" in w.dialogs
+        w.cdp.fail = RuntimeError("No dialog is showing")                 # closed meanwhile: forgotten
+        await w._answer_dialog(w.nav_of("t1"), {"accept": True})
+        assert "t1" not in w.dialogs
+    asyncio.run(run())
+
+
+def test_a_page_enable_that_fails_is_attached_again_next_time():
+    """Page.enable times out: the page is not kept half attached (no dialogs, no file chooser) for ever."""
+    from maxxing.browser import live
+
+    class FakeCdp:
+        def __init__(self):
+            self.calls, self.n = [], 0
+
+        async def call(self, method, params=None, session=None, timeout=30.0):
+            self.calls.append(method)
+            if method == "Target.attachToTarget":
+                self.n += 1
+                return {"sessionId": f"S{self.n}"}
+            if method == "Page.enable" and self.calls.count("Page.enable") == 1:
+                raise asyncio.TimeoutError()
+            return {}
+
+    async def run():
+        w = live.Watcher(None, "")
+        w.cdp = FakeCdp()
+        with pytest.raises(asyncio.TimeoutError):
+            await w._session("T")
+        assert "T" not in w.sessions and "Target.detachFromTarget" in w.cdp.calls
+        assert await w._session("T") == "S2" and w.sessions == {"T": "S2"}
+        assert w.cdp.calls.count("Page.enable") == 2
+    asyncio.run(run())
+
+
+def test_a_page_closed_while_it_is_attached_leaves_no_session():
+    from maxxing.browser import live
+
+    class FakeCdp:
+        def __init__(self):
+            self.calls, self.go = [], asyncio.Event()
+
+        async def call(self, method, params=None, session=None, timeout=30.0):
+            self.calls.append(method)
+            if method == "Target.attachToTarget":
+                await self.go.wait()
+                return {"sessionId": "S1"}
+            return {}
+
+    async def run():
+        w = live.Watcher(None, "")
+        w.cdp = FakeCdp()
+        w.pages["T"] = {"url": "https://a.example.com/", "title": "", "at": 1.0}
+        job = asyncio.ensure_future(w._session("T"))
+        await asyncio.sleep(0)
+        await w._event({"method": "Target.targetDestroyed", "params": {"targetId": "T"}})
+        w.cdp.go.set()
+        with pytest.raises(RuntimeError):
+            await job
+        assert w.sessions == {} and "Target.detachFromTarget" in w.cdp.calls and "Page.enable" not in w.cdp.calls
+        assert not w._gone_attaching
+    asyncio.run(run())
+
+
+def test_a_damaged_tab_in_the_tabs_file_does_not_lose_the_others(mx):
+    import json
+    from maxxing.browser.tabs import Tabs
+    t = Tabs("main")
+    t.file().parent.mkdir(parents=True, exist_ok=True)
+    tab = lambda key, at: {"key": key, "url": f"https://{key}.example.com/", "title": key, "at": at, "used": at}
+    t.file().write_text(json.dumps({"tabs": [tab("aaa", 1.0), tab("bbb", "hier"), tab("ccc", [1]), tab("ddd", 2.0)]}))
+    t.load()
+    assert {x["key"] for x in t.ordered()} == {"aaa", "bbb", "ccc", "ddd"}
+    assert all(isinstance(x["at"], float) and isinstance(x["used"], float) for x in t.ordered())
+
+
+def test_an_accented_domain_of_a_sandboxed_agent_is_recognised():
+    """bücher.de is stored in punycode: the address as typed (Unicode) is one of the agent's domains; faß.de is stored
+    as Chromium writes it (xn--fa-hia.de, not fass.de)."""
+    from maxxing.browser import rules
+    sites = [rules.clean_site("bücher.de")]
+    assert sites == ["xn--bcher-kva.de"]
+    assert rules.page_refusal("https://www.bücher.de/", sites) is None
+    assert rules.off_domains("https://www.bücher.de/", sites) is None
+    assert rules.page_refusal("https://www.xn--bcher-kva.de/", sites) is None
+    assert rules.page_refusal("https://bucher.de/", sites) is not None
+    assert rules.clean_site("faß.de") == "xn--fa-hia.de"
+    assert rules.page_refusal("https://faß.de/", [rules.clean_site("faß.de")]) is None
+
+
+def test_dot_folders_are_not_projects_nor_topics(mx):
+    from maxxing import browser, cli
+    for p in ("projects/..", "projects/.", "projects/../topics/x", "projects/acme/topics/..", "projects/./topics/."):
+        assert browser.owner_of(p) is None, p
+    assert browser.project_of("projects/../x") is None and browser.topic_of("projects/acme/topics/../x") is None
+    assert browser.owner_of("projects/acme") == "project:projects/acme" and browser.owner_of("projects/.a") == "project:projects/.a"
+    for args in (["browser", "set", "..", "off"], ["browser", "show", ".."]):
+        try:
+            rc = cli.main(args)
+        except SystemExit as e:
+            rc = e.code
+        assert rc not in (0, None), args
+
+
+def test_cli_takes_the_full_folder_as_its_help_says(mx, capsys):
+    from maxxing import cli
+    (mx["ws"] / T).mkdir(parents=True)
+    assert cli.main(["browser", "show", str(mx["ws"] / "projects/acme")]) == 0
+    assert cli.main(["browser", "set", str(mx["ws"] / T) + "/", "on"]) == 0
+    try:
+        rc = cli.main(["browser", "show", str(mx["tmp"] / "elsewhere/projects/acme")])
+    except SystemExit as e:
+        rc = e.code
+    assert rc not in (0, None)
+
+
+class _MuteWs:
+    """A browser socket that answers nothing unless told to (`answer`), and can fail on send."""
+
+    def __init__(self, fail_send: bool = False) -> None:
+        self.sent: list[dict] = []
+        self.fail_send = fail_send
+        self._in: asyncio.Queue = asyncio.Queue()
+
+    async def send(self, raw: str) -> None:
+        if self.fail_send:
+            raise ConnectionError("send failed")
+        self.sent.append(json.loads(raw))
+
+    def answer(self, m: dict) -> None:
+        self._in.put_nowait(json.dumps(m))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._in.get()
+
+    async def close(self) -> None:
+        pass
+
+
+def test_a_cdp_call_that_never_gets_its_answer_leaves_nothing_behind():
+    from maxxing.browser import relay
+
+    async def go():
+        cdp = relay.Cdp(_MuteWs())
+        for _ in range(100):
+            with pytest.raises(asyncio.TimeoutError):
+                await cdp.call("Page.enable", timeout=0.001)
+        t = asyncio.create_task(cdp.call("Page.enable"))
+        await asyncio.sleep(0.01)
+        t.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+        bad = relay.Cdp(_MuteWs(fail_send=True))
+        with pytest.raises(ConnectionError):
+            await bad.call("Page.enable")
+        try:
+            assert len(cdp._wait) == 0 and len(bad._wait) == 0
+        finally:
+            await cdp.close()
+            await bad.close()
+    asyncio.run(go())
+
+
+def test_the_answer_to_a_fire_and_forget_command_is_not_an_event():
+    from maxxing.browser import relay
+    seen: list[dict] = []
+
+    async def go():
+        ws = _MuteWs()
+        cdp = relay.Cdp(ws, seen.append)
+        await cdp.send_nowait("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1})
+        ws.answer({"id": ws.sent[-1]["id"], "result": {}})
+        ws.answer({"method": "Page.frameNavigated", "params": {}})
+        await asyncio.sleep(0.05)
+        await cdp.close()
+    asyncio.run(go())
+    assert [m.get("method") for m in seen] == ["Page.frameNavigated"]
+
+
+def test_a_cdp_message_that_is_not_an_object_does_not_stop_the_reader():
+    from maxxing.browser import relay
+    seen: list[dict] = []
+
+    async def go():
+        ws = _MuteWs()
+        cdp = relay.Cdp(ws, seen.append)
+        ws._in.put_nowait('"invalid"')                 # JSON, a string holding "id"
+        ws._in.put_nowait("[1, 2]")
+        ws.answer({"method": "Page.frameNavigated", "params": {}})
+        await asyncio.sleep(0.05)
+        try:
+            assert not cdp.closed
+        finally:
+            await cdp.close()
+    asyncio.run(go())
+    assert [m.get("method") for m in seen] == ["Page.frameNavigated"]
+
+
+def test_a_page_gone_while_a_failed_attach_detaches_can_be_attached_again():
+    from maxxing.browser import live
+
+    async def run():
+        w = live.Watcher(None, "")
+
+        class FakeCdp:
+            ok = False
+
+            async def call(self, method, params=None, session=None, timeout=30.0):
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "S2" if self.ok else "S1"}
+                if method == "Page.enable" and not self.ok:
+                    raise RuntimeError("Target closed")
+                if method == "Target.detachFromTarget" and not self.ok:   # it moved to chrome:// meanwhile
+                    await w._event({"method": "Target.targetDestroyed", "params": {"targetId": "T"}})
+                return {}
+
+            async def send_nowait(self, *a, **k):
+                pass
+
+        w.cdp = FakeCdp()
+        w.pages["T"] = {"url": "https://a.example.com/", "title": "", "at": 1.0}
+        with pytest.raises(RuntimeError):
+            await w._session("T")
+        await asyncio.sleep(0)
+        w.pages["T"] = {"url": "https://b.example.com/", "title": "", "at": 2.0}   # back on a web page
+        w.cdp.ok = True
+        assert await w._session("T") == "S2" and not w._gone_attaching
+    asyncio.run(run())
+
+
+def test_tabs_never_attached_leave_no_waiting_event():
+    from maxxing.browser import live
+
+    async def run():
+        w = live.Watcher(None, "")
+        for i in range(50):
+            assert await w.page_of(f"TAB{i}", 0.001) is None
+        late = asyncio.ensure_future(w.page_of("TABX", 2.0))       # attached while it waits: found
+        await asyncio.sleep(0)
+        w.tab_sessions["S"] = "TABX"
+        await w._event({"method": "Target.attachedToTarget", "sessionId": "S",
+                        "params": {"sessionId": "P", "targetInfo": {"type": "page", "targetId": "PX"}}})
+        assert await late == "PX"
+        assert w._tab_ev == {}
+    asyncio.run(run())

@@ -688,6 +688,14 @@ def test_restore_skips_a_name_too_long_for_the_file_system(ws, mx_state):
     assert backup._apply({long: b"x"})["files"] == 0      # also when it gets past _extract
 
 
+def test_deep_claude_settings_never_stop_a_restore(ws, mx_state):
+    """A .claude/settings.json nested too deep is kept aside as unreadable: the rest of the restore goes on."""
+    deep = b"[" * 200000 + b"]" * 200000
+    r = backup._apply({".claude/settings.json": deep, "memory.md": b"- fact\n"}, hold=True)
+    assert (ws / "memory.md").read_text() == "- fact\n" and r["files"] >= 1
+    assert backup._strip_hooks(".claude/settings.json", deep)[0] == b"{}\n"
+
+
 def test_two_restores_in_the_same_second_keep_both_copies(ws, mx_state, monkeypatch):
     monkeypatch.setattr(backup.time, "strftime", lambda *_: "20260101-000000")
     _in_use()
@@ -841,3 +849,16 @@ def test_keep_switched_off_ignores_trigger_ids_that_are_not_text():
     local = {"triggers": [{"id": [1], "enabled": False}, {"id": "t1", "enabled": False}]}
     backup._keep_switched_off(out, local)
     assert out["triggers"] == [{"id": {"x": 1}, "enabled": True}, {"id": "t1", "enabled": False}]
+
+
+def test_a_settings_file_nested_too_deep_never_stops_a_restore(tmp_path):
+    from maxxing import backup as bk
+    rel = "projects/p/groups/g/group.json"
+    deep = b"[" * 200000 + b"]" * 200000
+    assert bk._keep_local_rules(rel, deep, tmp_path / "group.json") == (deep, False)
+    dest = tmp_path / "local.json"
+    dest.write_bytes(deep)
+    out, changed = bk._keep_local_rules(rel, json.dumps({"members": [], "trust_members": True}).encode(), dest)
+    assert changed and json.loads(out)["trust_members"] is False      # as a new group: no trust between members
+    agent = b'{"a":' * 200000 + b"1" + b"}" * 200000
+    assert bk._keep_local_rules("projects/p/topics/t/agents/a/agent.json", agent, tmp_path / "x")[1] is False

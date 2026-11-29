@@ -29,8 +29,10 @@ agent's only its domains (`maxxing agents set PATH domains='["example.com"]'`).
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
+from pathlib import Path
 
 from . import cli
 
@@ -83,12 +85,20 @@ def _configure(p) -> None:
 
 
 def _path(raw: str) -> str:
-    p = raw.strip().strip("/")
+    from . import agents, browser, config
+    p = raw.strip()
+    if p.startswith("/"):                                  # the full folder: its path in the workspace
+        # lexical, not resolve(): a topic whose folder is a symlink keeps its workspace path (owner_of refuses '..')
+        full, ws = Path(os.path.normpath(p)), config.workspace()
+        base = next((b for b in (Path(os.path.normpath(ws)), ws.resolve()) if full.is_relative_to(b)), None)
+        if base is None:                                   # /tmp/x is not the topic tmp/x of the workspace
+            raise SystemExit(f"Not in the workspace ({ws}): {raw}")
+        p = full.relative_to(base).as_posix()
+    p = p.strip("/")
     if not p.startswith("projects/"):
         parts = p.split("/")
         p = {1: f"projects/{parts[0]}", 2: f"projects/{parts[0]}/topics/{parts[-1]}"}.get(len(parts)) or (
             f"projects/{parts[0]}/topics/{parts[1]}/agents/{parts[2]}" if len(parts) == 3 else p)
-    from . import agents, browser, config
     owner = browser.owner_of(p)
     if not owner or (owner.startswith("agent:") and not agents.exists(p)) or \
             (not owner.startswith("agent:") and not (config.workspace() / p).is_dir()):

@@ -544,8 +544,10 @@ def settings(path: str, a: dict, approvals: bool = False, chat: bool = False) ->
     return out
 
 
-TOPIC_CLI = ("status", "tasks", "feed", "pdf", "video", "mcp load", "cron list", "sessions list", "infra status",
-             "infra list", "team list", "memory")      # `maxxing` sub-commands a sandboxed topic runs without asking
+# `maxxing` sub-commands a sandboxed topic runs without asking (outside the sandbox: never one that reads or writes a
+# path it is given, such as `pdf` or `video`, which would reach any file of the server)
+TOPIC_CLI = ("status", "tasks", "feed", "mcp load", "cron list", "sessions list", "infra status", "infra list",
+             "team list", "memory")
 TOPIC_OWNED = (".maxxing.json", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json", "agents")
 
 
@@ -560,11 +562,12 @@ def topic_settings(path: str, cwd: str = "") -> dict:
     ws = config.workspace()
     folder = ws / path.strip("/")
     secrets = secret_paths()
-    owned = [str(folder / p) for p in TOPIC_OWNED]
     write = [str(folder)] + ([cwd] if cwd and Path(cwd) != folder else [])
+    # the separate copy is the session's cwd: its own .claude/settings.json and .mcp.json (hooks, MCP servers, rules
+    # loaded by the next turn outside the sandbox) are kept off as the topic's
+    owned = [str(Path(w) / p) for w in write for p in TOPIC_OWNED]
     memory = [str(ws / "memory.md"), str(folder.parent.parent / "memory.md")]     # the levels above: the memory skill
-    deny = _deny_secrets(secrets) + [f"Edit(/{folder}/{p})" for p in TOPIC_OWNED[:4]] \
-        + [f"Edit(/{folder}/agents/**/agent.json)"]
+    deny = _deny_secrets(secrets) + [_deny_edit_owned(Path(w), p) for w in write for p in TOPIC_OWNED]   # as denyWrite
     return {"sandbox": {"enabled": True, "allowUnsandboxedCommands": True, "failIfUnavailable": True,
                         "autoAllowBashIfSandboxed": True, "excludedCommands": ["maxxing:*"],
                         "filesystem": {"denyRead": secrets + [p for p in home_wall() if p not in secrets],
@@ -582,6 +585,12 @@ def _deny_secrets(paths: list[str]) -> list[str]:
             and not Path(p).name.startswith(".env") else p
         out += [f"Read(/{g})", f"Edit(/{g})"]
     return out
+
+
+def _deny_edit_owned(folder: Path, p: str) -> str:
+    """Edit deny of a TOPIC_OWNED entry: a folder (agents/) with all it holds, so a session never plants an agent's
+    hooks, MCP servers or role there."""
+    return f"Edit(/{folder}/{p}/**)" if p == "agents" else f"Edit(/{folder}/{p})"
 
 
 def _deny_edit(p: str) -> str:

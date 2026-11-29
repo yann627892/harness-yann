@@ -358,14 +358,17 @@ def topic_session_order(path: str) -> list[str]:
         ids = _folder_meta(topic_dir(path)).get("sessions")
     except (ValueError, OSError):
         return []
-    return [i for i in ids if isinstance(i, str) and _SESSION_ID_RE.match(i)][:SESSION_ORDER_MAX] if isinstance(ids, list) else []
+    return [i for i in ids if isinstance(i, str) and _SESSION_ID_RE.fullmatch(i)][:SESSION_ORDER_MAX] if isinstance(ids, list) else []
 
 
 def set_topic_session_order(project: str, topic: str, ids: list[str]) -> list[str]:
     d = project_dir(check_slug(project)) / "topics" / check_slug(topic)
     if not d.is_dir():
         raise WorkspaceError(404, "not_found", f"Topic {project}/{topic} not found")
-    order = [i for i in dict.fromkeys(ids) if isinstance(i, str) and _SESSION_ID_RE.match(i)][:SESSION_ORDER_MAX]
+    from .sessions import store
+    here = topic_path(project, topic)            # only this topic's sessions (fullmatch: "$" lets a final "\n" in)
+    order = [i for i in dict.fromkeys(ids) if isinstance(i, str) and _SESSION_ID_RE.fullmatch(i)
+             and (store.read_cached(i) or {}).get("path") == here][:SESSION_ORDER_MAX]
     with _meta_lock:
         _set_folder_meta(d, "sessions", order)
     bus.invalidate("workspace")
@@ -425,10 +428,29 @@ def topic_permission_mode(path: str) -> str:
         own = agents.load(path)["permission_mode"] if agents.exists(path) else ""
         return own if own in PERMISSION_MODES else topic_permission_mode(agents.topic_of(path))
     try:
-        mode = _folder_meta(topic_dir(path)).get("permission_mode")
+        folder = topic_dir(path)
+        meta = _folder_meta(folder)
     except (ValueError, OSError):
         return ""
-    return mode if mode in PERMISSION_MODES else ""
+    mode = meta.get("permission_mode")
+    if mode in PERMISSION_MODES or (mode in (None, "") and (meta or not _meta_unreadable(folder / META_FILE))):
+        return mode or ""
+    # a mode that is set but unknown (a typo) or a .maxxing.json that cannot be read (cut by a crash): never the
+    # global setting (bypass by default), which would take a sandboxed topic out of its sandbox
+    log.warning("%s: permission mode %r not understood, the topic asks before acting (default)",
+                path, mode if meta else "unreadable .maxxing.json")
+    return "default"
+
+
+def _meta_unreadable(f: Path) -> bool:
+    """A .maxxing.json that exists but is not a JSON object (empty file included)."""
+    try:
+        if not f.is_file():
+            return False
+        data = json.loads(_read_small(f))
+    except (ValueError, RecursionError, OSError):
+        return True
+    return not isinstance(data, dict)
 
 
 ALLOWED_MAX = 100             # "Always allow" rules of a topic

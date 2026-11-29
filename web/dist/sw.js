@@ -11,8 +11,8 @@
  * Web Push ("Harness has finished", server/maxxing/webpush.py): the server sends an EMPTY push; the worker then asks
  * POST /api/push/pending (same origin, the app's cookie) what to show, one notification per session; a tap opens it.
  */
-const VERSION = "d8a5e996446f"
-const PRECACHE = ["/assets/index-BeXASZZT.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-CZABsnE1.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-DpUL7JbO.js","/assets/pwa-CG09SY0R.js","/assets/queries-DpaL-fTU.js","/assets/toast-C5pVQMdw.js","/assets/vendor-ui-frGWvPt-.js","/assets/upload-DyZrtG6D.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/folder-open-D5GQqdU9.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-DaX0HE9T.js","/assets/index-BtKh0ptY.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
+const VERSION = "38cbfdfdab2b"
+const PRECACHE = ["/assets/index-CNS7WMt5.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-C7ou1-DF.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-Sf4fNM8D.js","/assets/pwa-CG09SY0R.js","/assets/queries-DUur5dPn.js","/assets/toast-BGeVKAou.js","/assets/vendor-ui-frGWvPt-.js","/assets/upload-DZjIXHd7.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/folder-open-D5GQqdU9.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-DZE5RZ42.js","/assets/index-ESMEj_2i.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
 const SHELL = `mx-shell-${VERSION}`
 const ASSETS = `mx-assets-${VERSION}`
 const OFFLINE = '/offline.html'

@@ -863,7 +863,7 @@ def _waiting_file() -> Path:
     return browser.home() / "waiting.json"
 
 
-_wcache: tuple[float, list[dict]] = (0.0, [])
+_wcache: tuple[tuple | None, list[dict]] = (None, [])
 _wlock = config.ProcessLock("browser-waiting")  # waiting.json: read, change, write (routes, the runner, the watch)
 
 
@@ -872,17 +872,18 @@ def _waiters() -> list[dict]:
     global _wcache
     f = _waiting_file()
     try:
-        mtime = f.stat().st_mtime
+        st = f.stat()
+        sig = (st.st_mtime_ns, st.st_ino, st.st_size)   # two saves in the same millisecond still differ
     except OSError:
         return []
-    if mtime != _wcache[0]:
+    if sig != _wcache[0]:
         try:
             d = json.loads(f.read_text())
             items = [w for w in d if isinstance(w, dict) and w.get("session") and w.get("exit")] \
                 if isinstance(d, list) else []
         except (OSError, ValueError, RecursionError):   # RecursionError: JSON nested too deep
             items = []
-        _wcache = (mtime, items)
+        _wcache = (sig, items)
     return [dict(w) for w in _wcache[1]]
 
 

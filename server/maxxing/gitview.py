@@ -103,6 +103,8 @@ def clear_cache() -> None:
     with _lock:
         _cache.clear()
         _graphs.clear()
+        _summaries.clear()
+        _git_files.clear()
         _access.clear()
 
 
@@ -288,7 +290,7 @@ def resolve(path: str) -> Path:
     try:
         p = p.resolve()
         root = _root().resolve()
-    except OSError:
+    except (OSError, RuntimeError):                       # RuntimeError: a symlink loop (Python < 3.13)
         raise GitError(404, "not_found", f"no repository at {path}") from None
     if p != root and root not in p.parents:
         raise GitError(403, "outside_root", f"{path} is outside the files root ({root})")
@@ -320,18 +322,64 @@ def _refs(deco: str) -> list[dict]:
 
 GRAPH_CACHE_MAX = 32
 _graphs: dict[tuple, list[dict]] = {}      # (repo, limit, selection, refs fingerprint) -> commits (newest used last)
+_summaries: dict[tuple, tuple[float, dict]] = {}   # same keys + config -> (when, summary): the changed files, for CACHE_S
+
+
+_git_files: dict[str, tuple[Path, Path]] = {}   # repo -> (shallow, config): where git keeps them (a worktree shares them)
+
+
+def _stamps(repo: Path) -> tuple:
+    """Size and mtime of the files that change a graph or a summary without moving a ref: `shallow` (a fetch
+    --unshallow or --deepen brings older commits) and `config` (a new remote URL, a new upstream)."""
+    paths = _git_files.get(str(repo))
+    if paths is None:
+        try:
+            out = _git(repo, "rev-parse", "--git-path", "shallow", "--git-path", "config").splitlines()
+        except GitError:
+            return ()
+        if len(out) != 2:
+            return ()
+        paths = (repo / out[0], repo / out[1])
+        if len(_git_files) > 256:
+            _git_files.clear()
+        _git_files[str(repo)] = paths
+    stamps = []
+    for f in paths:
+        try:
+            st = f.stat()
+            stamps.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
 
 
 def graph(path: str, limit: int = DEFAULT_LIMIT, branches: list[str] | None = None) -> dict:
     repo = resolve(path)
     limit = max(1, min(MAX_LIMIT, int(limit or DEFAULT_LIMIT)))
+    # Same refs (and HEAD) as last time: same graph. The refs list is one cheap call; the log is the walk.
+    try:
+        prints = _git(repo, "for-each-ref", "--format=%(HEAD)%(objectname) %(refname)")
+    except GitError:
+        prints = None
     if branches:
+        # a branch or remote branch is found in the refs list; anything else (a tag, a sha, HEAD~2) asks git
+        known = set()
+        for ln in (prints or "").splitlines():
+            name = ln.rpartition(" ")[2]
+            for pre in ("refs/heads/", "refs/remotes/"):
+                if name.startswith(pre):
+                    known.add(name[len(pre):])
         refs = []
         for b in branches[:MAX_BRANCHES]:
             b = b.strip()
             if not b or b.startswith("-") or ".." in b or "\0" in b:
                 continue
             for cand in (b, f"origin/{b}"):
+                if cand in known:
+                    refs.append(cand)
+                    continue
+                if cand != b and prints is not None:    # origin/<b> is a remote branch or nothing
+                    continue
                 try:
                     _git(repo, "rev-parse", "--verify", "--quiet", cand + "^{commit}")
                     refs.append(cand)
@@ -349,12 +397,9 @@ def graph(path: str, limit: int = DEFAULT_LIMIT, branches: list[str] | None = No
             sel.append("HEAD")
     except GitError:
         pass
-    # Same refs (and HEAD) as last time: same graph. The refs list is one cheap call; the log is the walk.
-    try:
-        prints = _git(repo, "for-each-ref", "--format=%(HEAD)%(objectname) %(refname)")
-    except GitError:
-        prints = None
-    key = (str(repo), limit, tuple(sel), head, hashlib.sha1(prints.encode()).hexdigest()) if prints is not None else None
+    stamps = _stamps(repo)
+    key = ((str(repo), limit, tuple(sel), head, hashlib.sha1(prints.encode()).hexdigest(), stamps[:1])
+           if prints is not None else None)
     with _lock:
         commits = _graphs.pop(key, None) if key else None
         if commits is not None:
@@ -367,7 +412,19 @@ def graph(path: str, limit: int = DEFAULT_LIMIT, branches: list[str] | None = No
                 while len(_graphs) > GRAPH_CACHE_MAX:
                     del _graphs[next(iter(_graphs))]
     truncated = len(commits) > limit
-    s = summary(repo)
+    skey = key and (*key, stamps[1:])                # the remote URL and the upstream live in the config
+    with _lock:
+        hit = _summaries.get(skey) if skey else None
+    if hit and time.time() - hit[0] < CACHE_S:     # same refs, HEAD and config: only the uncommitted files may be older
+        s = hit[1]
+    else:
+        s = summary(repo)
+        if skey and not s.get("error"):
+            with _lock:
+                _summaries.pop(skey, None)
+                _summaries[skey] = (time.time(), s)
+                while len(_summaries) > GRAPH_CACHE_MAX:
+                    del _summaries[next(iter(_summaries))]
     return {"repo": {**s, "kind": "local", "id": str(repo)}, "commits": commits[:limit], "truncated": truncated}
 
 
@@ -480,7 +537,8 @@ def _client() -> httpx.Client:
     global _http
     with _lock:
         if _http is None:
-            _http = httpx.Client(timeout=15, limits=httpx.Limits(max_connections=16))
+            _http = httpx.Client(timeout=15, follow_redirects=True,
+                                  limits=httpx.Limits(max_connections=16))
         return _http
 
 
@@ -507,10 +565,11 @@ def _gh(path: str, params: dict | None = None, tok: str | None = None) -> Any:
         raise GitError(429, "rate_limited", "GitHub rate limit reached - try again in a few minutes")
     if r.status_code in (403, 404):
         raise GitError(404, "not_found", "not found on GitHub (or no token has access)")
-    if r.status_code >= 400:
+    if r.status_code >= 300:                              # a redirect not followed is not the data asked for
         msg = ""
         try:
-            msg = r.json().get("message", "")
+            j = r.json()
+            msg = j.get("message", "") if isinstance(j, dict) else ""
         except ValueError:
             pass
         raise GitError(502, "github_error", f"GitHub {r.status_code}: {msg}"[:300])
@@ -817,14 +876,19 @@ def _gh_send(full: str, path: str, body: dict, method: str = "POST") -> Any:
             r = _client().request(method, github_api() + path, headers=_headers(tok), json=body)
         except httpx.HTTPError as e:
             raise GitError(502, "github_unreachable", f"GitHub unreachable: {type(e).__name__}") from None
-        if r.status_code in (200, 201):
-            return r.json()
         try:
             msg = r.json()
-            text = msg.get("message", "") + "".join(f" - {e.get('message', '')}" for e in msg.get("errors") or []
-                                                     if isinstance(e, dict))
-        except ValueError:
-            text = ""
+        except (ValueError, RecursionError):
+            msg = None
+        if r.status_code in (200, 201):
+            if not isinstance(msg, dict):               # a proxy's HTML page, a list: never a 500
+                raise GitError(502, "github_error", "GitHub sent an unreadable answer")
+            return msg
+        text = ""
+        if isinstance(msg, dict):
+            errs = msg.get("errors")
+            text = str(msg.get("message") or "") + "".join(f" - {e.get('message', '')}" for e in
+                                                           (errs if isinstance(errs, list) else []) if isinstance(e, dict))
         if r.status_code in (401, 403, 404):
             last = GitError(403, "no_write", "no GitHub token can write to this repository (Settings -> Keys)")
             continue
@@ -888,9 +952,19 @@ MERGE_METHODS = ("merge", "squash", "rebase")
 
 
 def _number(n: int) -> int:
-    if not isinstance(n, int) or n < 1 or n > 10**9:
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > 10**9:
         raise GitError(400, "bad_number", "invalid pull request number")
     return n
+
+
+def _sha(sha: str | None) -> dict:
+    """The head commit a review or a merge is bound to: refused when given but not a commit id, never dropped
+    (dropping it would approve or merge whatever the pull request holds now)."""
+    if sha is None or sha == "":
+        return {}
+    if not isinstance(sha, str) or not SHA_RE.match(sha):
+        raise GitError(400, "bad_sha", "invalid commit id")
+    return {"sha": sha.lower()}
 
 
 def _who(u: dict | None) -> dict:
@@ -994,7 +1068,7 @@ def pull_review(full: str, number: int, event: str, body: str = "", comments: li
         raise GitError(400, "empty", "write something first")
     r = _gh_send(full, f"/repos/{full}/pulls/{n}/reviews",
                  {"event": event, "body": (body or "")[:60000], **({"comments": lines} if lines else {}),
-                  **({"commit_id": sha} if sha and re.fullmatch(r"[0-9a-f]{7,64}", sha) else {})})
+                  **{"commit_id": v for v in _sha(sha).values()}})
     return {"id": r.get("id"), "state": r.get("state"), "url": r.get("html_url")}
 
 
@@ -1003,7 +1077,7 @@ def pull_merge(full: str, number: int, method: str = "squash", sha: str | None =
     if method not in MERGE_METHODS:
         raise GitError(400, "bad_method", "method: merge | squash | rebase")
     r = _gh_send(full, f"/repos/{full}/pulls/{n}/merge",
-                 {"merge_method": method, **({"sha": sha} if sha and SHA_RE.match(sha) else {})}, method="PUT")
+                 {"merge_method": method, **_sha(sha)}, method="PUT")
     return {"merged": bool(r.get("merged")), "sha": r.get("sha"), "message": r.get("message")}
 
 

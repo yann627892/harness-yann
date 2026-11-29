@@ -33,6 +33,9 @@ CODE = Path(__file__).resolve().parent.parent.parent      # repo root (…/serve
 WEB_DIST = Path(os.environ.get("MAXXING_WEB_DIST") or CODE / "web" / "dist")   # override: dev builds
 DOCS_DIR = CODE / "docs" / "user"
 SKILLS_DIR = CODE / "skills"
+# A Claude model name as Claude Code takes it (alias, id, Bedrock / Vertex forms: `us.anthropic.…`, `…@20250929`,
+# `[1m]`): the one check of every model field (settings, agents).
+MODEL_RE = re.compile(r"[A-Za-z0-9._:\[\]/@-]{1,100}")
 TEMPLATES_DIR = CODE / "templates"
 
 # Names tzdata ships that are not zones: `localtime` is a link to /etc/localtime, so `timedatectl set-timezone
@@ -347,7 +350,12 @@ def _keep_damaged(path: Path) -> None:
         return
     except (OSError, ValueError):
         pass
-    dest = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    dest = path.with_name(f"{path.name}.damaged-{stamp}")
+    n = 1
+    while dest.exists():                    # two damaged versions in the same second: both kept
+        dest = path.with_name(f"{path.name}.damaged-{stamp}-{n}")
+        n += 1
     shutil.copy2(path, dest)
     os.chmod(dest, 0o600)
     log.error("%s was damaged: kept as %s before saving", path, dest)
@@ -385,6 +393,17 @@ def load_config() -> dict:
     saves are atomic renames (new inode), so a write by any process is seen at once."""
     blob, cfg = _config_cached()
     return pickle.loads(blob) if blob is not None else cfg
+
+
+LANGUAGES = ("en", "fr", "es", "de", "zh", "ja")     # the interface languages; English is the fallback
+
+
+def language(lang: Any = None) -> str:
+    """The interface language: `lang` when given, else the "language" setting; "en" when it is not one of
+    LANGUAGES (a hand-edited config, a language of another version)."""
+    if lang is None:
+        lang = _setting("language")
+    return lang if isinstance(lang, str) and lang in LANGUAGES else "en"
 
 
 def _setting(name: str) -> Any:

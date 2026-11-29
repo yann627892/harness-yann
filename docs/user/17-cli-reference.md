@@ -38,7 +38,7 @@ As root on systemd it also writes the slices of the [CPU priorities](settings-an
 | `--timezone TZ` | IANA name (default: the system zone). Keep it equal to the system zone (`timedatectl`), which cron uses - unless the server clock is kept. An unknown zone is refused |
 | `--system-clock follow\|keep` | `follow`: changing the time zone in the UI also switches the system zone; `keep`: never touch it (shared server), jobs check their schedule in your zone |
 | `--claude-dir PATH` | Claude Code folder for Harness Maxxing (default `~/.claude`; `""` = back to it). Another folder keeps it apart from a Claude Code already used on the server (passed to sessions as `CLAUDE_CONFIG_DIR`) |
-| `--language en\|fr` | interface language |
+| `--language en\|fr\|es\|de\|zh\|ja` | interface language (also the language of what the server writes) |
 | `--secret-from-stdin NAME` | store a secret read from stdin: `claude_oauth_token`, `anthropic_api_key`, `github_update_token` |
 | `--no-crons` | do not create the default jobs |
 | `--quiet`, `--json` | output control |
@@ -268,7 +268,7 @@ installed by Harness (skill `maxxing-theme`).
 |---|---|
 | `maxxing themes list [--json]` | installed themes, and folders that are not usable with the reason |
 | `maxxing themes check FOLDER [--json]` | read a theme like the interface will: what it sets, what is dropped and why (nothing installed) |
-| `maxxing themes install FOLDER [--force]` | check it, then copy it into `<workspace>/themes/<id>/` (`--force` replaces it); refused in an agent's run |
+| `maxxing themes install FOLDER [--force]` | check it (a folder or a zip), then copy it into `<workspace>/themes/<id>/` (`--force` replaces it); refused in an agent's run |
 | `maxxing themes install FOLDER --sha256 HASH [--source TEXT] [--yes] [--read]` | a theme from outside: installs only the content `maxxing community check` reported, and records it |
 | `maxxing themes verify ID` | its advanced CSS was checked with this version of the interface: switch it back on (an update that changes the interface's CSS switches it off); refused in an agent's run |
 | `maxxing themes remove ID` | delete an installed theme (browsers using it go back to its base); refused in an agent's run |
