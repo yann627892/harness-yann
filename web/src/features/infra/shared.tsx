@@ -14,7 +14,7 @@ export const KIND_ICON: Record<InfraKind, LucideIcon> = {
   bucket: Boxes,
   domain: Globe,
 }
-export const PLATFORMS = ['vercel', 'netlify', 'supabase', 'github'] as const
+export const PLATFORMS = ['vercel', 'netlify', 'supabase', 'github', 'ovh'] as const
 
 /** Display name of a provider id (registrar, DNS, host, platform) from server/maxxing/infra (dnsinfo, platforms).
  *  No prototype: a server may be named "constructor" or "toString". */
@@ -83,7 +83,7 @@ export function subtitle(r: InfraResource, t: TFn): string {
         .filter(Boolean)
         .join(' · ')
     case 'server':
-      return [d.os, d.ips?.[0], d.cpus ? `${d.cpus} CPU` : '', d.mem_total ? fmtBytes(d.mem_total) : '', d.disk_free != null ? t('infra.diskFree', { size: fmtBytes(d.disk_free) }) : '']
+      return [d.os, d.ips?.[0], d.cpus ? `${d.cpus} CPU` : '', d.mem_total ? fmtBytes(d.mem_total) : '', d.disk_free != null ? t('infra.diskFree', { size: fmtBytes(d.disk_free) }) : '', d.images?.updates?.length ? t('infra.imagesUpdates', { count: d.images.updates.length }) : '']
         .filter(Boolean)
         .join(' · ')
     case 'worker':

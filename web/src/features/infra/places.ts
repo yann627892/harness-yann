@@ -17,6 +17,7 @@ const PROVIDER_COLOR: Record<string, string> = Object.assign(Object.create(null)
   supabase: 'oklch(0.7 0.15 155)',
   github: 'oklch(0.62 0.02 260)',
   hostinger: 'oklch(0.62 0.17 275)',
+  ovh: 'oklch(0.55 0.15 255)',
   shopify: 'oklch(0.7 0.16 135)',
 })
 // Other servers, in the order of the config.

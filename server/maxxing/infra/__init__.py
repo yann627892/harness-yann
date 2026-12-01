@@ -29,7 +29,7 @@ from typing import Any
 import httpx
 
 from .. import config
-from . import build, connect, dnsinfo, platforms, providers, registry
+from . import build, connect, dnsinfo, images, platforms, providers, registry
 
 log = logging.getLogger("maxxing.infra")
 
@@ -474,6 +474,10 @@ def refresh() -> dict | None:
                 probes[s["name"]] = p
         if added:
             reg = registry.load()
+        try:
+            images.annotate(probes)
+        except Exception as e:  # noqa: BLE001 - the Docker update indicator never stops the refresh
+            log.warning("infra: images check failed: %s", type(e).__name__)
         rdap = _rdap_cache()
         host = build.harness_host(cfg.get("public_url"))
         watched = reg.get("domains") or []

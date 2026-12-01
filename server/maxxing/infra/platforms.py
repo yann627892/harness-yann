@@ -18,12 +18,13 @@ MAXXING_SUPABASE_API (GitHub uses MAXXING_GITHUB_API).
 from __future__ import annotations
 
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 import httpx
 
-from .providers import TIMEOUT, ProviderError, _key, _section
+from .providers import _ODD, TIMEOUT, ProviderError, _key, _section
 
 PLATFORMS = {
     "vercel": {"label": "Vercel", "keys": ("VERCEL_TOKEN", "VERCEL_API_TOKEN"),
@@ -33,6 +34,8 @@ PLATFORMS = {
     "supabase": {"label": "Supabase", "keys": ("SUPABASE_ACCESS_TOKEN", "SUPABASE_TOKEN"),
                  "token_url": "https://supabase.com/dashboard/account/tokens"},
     "github": {"label": "GitHub Pages", "keys": (), "token_url": "https://github.com/settings/personal-access-tokens"},
+    "ovh": {"label": "OVHcloud", "keys": ("OVH_APPLICATION_KEY", "OVH_APPLICATION_SECRET", "OVH_CONSUMER_KEY"),
+            "token_url": "https://eu.api.ovh.com/createToken/"},
 }
 VERIFIED: set[str] = set()                # none seen on a real account with data yet: all beta
 SECTIONS = ("sites", "databases", "buckets", "functions", "domains")
@@ -298,7 +301,70 @@ def github_pages() -> dict:
     return _run(out, {"sites": sites})
 
 
-READERS: dict[str, Callable[[], dict]] = {"vercel": vercel, "netlify": netlify, "supabase": supabase, "github": github_pages}
+# ---- OVHcloud -------------------------------------------------------------------------------------
+# Signed requests (application key + secret + consumer key), read-only GET: domains with expiry, auto-renew, DNS zone.
+# Endpoint: OVH_ENDPOINT (default eu.api.ovh.com; ca.api.ovh.com, api.us.ovhcloud.com) or MAXXING_OVH_API.
+def ovh() -> dict:
+    import hashlib
+    from .. import vault
+    ak, sec, ck = (((vault.get(n) or "").strip()) for n in PLATFORMS["ovh"]["keys"])
+    if not (ak and sec and ck):
+        return {"connected": False, "key": None}
+    base = _api("MAXXING_OVH_API", "https://" + ((vault.get("OVH_ENDPOINT") or "").strip() or "eu.api.ovh.com") + "/1.0")
+    c = httpx.Client(timeout=TIMEOUT, headers={"Accept": "application/json", "User-Agent": "harness-maxxing"})
+    skew: list[int] = []
+
+    def get(path: str, params: dict | None = None) -> Any:
+        if not skew:
+            skew.append(int(c.get(base + "/auth/time").text.strip()) - int(time.time()))
+        ts = str(int(time.time()) + skew[0])
+        url = base + path + (("?" + "&".join(f"{k}={v}" for k, v in params.items())) if params else "")
+        sig = "$1$" + hashlib.sha1("+".join([sec, ck, "GET", url, "", ts]).encode()).hexdigest()
+        r = c.get(url, headers={"X-Ovh-Application": ak, "X-Ovh-Consumer": ck, "X-Ovh-Timestamp": ts, "X-Ovh-Signature": sig})
+        if r.status_code in (401, 403):
+            raise ProviderError("missing_permission", "the OVHcloud key is refused for this")
+        if r.status_code >= 400:
+            raise ProviderError("api_error", f"OVHcloud answered {r.status_code}")
+        try:
+            return r.json()
+        except ValueError:
+            raise ProviderError("bad_response", "OVHcloud answered something that is not JSON") from None
+
+    out: dict[str, Any] = {"connected": True, "key": PLATFORMS["ovh"]["keys"][0]}
+
+    def domains():
+        def one(name: str) -> dict:
+            d = {"name": name, "registrar": True, "dns": False}
+            try:
+                si = get(f"/domain/{name}/serviceInfos")
+                d["expires"] = si.get("expiration")
+                d["auto_renew"] = (si.get("renew") or {}).get("automatic")
+            except (ProviderError, *_ODD):
+                pass
+            try:
+                zone = get(f"/domain/zone/{name}")
+                d["dns"] = True
+                d["name_servers"] = zone.get("nameServers") or []
+                recs = []
+                for typ in ("A", "AAAA", "CNAME"):
+                    for rid in get(f"/domain/zone/{name}/record", {"fieldType": typ})[:100]:
+                        rec = get(f"/domain/zone/{name}/record/{rid}")
+                        if rec.get("target"):
+                            recs.append({"type": typ, "name": rec.get("subDomain") or "@", "content": rec["target"]})
+                d["records"] = recs
+            except (ProviderError, *_ODD):
+                pass                                      # a domain registered at OVH but whose DNS is elsewhere
+            return d
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            return list(ex.map(one, get("/domain")[:MAX_ITEMS]))
+    try:
+        return _run(out, {"domains": domains})
+    finally:
+        c.close()
+
+
+READERS: dict[str, Callable[[], dict]] = {"vercel": vercel, "netlify": netlify, "supabase": supabase, "github": github_pages,
+                                           "ovh": ovh}
 
 
 def read_all() -> dict[str, dict]:

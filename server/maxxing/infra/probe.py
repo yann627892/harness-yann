@@ -194,7 +194,36 @@ def containers():
         if item["compose_dir"]:
             item["repo"] = repo_of(item["compose_dir"])
         out.append(item)
+    _repo_digests(out)
     return out
+
+
+def _repo_digests(items):
+    """`repo_digests` of each container's image (["nginx@sha256:..."]; empty for an image built here): lets the server
+    compare it to the registry (images.py). Two docker calls for all containers; any failure leaves the field unset."""
+    if not items:
+        return
+    code, txt = run(["docker", "inspect", "--format", "{{.Id}}|{{.Image}}", *[c["id"] for c in items]], timeout=8)
+    if code != 0:
+        return
+    image_of = {}
+    for line in txt.splitlines():
+        cid, _, img = line.partition("|")
+        image_of[cid[:12]] = img.strip()
+    code, txt = run(["docker", "image", "inspect", "--format", "{{.Id}}|{{json .RepoDigests}}", *sorted(set(image_of.values()))],
+                    timeout=8)
+    if code != 0:
+        return
+    digests = {}
+    for line in txt.splitlines():
+        iid, _, js = line.partition("|")
+        try:
+            digests[iid.strip()] = [d for d in json.loads(js) or [] if isinstance(d, str)]
+        except ValueError:
+            continue
+    for c in items:
+        if image_of.get(c["id"]) in digests:
+            c["repo_digests"] = digests[image_of[c["id"]]]
 
 
 # ---- web servers --------------------------------------------------------------------------------

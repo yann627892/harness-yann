@@ -299,6 +299,17 @@ function Details({ r, t, lang }: { r: InfraResource; t: TFn; lang: string }) {
     add(t('infra.d.disk'), d.disk_total ? `${fmtBytes(d.disk_free)} / ${fmtBytes(d.disk_total)}` : null)
     add(t('infra.d.load'), d.load?.join(' '))
     add(t('infra.d.web'), (d.web_servers || []).join(', '))
+    if (d.images?.total)
+      add(
+        t('infra.d.images'),
+        d.images.updates.length ? (
+          <span className="text-warning">
+            {t('infra.imagesUpdates', { count: d.images.updates.length })} : {d.images.updates.map((u: { container: string; image: string }) => `${u.container} (${u.image})`).join(', ')}
+          </span>
+        ) : (
+          t('infra.imagesUpToDate', { count: d.images.current })
+        ),
+      )
     if (d.hostinger) add('Hostinger', `${d.hostinger.plan || ''} · ${d.hostinger.state || ''}`)
     if (d.not_connected) add('SSH', <span className="text-warning">{t('infra.notConnected')}</span>)
   }

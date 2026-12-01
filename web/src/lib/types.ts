@@ -1422,7 +1422,7 @@ export type InfraView = {
   took_ms: number | null
   harness_host: string | null
   sources: { servers?: Record<string, { ok: boolean; error: string | null; took_ms: number | null }>; cloudflare?: InfraSource; hostinger?: InfraSource } & Partial<
-    Record<'vercel' | 'netlify' | 'supabase' | 'github', InfraSource>
+    Record<'vercel' | 'netlify' | 'supabase' | 'github' | 'ovh', InfraSource>
   >
   resources: InfraResource[]
   servers: { name: string; label?: string; host: string; user: string; port: number; note: string }[]

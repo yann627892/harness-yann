@@ -525,6 +525,12 @@ New:
 - **Run a command on a server from the Infra page.** **Run a command** opens a window where you pick a server and
   type a command; the exit code, the output and the duration come back in the same window, with nothing to install
   on the server.
+- **OVHcloud domains in the Infra page.** With an OVHcloud application key, secret and consumer key in Settings ->
+  Keys, the Infra page lists the domains bought there with their expiry date, automatic renewal and DNS zone
+  records, next to the other hosting platforms.
+- **Docker image updates on each server.** The Infra page compares every container's image digest with its registry
+  (Docker Hub, ghcr.io, quay.io...) and says which images have a newer version, or that they are up to date. It is
+  read-only: nothing is pulled, restarted or changed.
 
 Changed:
 - **Intelligence on a gateway model.** Claude Code caps a level the model does not support at the highest one it

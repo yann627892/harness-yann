@@ -122,7 +122,7 @@ def _status(snap: dict | None) -> int:
     src = snap.get("sources") or {}
     for n, s in (src.get("servers") or {}).items():
         print(f"  server {n:<20} {'ok' if s.get('ok') else 'ERROR ' + str(s.get('error'))}")
-    for prov in ("cloudflare", "hostinger", "vercel", "netlify", "supabase", "github"):
+    for prov in ("cloudflare", "hostinger", "vercel", "netlify", "supabase", "github", "ovh"):
         s = src.get(prov) or {}
         if not s.get("connected"):
             print(f"  {prov:<27} not connected (no key in Settings -> Keys)")

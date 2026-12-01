@@ -125,6 +125,13 @@ def build(probes: dict[str, dict], servers: list[dict], cf: dict | None, hst: di
                "disk_free": sv.get("disk_free"), "load": sv.get("load"), "uptime_s": sv.get("uptime_s"),
                "hostname": sv.get("hostname"), "web_servers": p.get("web_servers") or [], "probe_ms": p.get("took_ms"),
                "probe_errors": p.get("errors") or {}, "collected_at": p.get("collected_at")}
+        conts = [c for c in p.get("containers") or [] if isinstance(c, dict) and c.get("update")]
+        if conts:                                           # Docker images checked against their registry (images.py)
+            det["images"] = {"total": len(conts),
+                             "updates": [{"container": c.get("name"), "image": c.get("image")} for c in conts if c["update"] == "available"],
+                             "current": sum(c["update"] == "current" for c in conts),
+                             "unknown": sum(c["update"] == "unknown" for c in conts),
+                             "local": sum(c["update"] == "local" for c in conts)}
         r = add(_res(rid, "server", "this server" if name == LOCAL else (s.get("label") or name), name, "server", details=det))
         if name == LOCAL:
             r["details"]["this"] = True

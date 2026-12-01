@@ -9,8 +9,8 @@
 
 > ### Unofficial fork of Harness Maxxing
 >
-> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.0.0-alpha.156), this
-> fork adds three things:
+> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.0.0-alpha.180), this
+> fork adds five things:
 >
 > - **Several Anthropic-compatible LLM gateways at once** - OpenCode Zen, OpenCode Go, OpenRouter or a custom
 >   endpoint, side by side with a subscription token or an API key. Each session picks its credential with its
@@ -18,6 +18,8 @@
 > - **Suggested replies** above the message box (written by the smallest model, one call per idle turn, can be
 >   turned off).
 > - **Run a command** on a server from the Infra page, with its exit code, output and duration.
+> - **OVHcloud domains** in the Infra page: expiry date, auto-renew and DNS zone records, read from the OVHcloud API.
+> - **Docker image updates** on each server's Infra details, read-only: nothing is pulled or restarted.
 >
 > Every `maxxing update` brings upstream's versions plus these changes.
 > Install: `REPO=yann627892/harness-yann BRANCH=stable sh install.sh` -

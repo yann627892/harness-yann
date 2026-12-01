@@ -1,7 +1,7 @@
 # This fork
 
 **Harness Yann** (`yann627892/harness-yann`) is an unofficial fork of Harness Maxxing
-(`makushingu/harness-maxxing`) plus three features kept on top of upstream. It follows upstream `stable` closely:
+(`makushingu/harness-maxxing`) plus five features kept on top of upstream. It follows upstream `stable` closely:
 every update is a merge, not a rebase, so `maxxing update` on the server gets upstream's versions **and** these
 features. `NOTICE.md` states the filiation and what the Fair Source license allows; the repository, its releases
 and any listing must not use the names "Harness Maxxing" or "Maxxing" beyond saying the work is based on them.
@@ -16,6 +16,8 @@ Branches: `stable` and `gateway-providers` are the same commit (the server updat
 | Several LLM gateways at once (OpenCode Zen, OpenCode Go, OpenRouter, custom) beside a token or an API key; each session picks its credential with its model | Settings -> Claude -> Gateway; model picker tags; `provider` on sessions; `POST /api/claude/auth` | `server/maxxing/gateway.py`, `api/claude.py`, `claude_auth.py`, `sessions/spawn.py` (`claude_env`), `sessions/runner.py`, `sessions/service.py` (`_check_provider`, `public`), `web/src/features/claude/ClaudeConnect.tsx`, `web/src/pages/sessions/Widgets.tsx` |
 | Follow-up suggestions above the composer (small model, one call per idle turn, cache + per-session lock) | `GET /api/sessions/{id}/suggestions`; Settings -> Claude -> Follow-up suggestions (`config.suggestions`, default `true`) | `server/maxxing/sessions/suggest.py`, `api/sessions.py`, `web/src/pages/sessions/Composer.tsx`, `Column.tsx` |
 | Run a command on a server from the Infra page | `POST /api/infra/exec`; **Run a command** | `server/maxxing/api/infra.py`, `web/src/features/infra/RunCommand.tsx`, `InfraPage.tsx` |
+| OVHcloud as an Infra source: domains with expiry/auto-renew and DNS zone records | Settings -> Keys -> OVHcloud (`OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY`, optional `OVH_ENDPOINT`); Infra page | `server/maxxing/infra/platforms.py` (`ovh`), `web/src/features/infra/{shared,places}.tsx` |
+| Docker image update indicator (read-only, never pulls or restarts) | Infra -> a server's details: images to update, or up to date | `server/maxxing/infra/{probe,images,build}.py`, `web/src/features/infra/{InfraPage,shared}.tsx` |
 
 State: `config.json` `gateways = {id: {provider, base_url, models}}` + `secrets.json`
 `gateway_key_<id>`; `config.json` `suggestions`. An older install's single gateway (`config.gateway`,

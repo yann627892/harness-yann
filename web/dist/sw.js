@@ -12,8 +12,8 @@
  * POST /api/push/pending (same origin, the app's cookie) what to show, one notification per session or per event of
  * the Notifications feed (with its Allow / Deny buttons when it waits for an answer); a tap opens it.
  */
-const VERSION = "5b1317025e84"
-const PRECACHE = ["/assets/index-B9v_x8Jn.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-C5MsgHI_.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-BDDi165K.js","/assets/pwa-CG09SY0R.js","/assets/files-DHYKpXAC.js","/assets/toast-CyEfhEy7.js","/assets/vendor-ui-frGWvPt-.js","/assets/queries-3SSOT-rT.js","/assets/upload-BNtoRsC6.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/chevron-right-B1DLb8VQ.js","/assets/list-checks-QHA9z6pg.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-DpXxKMUz.js","/assets/index-Dm-amCzI.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
+const VERSION = "e44cb141540c"
+const PRECACHE = ["/assets/index-DMmxxsJY.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-DY85HFRO.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-BDN8Inir.js","/assets/pwa-CG09SY0R.js","/assets/files-BN2-0cQh.js","/assets/toast-BysdtM2k.js","/assets/vendor-ui-frGWvPt-.js","/assets/queries-CMC8s2Gi.js","/assets/upload-w0ZgSkBC.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/chevron-right-B1DLb8VQ.js","/assets/list-checks-QHA9z6pg.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-C3TiRnzm.js","/assets/index-Dm-amCzI.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
 const SHELL = `mx-shell-${VERSION}`
 const ASSETS = `mx-assets-${VERSION}`
 const OFFLINE = '/offline.html'
