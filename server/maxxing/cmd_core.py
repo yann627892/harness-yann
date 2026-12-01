@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from . import __version__, cli, config
+from . import __version__, cli, config, mac, pkg
 
 SERVICE = "claude-maxxing"
 UNIT_PATH = Path("/etc/systemd/system/claude-maxxing.service")
@@ -34,6 +34,20 @@ JOBS_SLICE_PATH = Path("/etc/systemd/system/maxxing-jobs.slice")
 SYSTEMD_DIR = Path("/run/systemd/system")          # present when systemd is PID 1
 CADDYFILE = Path("/etc/caddy/Caddyfile")
 BIN_LINK = Path("/usr/local/bin/maxxing")
+USER_MODE = config.user_mode()
+if USER_MODE:                                       # installed without root: the user's own unit and command
+    UNIT_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd" / "user" / "claude-maxxing.service"
+    BIN_LINK = Path.home() / ".local" / "bin" / "maxxing"
+SYSTEMCTL = " ".join(config.sd())                   # as typed in the hints: "systemctl" or "systemctl --user"
+JOURNALCTL = " ".join(config.sd("journalctl"))
+RESTART_CMD = f"{SYSTEMCTL} restart {SERVICE}"       # as typed in the hints
+STATUS_CMD = f"{SYSTEMCTL} status {SERVICE}"
+LOGS_CMD = f"{JOURNALCTL} -u {SERVICE} -n 50 --no-pager"
+if mac.is_mac():                                    # macOS: a launchd agent of the user, its output in a file
+    UNIT_PATH = mac.plist_path()
+    RESTART_CMD = f"launchctl kickstart -k gui/$(id -u)/{mac.LABEL}"
+    STATUS_CMD = f"launchctl print gui/$(id -u)/{mac.LABEL}"
+    LOGS_CMD = f"tail -n 50 {mac.log_path()}"
 PRODUCT_SKILLS_EXTRA = ("memory", "memory-compaction", "video-motion-design", "pdf-document", "image-edit",
                         "seo-audit", "web-scraping")                     # + every skill named maxxing-*
 UPDATE_TOKEN = "github_update_token"
@@ -96,9 +110,13 @@ def run(cmd: list[str], timeout: float = 60, cwd: str | Path | None = None,
 
 
 def systemctl(*args: str, timeout: float = 60) -> tuple[int, str]:
+    if mac.is_mac():                                # launchd: our own agent only
+        if args and (args[-1] == SERVICE or args[0] == "daemon-reload"):
+            return mac.service(args[0])
+        return 127, "no systemd on macOS"
     if not Path("/run/systemd/system").is_dir():
         return 127, "systemd is not running"
-    return run(["systemctl", *args], timeout=timeout)
+    return run([*config.sd(), *args], timeout=timeout)
 
 
 def http_get(url: str, timeout: float = 6) -> tuple[int, str]:
@@ -575,7 +593,7 @@ def check_cpu_priorities() -> Check | None:
         code, out = systemctl("show", "-p", "Slice", "--value", SERVICE, timeout=10)
         if code == 0 and out.strip() and out.strip() != cpu.SLICES[cpu.LIVE]:
             return _c("cpu_priorities", INFO, "CPU priorities on, the server joins its slice at its next restart",
-                      f"now in {out.strip()}", f"systemctl restart {SERVICE}  (a few seconds without the UI)")
+                      f"now in {out.strip()}", f"{RESTART_CMD}  (a few seconds without the UI)")
     return _c("cpu_priorities", OK, f"CPU priorities {state}" + ("" if state == "on" else " (equal weights)"))
 
 
@@ -776,6 +794,8 @@ def claude_bin() -> str | None:
 
 
 def uv_bin() -> str | None:
+    if USER_MODE and (home() / ".local" / "bin" / "uv").exists():     # the user's own, not the system's
+        return str(home() / ".local" / "bin" / "uv")
     if Path("/usr/local/bin/uv").exists():            # the pinned one (deps.toml) before any other on PATH
         return "/usr/local/bin/uv"
     p = home() / ".local" / "bin" / "uv"
@@ -808,6 +828,8 @@ def claude_auth() -> tuple[str | None, str]:
 
 def _listen_addrs(port: int) -> list[str]:
     """Addresses listening on TCP `port` (from /proc/net/tcp*)."""
+    if mac.is_mac():
+        return mac.listen_addrs(port)
     out = []
     for fn, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
         try:
@@ -1017,7 +1039,30 @@ def check_service() -> Check:
     if state == "active":
         return _c("service", OK, f"service {SERVICE} active")
     return _c("service", FAIL, f"service {SERVICE} {state}", "",
-              f"journalctl -u {SERVICE} -n 50 --no-pager ; systemctl restart {SERVICE}")
+              f"{LOGS_CMD} ; {RESTART_CMD}")
+
+
+def is_wsl(osrelease: str = "/proc/sys/kernel/osrelease") -> bool:
+    """Inside Windows Subsystem for Linux (its kernel says so)."""
+    try:
+        return "microsoft" in Path(osrelease).read_text().lower()
+    except OSError:
+        return False
+
+
+def check_wsl(osrelease: str = "/proc/sys/kernel/osrelease", systemd_dir: str = "/run/systemd/system") -> Check | None:
+    """Windows (WSL 2): systemd must run in the distribution, and Windows stops a distribution nobody uses - the
+    scheduled task of install.ps1 keeps it running (it cannot be seen from here, so it is only a reminder)."""
+    if not is_wsl(osrelease):
+        return None
+    if not Path(systemd_dir).is_dir():
+        return _c("wsl", WARN, "WSL: systemd is off in this distribution", "the service cannot run without it",
+                  "printf '[boot]\\nsystemd=true\\n' >> /etc/wsl.conf ; then in Windows: wsl --shutdown")
+    return _c("wsl", INFO, "WSL: systemd runs",
+              "Windows stops this distribution when nothing uses it, and Harness Maxxing with it; the task "
+              "'Harness Maxxing (WSL)' (Windows Task Scheduler, made by install.ps1) keeps it running",
+              "if Harness Maxxing stops when you close your terminals: run install.ps1 again, or in PowerShell: "
+              "Start-ScheduledTask -TaskName 'Harness Maxxing (WSL)'")
 
 
 def hardening_path() -> Path:
@@ -1050,7 +1095,7 @@ def ensure_service_memory() -> str:
 
 
 def check_hardening() -> Check | None:
-    if not UNIT_PATH.exists():
+    if USER_MODE or not UNIT_PATH.exists():       # a user's unit cannot take these settings
         return None
     p = hardening_path()
     if not p.is_file():
@@ -1127,6 +1172,9 @@ SMALL_RAM_MB = 4096                      # under 4 GiB (a "4 GB" VPS reports ~3.
 def check_memory() -> Check | None:
     """A small server without swap: every running Claude turn takes 200-300 MB, so a few at once (plus the
     service, a build...) can make the kernel kill one."""
+    if mac.is_mac():                                # macOS grows its swap by itself: only the amount of RAM is told
+        ram = mac.meminfo()["total"] // (1024 * 1024)
+        return _c("memory", OK, f"{ram / 1024:.1f} GB of RAM") if ram else None
     try:
         info = {k: int(v.split()[0]) for k, v in (l.split(":", 1) for l in MEMINFO.read_text().splitlines() if ":" in l)}
     except (OSError, ValueError):
@@ -1212,7 +1260,7 @@ def check_http(cfg: dict) -> Check:
             v = "?"
         return _c("http", OK, f"server answers on {url} (version {v})")
     return _c("http", FAIL, "server does not answer", f"{url}: {status or body}",
-              f"systemctl status {SERVICE} ; journalctl -u {SERVICE} -n 50 --no-pager")
+              f"{STATUS_CMD} ; {LOGS_CMD}")
 
 
 def check_public_url(cfg: dict) -> Check:
@@ -1236,6 +1284,8 @@ def check_public_url(cfg: dict) -> Check:
 
 
 def check_caddy(cfg: dict) -> Check | None:
+    if USER_MODE:                                 # the system's Caddy is not ours to check
+        return None
     if not CADDY_SITE.exists() and (config.STATE / "reverse-proxy.conf").exists():
         return _c("caddy", OK, "served by your own web server (no Caddy)", str(config.STATE / "reverse-proxy.conf"))
     if not CADDY_SITE.exists():
@@ -1270,7 +1320,13 @@ def check_crontab() -> Check | None:
     enabled = [j for j in jobs if j.get("enabled")]
     text = _crontab_text()
     if text is None:
-        return _c("crontab", FAIL, "cron is not installed", "", "apt-get install -y cron && systemctl enable --now cron")
+        if mac.is_mac():
+            fix = "crontab is part of macOS (/usr/bin/crontab): check that /usr/bin is in your PATH"
+        elif config.user_mode():
+            fix = f"ask an administrator of this machine: sudo {pkg.hint('cron')} && sudo systemctl enable --now {pkg.cron_service()}"
+        else:
+            fix = f"{pkg.hint('cron')} && systemctl enable --now {pkg.cron_service()}"
+        return _c("crontab", FAIL, "cron is not installed", "", fix)
     missing = [j.get("name") or j.get("id") for j in enabled if str(j.get("id", "\0")) not in text]
     if missing:
         return _c("crontab", WARN, f"{len(missing)} enabled job(s) missing from the crontab",
@@ -1286,10 +1342,15 @@ def check_timezone(cfg: dict) -> Check:
     if cfg.get("system_clock") == "keep":
         return _c("timezone", OK, f"time zone {want}, server clock kept at {sys_tz}",
                   "jobs check their schedule in the configured zone (system_clock = keep)")
+    if mac.is_mac():
+        change = f"sudo systemsetup -settimezone {want}"
+    elif config.user_mode():
+        change = f"ask an administrator: sudo timedatectl set-timezone {want} && sudo systemctl restart {pkg.cron_service()}"
+    else:
+        change = f"timedatectl set-timezone {want} && systemctl restart {pkg.cron_service()}"
     return _c("timezone", WARN, f"config time zone {want} differs from the system zone {sys_tz}",
               "scheduled jobs fire in the system zone, the UI shows times in the config zone",
-              f"timedatectl set-timezone {want} && systemctl restart cron "
-              f"(or: maxxing init --timezone {sys_tz})")
+              f"{change} (or: maxxing init --timezone {sys_tz})")
 
 
 def check_telegram(cfg: dict) -> Check:
@@ -1325,7 +1386,7 @@ def check_telegram(cfg: dict) -> Check:
         return _c("telegram", WARN, "Telegram linked but the server is not reading its messages" + two,
                   f"poller stopped; last answer from Telegram {seen}"
                   + (f"; {st['poll_error']}" if st.get("poll_error") else ""),
-                  f"systemctl restart {SERVICE} ; maxxing telegram status")
+                  f"{RESTART_CMD} ; maxxing telegram status")
     if st.get("poll_error"):
         return _c("telegram", WARN, "Telegram linked, the poller reports an error" + two, str(st["poll_error"]),
                   "maxxing telegram test")
@@ -1496,7 +1557,7 @@ def foreign_owned(prefix: Path, limit: int = 20) -> list[str]:
                 st = p.lstat()
             except OSError:
                 continue
-            if st.st_uid != 0 or st.st_gid != 0:
+            if st.st_uid != os.geteuid() or (not USER_MODE and st.st_gid != 0):
                 bad.append(str(p))
             if p.is_dir() and not p.is_symlink():
                 with contextlib.suppress(OSError):
@@ -1542,19 +1603,25 @@ def _run_ok(cmd: list[str]) -> tuple[bool, str]:
 
 def check_security() -> Check:
     """Firewall (ufw), fail2ban, automatic security updates: set by the installer; warning only."""
+    if USER_MODE:
+        return _c("security", INFO, "installed without root: the firewall and the security updates of this machine "
+                  "are its administrator's", "the server listens on this machine only unless you chose Tailscale")
     missing = []
     in_container = _run_ok(["systemd-detect-virt", "-cq"])[0]
     if not in_container:
         ok, out = _run_ok(["ufw", "status"])
-        if not ok or "Status: active" not in out:
+        if (not ok or "Status: active" not in out) and not _run_ok(["firewall-cmd", "--state"])[0]:   # Fedora's own
             missing.append("firewall")
     if not _run_ok(["systemctl", "is-active", "--quiet", "fail2ban"])[0]:
         missing.append("fail2ban")
-    if not _run_ok(["systemctl", "is-enabled", "--quiet", "unattended-upgrades"])[0]:
+    updates = {"apt": ["unattended-upgrades"], "dnf": ["dnf5-automatic.timer", "dnf-automatic-install.timer", "dnf-automatic.timer"]}
+    units = updates.get(pkg.manager() or "apt")       # Arch (pacman) has no automatic updates: nothing to ask for
+    if units and not any(_run_ok(["systemctl", "is-enabled", "--quiet", u])[0] for u in units):
         missing.append("security updates")
     if not missing:
-        return _c("security", OK, "firewall, fail2ban and security updates active" if not in_container
-                  else "fail2ban and security updates active (firewall: the container's host)")
+        what = "fail2ban and security updates" if units else "fail2ban"
+        return _c("security", OK, f"firewall, {what} active" if not in_container
+                  else f"{what} active (firewall: the container's host)")
     return _c("security", WARN, f"server hardening incomplete ({', '.join(missing)})", "",
               f"bash {config.CODE}/install.sh --secure")
 
@@ -1626,7 +1693,8 @@ def check_disk(cfg: dict) -> Check:
     free_gb, pct = du.free / 1e9, 100 * (du.total - du.free) / du.total
     lvl = FAIL if free_gb < 1 else WARN if (free_gb < 5 or pct > 90) else OK
     return _c("disk", lvl, f"disk {pct:.0f}% used, {free_gb:.1f} GB free", str(p),
-              "" if lvl == OK else "free space: journalctl --vacuum-size=200M ; apt-get clean ; check ~/.claude/projects")
+              "" if lvl == OK else "free space: " + ("" if mac.is_mac() else "journalctl --vacuum-size=200M ; ")
+              + f"{' '.join(pkg.clean_cmd())} ; check ~/.claude/projects")
 
 
 def check_workspace(cfg: dict) -> Check:
@@ -1772,7 +1840,7 @@ def collect_checks(live: bool = False, fetch: bool = True, deps: bool = False) -
     steps: list[Callable[[], Check | None]] = [
         check_python, check_uv, check_claude_cli, lambda: check_claude_version(fetch), lambda: check_claude_auth(live),
         lambda: check_skill_listing(cfg), check_setup,
-        check_service, check_hardening, lambda: check_caddy_site(cfg), check_infra_paths, lambda: check_bind(cfg), lambda: check_http(cfg), lambda: check_public_url(cfg),
+        check_service, check_wsl, check_hardening, lambda: check_caddy_site(cfg), check_infra_paths, lambda: check_bind(cfg), lambda: check_http(cfg), lambda: check_public_url(cfg),
         lambda: check_caddy(cfg), check_crontab, lambda: check_timezone(cfg), lambda: check_telegram(cfg), lambda: check_backup(cfg), check_voice, check_tools, check_stale_units, check_cpu_priorities, check_agent_sandbox, check_permissions, check_browser, check_devices, check_managed_deps, check_security, check_state_files, check_secrets_store,
         lambda: check_disk(cfg), check_memory, lambda: check_workspace(cfg), check_skills, check_web,
         check_license, lambda: check_git(fetch), check_update_signature,
@@ -2371,7 +2439,8 @@ def _autosave(dirty: list[str]) -> bool:
     try:
         it = customs.save("Unsaved changes found by the update",
                           why=f"auto-saved by maxxing update ({', '.join(dirty[:5])}) - "
-                              f"give it a real title and reason (topic {update_topic()})")
+                              f"give it a real title and reason (topic {update_topic()})",
+                          in_update=True)                   # this process holds update/lock
     except customs.CustomError as e:
         line(FAIL, "uncommitted changes in the code directory cannot be kept", str(e))
         return False
@@ -2864,7 +2933,7 @@ def cmd_harden(a) -> int:
         line(FAIL, "systemctl daemon-reload failed", out.strip()[-300:])
         return 1
     if a.no_restart:
-        line(INFO, f"takes effect at the next restart: systemctl restart {SERVICE}")
+        line(INFO, f"takes effect at the next restart: {RESTART_CMD}")
         return 0
     code, out = systemctl("restart", SERVICE, timeout=60)
     if code == 0 and _healthy(__version__):
@@ -2878,7 +2947,7 @@ def cmd_harden(a) -> int:
         p.write_text(before)
     systemctl("daemon-reload", timeout=60)
     systemctl("restart", SERVICE, timeout=60)
-    line(WARN, "previous service settings restored", f"journalctl -u {SERVICE} -n 50 --no-pager")
+    line(WARN, "previous service settings restored", LOGS_CMD)
     return 1
 
 
@@ -2910,15 +2979,16 @@ def cmd_uninstall(a) -> int:
         with contextlib.suppress(OSError):
             hardening_path().parent.rmdir()
     from . import cpu
-    for p in (JOBS_SLICE_PATH, cpu.SLICE_DIR / cpu.SLICES[cpu.LIVE], cpu.SLICE_DIR / cpu.SLICES[cpu.NORMAL],
-              service_cpu_path()):
-        p.unlink(missing_ok=True)
+    for p in () if USER_MODE else (JOBS_SLICE_PATH, cpu.SLICE_DIR / cpu.SLICES[cpu.LIVE],
+                                   cpu.SLICE_DIR / cpu.SLICES[cpu.NORMAL], service_cpu_path()):
+        p.unlink(missing_ok=True)       # system files: an installation without root never wrote them
     if UNIT_PATH.exists():
         UNIT_PATH.unlink()
         systemctl("daemon-reload")
     line(OK, f"service {SERVICE} removed")
     try:
-        line(OK, remove_caddy_site())
+        if not USER_MODE:
+            line(OK, remove_caddy_site())
     except OSError as e:                               # the next steps still run
         line(WARN, f"Caddy site not removed: {e}")
     line(OK, remove_crontab_block())
@@ -2927,7 +2997,8 @@ def cmd_uninstall(a) -> int:
         if d.is_dir() and not d.is_symlink():
             shutil.rmtree(d, ignore_errors=True)
     line(OK, "product skills removed")
-    if BIN_LINK.is_symlink() or (BIN_LINK.is_file() and "claude-maxxing" in BIN_LINK.read_text(errors="ignore")):
+    if BIN_LINK.is_symlink() or (
+            BIN_LINK.is_file() and any(k in BIN_LINK.read_text(errors="ignore") for k in ("claude-maxxing", "Harness Maxxing command"))):
         BIN_LINK.unlink()
         line(OK, f"{BIN_LINK} removed")
     _uninstall_components(changed, a.purge)
@@ -2938,6 +3009,9 @@ def cmd_uninstall(a) -> int:
             line(WARN, f"{config.CODE} does not look like an install directory - kept")
         if _is_state_dir(config.STATE):
             _purge_dir(config.STATE, "state")
+            if USER_MODE:                              # ~/.harness-maxxing, once empty
+                with contextlib.suppress(OSError):
+                    config.STATE.parent.rmdir()
         elif config.STATE.is_dir():
             line(WARN, f"{config.STATE} does not look like a Harness Maxxing state directory (no config.json) - kept")
     if a.purge_workspace:
@@ -2956,6 +3030,8 @@ def cmd_uninstall(a) -> int:
     for c in changed:                                  # what install.sh changed on this server
         if c == "ufw enabled":
             line(INFO, "the installer turned the ufw firewall on - `ufw disable` turns it off")
+        elif c == "firewalld enabled":
+            line(INFO, "the installer turned the firewalld firewall on - `systemctl disable --now firewalld` turns it off")
         elif c == "ssh key-only":
             line(INFO, "the installer turned SSH password logins off (kept: safer) - to undo: "
                        "rm /etc/ssh/sshd_config.d/01-harness-maxxing.conf && systemctl reload ssh")
@@ -2985,13 +3061,19 @@ def _uninstall_components(changed: list[str], purge: bool) -> None:
                     text = link.read_text(errors="ignore")[:400]
             if (link.is_symlink() and os.readlink(link).startswith(str(config.STATE))) or "Harness Maxxing wrapper" in text:
                 link.unlink()
-    line(OK, "tool commands removed from /usr/local/bin (scrapling, node...)")
-    if F2B_JAIL.is_file():
+    if purge and deps.LINK_DIR.is_dir():               # any other link into the state folder (uv's python3.x) would dangle
+        for link in deps.LINK_DIR.iterdir():
+            if link.is_symlink() and os.readlink(link).startswith(str(config.STATE) + os.sep):
+                link.unlink()
+    line(OK, f"tool commands removed from {deps.LINK_DIR} (scrapling, node...)")
+    if USER_MODE:                                      # no root: the jail, the proxy address and the rest are the system's
+        pass
+    elif F2B_JAIL.is_file():
         F2B_JAIL.unlink()
         systemctl("try-restart", "fail2ban", timeout=60)
         line(OK, f"fail2ban jail removed ({F2B_JAIL})")
     from . import proxylisten
-    if proxylisten.saved(config.load_config()):
+    if not USER_MODE and proxylisten.saved(config.load_config()):
         r = proxylisten.disable()
         line(OK, f"proxy address {r['was']} closed" + (" and its ufw rules removed" if r["ufw"] else ""),
              "remove the harness-maxxing block from your Traefik")
@@ -3011,7 +3093,7 @@ def _uninstall_components(changed: list[str], purge: bool) -> None:
     if "caddy installed" in changed:
         c = deps.get("caddy")
         systemctl("disable", "--now", "caddy", timeout=60)
-        code, out = run(["apt-get", "purge", "-y", "-qq", c["package"]], timeout=600,
+        code, out = run(pkg.purge_cmd(c["package"]), timeout=600,
                         env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
         for f in [Path(x) for x in c["remove"]] + [CADDY_ADMIN_DROPIN]:
             with contextlib.suppress(OSError):

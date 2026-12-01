@@ -208,11 +208,11 @@ def parse_color(v: str) -> tuple[float, float, float, float] | None:
         except (ValueError, IndexError):
             return None
         parts = parts[:i]
-    elif fn in ("rgba", "hsla") and len(parts) == 4:
-        alpha = _num(parts.pop(), 1.0)
-    if len(parts) != 3:
+    if len(parts) not in (3, 4) or len(parts) == 4 and ("/" in body or fn not in ("rgba", "hsla")):
         return None
     try:
+        if len(parts) == 4:
+            alpha = _num(parts.pop(), 1.0)
         if fn in ("rgb", "rgba"):
             r, g, b = (_num(p, 255.0) for p in parts)
             return (_clip(r), _clip(g), _clip(b), _clip(alpha))
@@ -224,7 +224,7 @@ def parse_color(v: str) -> tuple[float, float, float, float] | None:
             return (*_oklab(L, C * math.cos(math.radians(H)), C * math.sin(math.radians(H))), _clip(alpha))
         if fn == "oklab":
             return (*_oklab(_num(parts[0], 1.0), float(parts[1]), float(parts[2])), _clip(alpha))
-    except ValueError:
+    except (ValueError, OverflowError):                 # OverflowError: oklch(1e120 0 0), cubed
         return None
     return None
 
@@ -356,6 +356,8 @@ _CSS_BANNED = [
     (re.compile(r"@(?!media\b|supports\b|container\b)[a-z-]+", re.I), "only @media, @supports and @container"),
     (re.compile(r"expression\s*\(|javascript:|-moz-binding|behavior\s*:", re.I), "nothing that runs code"),
     (re.compile(r"position\s*:\s*(fixed|var\s*\()", re.I), "no position: fixed nor var() (nothing may cover the app)"),
+    (re.compile(r"(?<![\w.#-])(?:html|body|:root|&)(?:[.#\[:(][^\s,{>+~]*?)?::?(?:before|after|backdrop)\b", re.I),
+     "no ::before nor ::after on the page itself (&, html, body, :root): nothing may cover the app"),
     (re.compile(r"[<\\]"), "no < and no backslash"),
     (re.compile(r"\b(?:if|attr)\s*\(", re.I), "no if() nor attr()"),
     (re.compile(r"z-index\s*:(?!\s*(?:-?\d|auto|inherit|initial|unset|revert)\s*(?:!important\s*)?(?:[;}]|$))",

@@ -100,10 +100,15 @@ class Mock:
         self.stop()
         raise RuntimeError("the mock server did not start (node web/mock/server.mjs)")
 
-    def call(self, method: str, path: str, body: dict | None = None) -> None:
-        req = urllib.request.Request(self.base + path, data=json.dumps(body or {}).encode(), method=method,
+    def call(self, method: str, path: str, body: dict | None = None):
+        data = None if method == "GET" else json.dumps(body or {}).encode()
+        req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers={"Content-Type": "application/json", "X-Maxxing": "1"})
-        urllib.request.urlopen(req, timeout=5).read()
+        raw = urllib.request.urlopen(req, timeout=5).read()
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
 
     def scenario(self, name: str, lang: str = "en") -> None:
         """Back to a fresh state of `name` (setup | login | onboarding | ready), the start guide closed."""
@@ -212,6 +217,27 @@ def _pages(r: Run, size: dict, lang: str) -> None:
             bad.append(f"the interface is not in {lang} after the language was set to {lang}")
     if bad:
         raise Failure(f"{len(bad)} page(s) in {lang}:\n      " + "\n      ".join(bad))
+
+
+def j_guide_tools(r: Run) -> None:
+    """The guide's Tools step: the Browser and Devices are off, each is switched on from the card."""
+    r.mock.scenario("ready")
+    r.mock.call("PUT", "/api/settings", {"browser_feature": False, "devices_feature": False})
+    r.mock.call("PUT", "/api/guide", {"status": "running", "level": "beginner", "mode": "full", "uses": [],
+                                      "steps": ["tools", "final"], "index": 0, "done": []})
+    pg = r.page()
+    r.go(pg, "/")
+    for key in ("browser_feature", "devices_feature"):
+        b = pg.locator(f'[data-testid="guide-tool-{key}"]')
+        b.wait_for()
+        b.click()
+        b.wait_for(state="detached")                       # on: its button leaves the card
+    got = r.mock.call("GET", "/api/settings")
+    r.mock.call("PUT", "/api/settings", {"browser_feature": False, "devices_feature": False})
+    r.mock.call("POST", "/api/guide/reset")
+    if not (got.get("browser_feature") and got.get("devices_feature")):
+        raise Failure("the card's buttons did not switch the Browser and Devices on")
+    r.healthy(pg)
 
 
 def j_pages(r: Run) -> None:
@@ -505,6 +531,252 @@ def j_sign_out(r: Run) -> None:
         raise Failure("the pages are still open after a sign-out")
 
 
+def j_usage_agents(r: Run) -> None:
+    """Settings -> Usage counts each agent, and the table can be downloaded as it is shown."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    r.go(pg, "/settings/usage")
+    pg.locator("main").get_by_text("Agent", exact=True).first.click()
+    table = pg.locator('[data-testid="usage-table"]')
+    table.get_by_text("Blog Writer").first.wait_for()
+    href = pg.locator('[data-testid="usage-export-csv"]').get_attribute("href") or ""
+    if "group=agents" not in href or "format=csv" not in href:
+        raise Failure(f"the CSV link does not download the agents shown: {href!r}")
+    pg.locator('[data-testid="alert-errors"]').click()            # the alerts: a switch is saved and stays off
+    pg.wait_for_function("""() => document.querySelector('[data-testid="alert-errors"]')?.getAttribute('aria-checked') === 'false'""")
+    r.go(pg, "/settings/usage")
+    if pg.locator('[data-testid="alert-errors"]').get_attribute("aria-checked") != "false":
+        raise Failure("the alert switched off is on again after a reload")
+    r.healthy(pg)
+
+
+def j_memory_review(r: Run) -> None:
+    """Settings -> Memory shows what Harness wrote by itself and where it comes from; Accept writes, Undo takes back."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    r.go(pg, "/settings/memory")
+    box = pg.locator('[data-testid="memory-review"]')
+    box.get_by_text("Articles go out on Tuesdays.").wait_for()
+    if box.locator("li").count() != 2:
+        raise Failure("the review does not list its two entries")
+    box.locator("li").nth(1).get_by_text("agents/writer/memory.md").wait_for()      # where the line was written
+    box.locator("li").first.get_by_role("button", name="Accept").click()
+    box.locator("li").first.get_by_role("button", name="Undo").wait_for()            # written: it can be taken back
+    box.locator("li").nth(1).get_by_role("button", name="Undo").click()
+    pg.wait_for_function("""() => document.querySelectorAll('[data-testid="memory-review"] li').length === 1""")
+    r.healthy(pg)
+
+
+def j_logs_search(r: Run) -> None:
+    """Settings -> System: a search in the logs says how many lines match; /metrics shows its token once."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    r.go(pg, "/settings/system")
+    pg.locator('main input[maxlength="200"]').fill("cron")
+    pg.wait_for_function("""() => /\\d/.test(document.querySelector('[data-testid="logs-count"]')?.innerText || '')""")
+    pg.locator('[data-testid="metrics-switch"]').click()
+    pg.locator('[data-testid="metrics-url"]').wait_for()
+    if "/metrics" not in pg.locator('[data-testid="metrics-url"]').inner_text():
+        raise Failure("the metrics address is not shown once the switch is on")
+    r.healthy(pg)
+
+
+def j_community(r: Run) -> None:
+    """Settings -> Community: three tabs, a listing shows what it would do, and installs only once that was read."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    r.go(pg, "/settings/community")
+    pg.locator('[data-testid="community-disclaimer"]').wait_for()   # who is responsible is said before any install
+    box = pg.locator('[data-testid="community-list"]')
+    box.get_by_text("Shopify stats").wait_for()
+    if box.get_by_text("Neon sunset").count():
+        raise Failure("a theme is listed under Extensions")
+    box.get_by_role("button").first.click()
+    rep = pg.locator('[data-testid="community-report"]')
+    rep.get_by_text("starts a process on the server").wait_for()
+    go = pg.locator('[data-testid="community-install"]')
+    if go.is_enabled():
+        raise Failure("a package with points in red can be installed before they are read")
+    rep.locator('input[type="checkbox"]').check()
+    go.click()
+    rep.wait_for(state="detached")
+    box.get_by_role("button").first.wait_for(state="detached")     # installed: no button any more
+    pg.get_by_role("radio").nth(1).click()
+    box.get_by_text("Neon sunset").wait_for()
+    r.healthy(pg)
+
+
+def j_turn_details(r: Run) -> None:
+    """The line under an answer opens "Turn details": the steps of the turn, in English, with its failed tool."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    got = r.mock.call("GET", "/api/sessions")
+    idle = next(x for x in (got["sessions"] if isinstance(got, dict) else got) if x.get("state") == "idle" and x.get("turns"))
+    r.go(pg, f"/sessions?path={idle['path']}&session={idle['id']}")
+    menu = pg.locator('[data-testid="result-line-menu"]').last
+    menu.scroll_into_view_if_needed()
+    menu.click()
+    pg.locator('[data-testid="turn-details-open"]').click()
+    box = pg.locator('[data-testid="turn-details"]')
+    box.locator('[data-testid="turn-steps"] li').first.wait_for()
+    text = box.inner_text()
+    if box.locator('[data-testid="turn-steps"] li').count() < 3 or "failed" not in text:
+        raise Failure(f"the steps of the turn are not shown: {' '.join(text.split())[:160]!r}")
+    if "trace." in text:
+        raise Failure("the window shows text keys instead of its texts")
+    r.healthy(pg)
+
+
+def j_push_feed(r: Run) -> None:
+    """Settings -> Notifications -> Mobile notifications: what of the feed rings on the phones is saved."""
+    r.mock.scenario("ready")
+    pg = r.page()
+    r.go(pg, "/settings/alerts")
+    box = pg.get_by_role("combobox", name="From the Notifications feed")
+    box.wait_for()
+    box.click()
+    pg.get_by_role("option", name="Requests only").click()
+    pg.wait_for_timeout(500)
+    r.go(pg, "/settings/alerts")
+    box = pg.get_by_role("combobox", name="From the Notifications feed")
+    box.wait_for()
+    if "Requests only" not in box.inner_text():
+        raise Failure("the choice went back to its old value after a reload")
+    r.healthy(pg)
+
+
+def j_share(r: Run) -> None:
+    """Another app shares a text and a link to the installed app (phone): a new session opens with them typed in."""
+    r.mock.scenario("ready")
+    pg = r.page(PHONE)
+    pg.add_init_script("Object.defineProperty(navigator, 'standalone', { get: () => true })")   # the installed app
+    r.go(pg, "/sessions")
+    pg.evaluate("navigator.serviceWorker.ready")
+    r.go(pg, "/sessions")                       # the service worker now answers the requests of the page
+    pg.evaluate("""() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/share'
+        f.enctype = 'multipart/form-data'
+        f.innerHTML = '<input name="text" value="Look at this before the call"><input name="url" value="https://example.com/pricing">'
+        document.body.appendChild(f); f.submit() }""")
+    pg.wait_for_url("**/sessions?*new=1*")
+    r.settle(pg)
+    box = pg.locator("main textarea").first
+    box.wait_for()
+    pg.wait_for_function("() => (document.querySelector('main textarea')?.value || '').includes('example.com/pricing')")
+    if "Look at this before the call" not in box.input_value():
+        raise Failure("the shared text is not in the message box")
+    r.healthy(pg, phone=True)
+
+
+def j_task_start(r: Run) -> None:
+    """A task is started from its sheet: a new session opens with the task typed in, and once the message is sent the
+    task shows the pull request of that session."""
+    r.mock.scenario("ready")
+    title = "Fix the login page"
+    r.mock.call("PUT", "/api/settings", {"code_mode": True})
+    task = r.mock.call("POST", "/api/tasks", {"title": title, "notes": "The form loses the e-mail on an error.",
+                                              "topic_path": "projects/acme/topics/blog"})
+    pg = r.page()
+    r.go(pg, f"/tasks?project=all&task={task['id']}")
+    pg.get_by_test_id("task-start").click()
+    pg.wait_for_url("**/sessions?*new=1*")
+    box = pg.locator("main textarea").first
+    box.wait_for()
+    pg.wait_for_function("(t) => (document.querySelector('main textarea')?.value || '').includes(t)", arg=title)
+    if "loses the e-mail" not in box.input_value():
+        raise Failure("the notes of the task are not in the message box")
+    box.press("Enter")
+    pg.locator("main").get_by_text(title).first.wait_for()
+    r.go(pg, f"/tasks?project=all&task={task['id']}")
+    line = pg.get_by_test_id("task-work-line")
+    line.wait_for()
+    if "#12" not in line.inner_text() or "checks failed" not in line.inner_text():
+        raise Failure(f"the task does not show its pull request and checks: {line.inner_text()!r}")
+    pg.get_by_test_id("task-session").wait_for()
+    r.healthy(pg)
+    # its pull request opens here on the failed checks: the log of the job is read, then Claude is asked to fix them
+    pg.get_by_test_id("task-pr").click()
+    pg.get_by_test_id("pr-check-log").first.click()
+    log = pg.get_by_test_id("pr-check-log-text")
+    log.get_by_text("FAIL: status.txt says broken").wait_for()
+    if pg.get_by_test_id("pr-check-rerun").count() != 1 or "The preview could not be built" not in pg.get_by_test_id("pr-checks").inner_text():
+        raise Failure("the failed checks do not show their re-run button and what they say")
+    pg.get_by_test_id("pr-fix-checks").click()
+    pg.wait_for_url("**/sessions/**")
+    pg.locator("main").get_by_text("Checks failed on aaaaaaaaa").first.wait_for()
+    r.healthy(pg)
+
+
+def j_verify(r: Run) -> None:
+    """The verification command of a repository, in the Changes view: proposed, kept, run before a push; a failure
+    warns and goes to Claude, a pass lets the push through."""
+    r.mock.scenario("ready")
+    r.mock.call("PUT", "/api/settings", {"code_mode": True})
+    pg = r.page()
+    r.go(pg, "/sessions")
+    pg.get_by_role("button", name="blog", exact=False).first.click()
+    pg.get_by_text("Editorial calendar for November").first.click()      # a session that is not running
+    pg.wait_for_url("**session=**")
+    box = pg.locator("main textarea").first
+    box.fill("ui-check: fix the login page")
+    box.press("Enter")
+    pg.get_by_test_id("changes-chip").first.click()
+    pg.get_by_test_id("verify-set").click()
+    field = pg.get_by_test_id("verify-form").locator("input")
+    if field.input_value() != "npm test":
+        raise Failure(f"the command the repository declares is not proposed: {field.input_value()!r}")
+    field.press("Enter")
+    pg.get_by_test_id("verify-run").wait_for()
+    pg.get_by_test_id("push").click()                     # the command runs first
+    pg.get_by_test_id("verify-wait").wait_for()
+    pg.get_by_test_id("verify-failed").wait_for()
+    if r.mock.call("GET", "/api/code/status")["ahead"] != 1:
+        raise Failure("the push went out although the verification failed")
+    pg.get_by_test_id("verify-output-btn").click()
+    pg.get_by_test_id("verify-output").get_by_text("FAIL login.test.js").wait_for()
+    pg.get_by_test_id("verify-fix").click()
+    pg.get_by_test_id("verify-run").click()
+    pg.locator("[data-testid=verify-state][data-state=passed]").wait_for()
+    pg.get_by_test_id("push").click()
+    pg.get_by_test_id("push").wait_for(state="detached")
+    if r.mock.call("GET", "/api/code/status")["ahead"] != 0:
+        raise Failure("the push did not go out after a passed verification")
+    r.healthy(pg)
+
+
+def j_merge_gate(r: Run) -> None:
+    """A repository that holds its merges: in the PR view the merge is "Merge anyway" until the verification passed
+    and another model accepted the commit; then it is the plain merge."""
+    r.mock.scenario("ready")
+    r.mock.call("PUT", "/api/settings", {"code_mode": True})
+    r.mock.call("PUT", "/api/code/verify", {"repo": "/srv/app", "command": "npm test", "gate": True})
+    task = r.mock.call("POST", "/api/tasks", {"title": "Fix the login page", "topic_path": "projects/acme/topics/blog"})
+    r.mock.call("POST", f"/api/tasks/{task['id']}/session", {"session": "x"})
+    pg = r.page()
+    r.go(pg, f"/tasks?project=all&task={task['id']}")
+    pg.get_by_test_id("task-pr").click()
+    gate = pg.get_by_test_id("gate")
+    gate.wait_for()
+    merge = pg.get_by_test_id("pr-merge")
+    if gate.get_attribute("data-open") != "false" or "Merge anyway" not in merge.inner_text():
+        raise Failure(f"a held merge is not shown as held: {merge.inner_text()!r}")
+    pg.get_by_test_id("gate-verify").click()
+    pg.get_by_test_id("gate-review").click()
+    pg.locator("[data-testid=gate][data-open=true]").wait_for()
+    pg.get_by_test_id("gate-summary").get_by_text("The form keeps the e-mail").wait_for()
+    if "Merge anyway" in merge.inner_text():
+        raise Failure("the merge is still held after the verification and the review")
+    merge.click()
+    pg.get_by_role("alertdialog").get_by_role("button").last.click()
+    pg.get_by_role("alertdialog").wait_for(state="detached")
+    for _ in range(50):
+        if r.mock.call("GET", "/api/git/pull/merged-how")["merged"]:
+            break
+        time.sleep(0.1)
+    if r.mock.call("GET", "/api/git/pull/merged-how")["merged"] != "open":
+        raise Failure("the merge did not go through the open gate")
+    r.healthy(pg)
+
+
 JOURNEYS = {
     "guide": j_guide, "pages": j_pages, "pages-phone": j_pages_phone, "pages-fr": j_pages_fr,
     "pages-fr-phone": j_pages_fr_phone, "pages-translated": j_pages_translated,
@@ -512,7 +784,8 @@ JOURNEYS = {
     "onboarding": j_onboarding, "session": j_session, "session-reload": j_session_reload,
     "new-session": j_new_session, "session-phone": j_session_phone, "palette": j_palette, "theme": j_theme,
     "setting-saved": j_setting_saved, "settings-nav": j_settings_nav, "files": j_files, "team": j_team, "nav": j_nav,
-    "sign-out": j_sign_out,
+    "usage-agents": j_usage_agents, "memory-review": j_memory_review, "logs-search": j_logs_search, "turn-details": j_turn_details, "community": j_community, "guide-tools": j_guide_tools,
+    "push-feed": j_push_feed, "share": j_share, "task-start": j_task_start, "verify": j_verify, "merge-gate": j_merge_gate, "sign-out": j_sign_out,
 }
 
 

@@ -980,7 +980,8 @@ def test_turns_ask_for_foreground_agents(client, topic, mx):
     client.post(f"/api/sessions/{s['id']}/messages", json={"text": "Again NOTOOL"})
     wait_for(lambda: len(calls(mx)) >= 2)
     wait_idle(client, s["id"])
-    assert "--append-system-prompt" not in calls(mx)[-1]["argv"]
+    last = calls(mx)[-1]["argv"]                              # background agents allowed: only the recall sentence
+    assert "run_in_background" not in last[last.index("--append-system-prompt") + 1]
 
 
 def test_a_lone_surrogate_in_a_request_is_a_422_not_a_500(client, topic, mx):
@@ -1105,3 +1106,14 @@ def test_a_session_moved_into_a_sandboxed_topic_follows_its_mode(client, topic):
         m["permission_mode"] = "bypass"
     assert client.patch(f"/api/sessions/{s['id']}", json={"path": "projects/acme/topics/safe"}).status_code == 200
     assert runner.effective_mode(store.read(s["id"]), config.load_config()) == "sandbox"
+
+
+def test_approving_a_plan_twice_queues_it_once(client, topic, monkeypatch):
+    from maxxing.sessions import service, store
+    sid = client.post("/api/sessions", json={"path": topic}).json()["id"]
+    store.update(sid, plan_mode=True, plan_ready=True)
+    queued = []
+    monkeypatch.setattr(service, "_enqueue", lambda s, item: queued.append(item) or True)
+    first = client.post(f"/api/sessions/{sid}/plan/approve", json={"text": ""}).json()
+    second = client.post(f"/api/sessions/{sid}/plan/approve", json={"text": ""}).json()   # a double click
+    assert first["queued"] is True and second["queued"] is False and len(queued) == 1

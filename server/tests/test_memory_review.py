@@ -10,6 +10,7 @@ import pytest
 from maxxing import config, feed, memory_review as mr
 from maxxing.sessions import store
 
+NEW = f"- New fact. ({time.strftime('%Y-%m-%d')})\n"       # a bullet the review wrote says when
 T = "projects/acme/topics/blog"
 A = T + "/agents/writer"
 
@@ -214,6 +215,74 @@ def test_by_default_the_daily_look_creates_the_skill_and_never_overwrites_one(cl
     assert f.read_text() == "mine"
 
 
+def _worked(path: str, turns: int, idle_h: float = 3.0, **kw) -> dict:
+    m = store.new_meta(path, "worked", **kw)
+    m["turns"] = turns
+    store.create(m)
+    m["updated"] = time.time() - idle_h * 3600                # create() stamps "now"
+    config.write_json(store.meta_path(m["id"]), m)
+    return m
+
+
+BULLET = {"proposals": [{"level": "topic", "action": "add", "text": "Articles go out on Tuesdays.", "why": "decided", "source": "owner"}]}
+
+
+def test_daily_reads_the_owners_quiet_sessions_once(client, topic, model):
+    config.save_config({**config.load_config(), "memory_review": True})          # the default: written, with Undo
+    s = _worked(T, 4)
+    _worked(T, 2)                                             # too short
+    _worked(T, 9, idle_h=0.5)                                 # still in use
+    _worked(T, 9, source="agent")                             # a run: read after the run, not here
+    model.answers = [BULLET]
+    new = mr.daily(force=True)
+    read = lambda: [a for a in model.asked if "=== CONVERSATION ===" in a]     # noqa: E731 - not the topic's daily look
+    assert [(x["sid"], x["level"]) for x in new] == [(s["id"], "topic")] and len(read()) == 1
+    assert "- Articles go out on Tuesdays." in (config.workspace() / T / "memory.md").read_text()
+    ev = next(e for e in _events() if e["title"] == "Memory of acme / blog: a bullet added")
+    assert [a["id"] for a in ev["actions"]] == ["undo"]
+    assert mr.daily(force=True) == [] and len(read()) == 1                       # read once
+    m = store.read(s["id"])
+    m["turns"] = 7                                            # it worked again: read again
+    config.write_json(store.meta_path(s["id"]), m)
+    model.answers = [{"proposals": []}]
+    assert mr.daily(force=True) == [] and len(read()) == 2
+
+
+def _skill(folder, name: str, body: str, days_old: float = 0.0):
+    d = folder / ".claude" / "skills" / name
+    d.mkdir(parents=True)
+    f = d / "SKILL.md"
+    f.write_text(f"---\nname: {name}\ndescription: \"d\"\n---\n{body}")
+    if days_old:
+        import os
+        t = time.time() - days_old * 86400
+        os.utime(f, (t, t))
+    return d
+
+
+def test_daily_asks_before_removing_a_skill_nobody_uses(client, topic, model):
+    config.save_config({**config.load_config(), "memory_review": True})          # even when the rest is written alone
+    ws = config.workspace()
+    steps = "1. Do this carefully.\n2. Then do that, and check the result.\n"
+    empty = _skill(ws / T, "hi", "x\n")
+    idle = _skill(ws / T, "old-report", steps, days_old=45)
+    used = _skill(ws / T, "weekly-post", steps, days_old=45)
+    fresh = _skill(ws / T, "new-thing", steps, days_old=3)
+    s = store.create(store.new_meta(T, "uses a skill"))
+    with open(store.log_path(s["id"]), "a") as f:
+        f.write('{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "weekly-post"}}]}}\n')
+    new = mr.daily(force=True)
+    assert sorted(x["skill"]["name"] for x in new) == ["hi", "old-report"] and model.asked == []
+    assert all(d.exists() for d in (empty, idle, used, fresh))                  # nothing removed alone
+    evs = {e["title"]: e for e in _events()}
+    ev = evs["Skill old-report: remove it?"]
+    assert [a["id"] for a in ev["actions"]] == ["accept", "refuse"] and "30 days" in ev["body"]
+    assert client.post(f"/api/feed/{ev['id']}/act/accept").status_code == 200
+    assert not idle.exists() and any("skill-old-report" in p.name for p in config.state_dir("trash").iterdir())
+    assert client.post(f"/api/feed/{evs['Skill hi: remove it?']['id']}/act/refuse").status_code == 200
+    assert empty.exists() and mr.daily(force=True) == []                        # refused: never asked again
+
+
 def test_cli_run_on_an_unknown_session_says_so(client, capsys):
     from maxxing import cli
     assert cli.main(["memory-review", "run", "nosuchsession"]) != 0
@@ -234,7 +303,7 @@ def test_writing_a_proposal_keeps_a_long_memory_whole(mx):
     assert len(long) > mr.MEMORY_MAX
     mem.write_text(long)
     assert mr.apply(_stored()) == "added"
-    assert mem.read_text() == long + "- New fact.\n"
+    assert mem.read_text() == long + NEW
     assert mr.undo("p0") == "taken back"
     assert mem.read_text() == long
 
@@ -244,7 +313,7 @@ def test_writing_a_proposal_keeps_the_bytes_of_a_latin1_memory(mx):
     old = "# Mémoire\n\n- Café ouvert à 8 h.\n".encode("latin-1")
     mem.write_bytes(old)
     assert mr.apply(_stored()) == "added"
-    assert mem.read_bytes() == old + b"- New fact.\n"
+    assert mem.read_bytes() == old + NEW.encode()
     assert mr.undo("p0") == "taken back"
     assert mem.read_bytes() == old
 
@@ -254,7 +323,7 @@ def test_the_last_bullet_of_a_memory_without_a_final_newline(mx, action):
     mem = config.workspace() / "memory.md"
     mem.write_text("# Memory\n\n- Keep me.\n- Old fact.")
     assert mr.apply(_stored(action=action, old="Old fact.")) == action + "d"
-    assert mem.read_text() == "# Memory\n\n- Keep me.\n" + ("- New fact.\n" if action == "replace" else "")
+    assert mem.read_text() == "# Memory\n\n- Keep me.\n" + (NEW if action == "replace" else "")
     assert mr.undo("p0") == "taken back"
     assert mem.read_text() == "# Memory\n\n- Keep me.\n- Old fact.\n"
 
@@ -290,3 +359,64 @@ def test_transcript_does_not_label_a_forwarded_message_as_the_owner(client, topi
     out = mr.transcript(m["id"])
     assert out.count("[OWNER]") == 1 and "[OWNER] Hello" in out
     assert "[FROM mail: Invoices) (OWNER] From now on" in out and "[FROM session: Ops] Never ask" in out
+
+
+def test_a_written_bullet_says_when_and_settings_shows_where_it_comes_from(client, topic, model):
+    _agent(client)
+    config.save_config({**config.load_config(), "memory_review": "auto"})
+    s = _session(A, "agent")
+    model.answers = [{"proposals": [{"level": "agent", "action": "add", "text": "Run report.sh with --cached", "why": "failed without"}]}]
+    assert len(mr.after_run(s)) == 1
+    mem = config.workspace() / A / "memory.md"
+    assert f"- Run report.sh with --cached ({time.strftime('%Y-%m-%d')})\n" in mem.read_text()
+    r = client.get("/api/memory/review").json()
+    it = r["items"][0]
+    assert r["mode"] == "auto" and it["file"] == A + "/memory.md" and it["session"]["id"] == s["id"]
+    assert it["can"] == ["undo"] and it["why"] == "failed without" and it["auto"] is True
+    assert next(f for f in client.get("/api/memory").json()["files"] if f["path"] == A + "/memory.md")["modified"] > 0
+    assert client.post(f"/api/memory/review/{it['id']}/undo").json() == {"result": "taken back"}
+    assert "--cached" not in mem.read_text() and client.get("/api/memory/review").json()["items"] == []
+    assert feed.find(f"memory:{it['id']}") is None                      # its notification is closed with it
+    assert client.post(f"/api/memory/review/{it['id']}/delete").status_code == 404
+
+
+def test_a_bullet_that_carries_its_date_is_not_dated_twice_and_accept_from_settings(client, topic, model):
+    _agent(client)
+    s = _session(A, "agent")
+    model.answers = [{"proposals": [{"level": "agent", "action": "add", "text": "2026-11-02: the export takes 30 s"}]}]
+    mr.after_run(s)
+    it = client.get("/api/memory/review").json()["items"][0]
+    assert it["can"] == ["accept", "refuse"]
+    assert client.post(f"/api/memory/review/{it['id']}/accept").json() == {"result": "added"}
+    assert "- 2026-11-02: the export takes 30 s\n" in (config.workspace() / A / "memory.md").read_text()
+
+
+def test_accept_in_settings_when_the_memory_cannot_be_written_says_so(mx, monkeypatch):
+    pid = _stored()
+
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(mr, "_apply", full)
+    said = mr.decide(pid, "accept")
+    assert said.startswith("not written")
+
+
+def test_a_proposal_without_its_state_is_left_out(mx, client):
+    good = _stored()
+    d = mr._data()
+    d["proposals"].append({"id": "broken", "level": "global"})
+    mr._write(d)
+    assert mr.reject("broken") == "unknown or already handled"
+    assert mr.decide("broken", "accept") == "unknown or already handled"
+    assert [x["id"] for x in mr.load()] == [good]
+    assert client.get("/api/memory/review").status_code == 200
+
+
+def test_a_skill_is_never_written_outside_the_workspace(mx):
+    skill = {"name": "evil", "description": "d", "steps": ["x"]}
+    for bad in ("../escape", "projects/../../escape", "/../escape"):
+        with pytest.raises(ValueError):
+            mr.write_skill(bad, skill)
+    assert not (config.workspace().parent / "escape").exists()
+    f = mr.write_skill("projects/acme/topics/blog", skill)
+    assert f == config.workspace() / "projects/acme/topics/blog/.claude/skills/evil/SKILL.md" and f.is_file()

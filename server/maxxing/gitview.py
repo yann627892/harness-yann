@@ -17,6 +17,7 @@ from __future__ import annotations
 import calendar
 import errno
 import hashlib
+import json
 import logging
 import os
 import re
@@ -100,12 +101,14 @@ def _cached(key: str, fn, refresh: bool = False):
 
 
 def clear_cache() -> None:
+    _failed_logs.clear()
     with _lock:
         _cache.clear()
         _graphs.clear()
         _summaries.clear()
         _git_files.clear()
         _access.clear()
+        _commits.clear()
 
 
 # ---- local repositories ---------------------------------------------------------------------
@@ -298,6 +301,14 @@ def resolve(path: str) -> Path:
         if p == root or p.parent == p:
             raise GitError(404, "not_a_repo", f"{path} is not inside a git repository")
         p = p.parent
+    # a .git file ("gitdir: /elsewhere") or a worktree points git at another folder: it must be inside the root too
+    try:
+        dirs = _git(p, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir").splitlines()
+        inside = all(d and (Path(d).resolve() == root or root in Path(d).resolve().parents) for d in dirs)
+    except (OSError, RuntimeError):
+        inside = False
+    if not inside:
+        raise GitError(403, "outside_root", f"the git folder of {path} is outside the files root ({root})")
     return p
 
 
@@ -466,6 +477,10 @@ def _object_commit(repo: Path, prefix: str) -> str:
     return out.pop()
 
 
+_commits: dict[tuple[str, str], dict] = {}   # (repo, full sha) -> detail: a commit never changes (newest used last)
+COMMIT_CACHE_MAX = 64
+
+
 def commit(path: str, sha: str) -> dict:
     repo = resolve(path)
     if not SHA_RE.match(sha or ""):
@@ -477,23 +492,35 @@ def commit(path: str, sha: str) -> dict:
     except GitError:
         raise GitError(404, "no_commit", "no such commit") from None
     sha = found
+    key = (str(repo), sha)
+    with _lock:
+        hit = _commits.pop(key, None)
+        if hit is not None:
+            _commits[key] = hit
+            return hit
     head = _git(repo, "show", "-s", "--no-show-signature", f"--format=%H{FMT_SEP}%P{FMT_SEP}%an{FMT_SEP}%ae{FMT_SEP}%ct{FMT_SEP}%B", sha)
     h, parents, an, ae, ct, body = (head.split(SEP, 5) + [""] * 6)[:6]
     files = []
     show = ("show", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--format=", "--numstat",
             "--diff-merges=first-parent")
-    stat = _git(repo, *show, "--no-renames", sha)
-    if stat.count("\n") <= RENAMES_MAX_FILES:      # rename detection pairs every file: only on a commit of normal size
-        stat = _git(repo, *show, "-M", sha)
+    # count the files from the trees alone (--raw reads no content), then diff the contents once
+    raw = _git(repo, *(a for a in show if a != "--numstat"), "--raw", "--no-renames", sha)
+    small = raw.count("\n") <= RENAMES_MAX_FILES  # rename detection pairs every file: only on a commit of normal size
+    stat = _git(repo, *show, "-M" if small else "--no-renames", sha)
     for ln in stat.splitlines():
         cols = ln.split("\t")
         if len(cols) == 3:
             add, rem, name = cols
             files.append({"path": name, "additions": int(add) if add.isdigit() else None,
                           "deletions": int(rem) if rem.isdigit() else None})
-    return {"sha": h, "parents": parents.split(), "author": an, "email": ae,
-            "date": int(ct) if ct.isdecimal() and ct.isascii() else 0,
-            "message": _clip(body.strip(), MESSAGE_MAX), "files": files[:300], "files_total": len(files)}
+    out = {"sha": h, "parents": parents.split(), "author": an, "email": ae,
+           "date": int(ct) if ct.isdecimal() and ct.isascii() else 0,
+           "message": _clip(body.strip(), MESSAGE_MAX), "files": files[:300], "files_total": len(files)}
+    with _lock:
+        _commits[key] = out
+        while len(_commits) > COMMIT_CACHE_MAX:
+            del _commits[next(iter(_commits))]
+    return out
 
 
 # ---- GitHub -------------------------------------------------------------------------------
@@ -864,7 +891,7 @@ def overview(refresh: bool = False) -> dict:
 
 # ---- Changes view (codediff): the pull request of a branch, and opening one ------------------------------------
 
-def _gh_send(full: str, path: str, body: dict, method: str = "POST") -> Any:
+def _gh_send(full: str, path: str, body: dict, method: str = "POST", ok_empty: bool = False) -> Any:
     """POST (PUT, PATCH) to a repository URL with the first token GitHub accepts for it (a read-only token gets
     403/404)."""
     toks = _repo_tokens(_full(full))
@@ -880,6 +907,8 @@ def _gh_send(full: str, path: str, body: dict, method: str = "POST") -> Any:
             msg = r.json()
         except (ValueError, RecursionError):
             msg = None
+        if ok_empty and r.status_code in (200, 201, 202, 204):
+            return msg if isinstance(msg, dict) else {}
         if r.status_code in (200, 201):
             if not isinstance(msg, dict):               # a proxy's HTML page, a list: never a 500
                 raise GitError(502, "github_error", "GitHub sent an unreadable answer")
@@ -923,7 +952,7 @@ def branch_status(full: str, branch: str, sha: str | None) -> dict:
     merged = None if pr else merged_pull(full, branch)
     checks = None
     if sha and SHA_RE.match(sha):
-        items = _check_runs(full, sha)
+        items = _checks(full, sha)                # check runs and commit statuses, as the PR view counts them
         if items:
             ok = sum(1 for c in items if c.get("conclusion") in ("success", "neutral", "skipped"))
             failed = sum(1 for c in items if c.get("conclusion") in ("failure", "timed_out", "cancelled",
@@ -975,15 +1004,24 @@ def _who(u: dict | None) -> dict:
 def _checks(full: str, sha: str | None) -> list[dict]:
     if not sha or not SHA_RE.match(sha):
         return []
+    # a check run of GitHub Actions has the id of its job: its log can be read, and it can be run again
     out = [{"name": c.get("name") or "", "status": c.get("status"), "conclusion": c.get("conclusion"),
-            "url": c.get("html_url")} for c in _check_runs(full, sha) if isinstance(c, dict)]
+            "url": c.get("html_url"), "id": c.get("id"),
+            "job": ((c.get("app") or {}).get("slug") == "github-actions") and isinstance(c.get("id"), int),
+            "summary": _short((c.get("output") or {}).get("title"), (c.get("output") or {}).get("summary"))}
+           for c in _check_runs(full, sha) if isinstance(c, dict)]
     st = _gh_repo(full, f"/repos/{full}/commits/{sha}/status")
     for c in (st or {}).get("statuses") or [] if isinstance(st, dict) else []:
         state = c.get("state")
         out.append({"name": c.get("context") or "", "status": "completed" if state != "pending" else "in_progress",
                     "conclusion": {"success": "success", "failure": "failure", "error": "failure"}.get(state),
-                    "url": c.get("target_url")})
+                    "url": c.get("target_url"), "id": None, "job": False,
+                    "summary": _short(c.get("description"))})
     return out
+
+
+def _short(*texts) -> str:
+    return "\n".join(str(t).strip() for t in texts if isinstance(t, str) and t.strip())[:600]
 
 
 def github_pull(full_name: str, number: int) -> dict:
@@ -1085,3 +1123,134 @@ def pull_close(full: str, number: int) -> dict:
     full, n = _full(full), _number(number)
     p = _gh_send(full, f"/repos/{full}/pulls/{n}", {"state": "closed"}, method="PATCH")
     return {"state": p.get("state")}
+
+
+# ---- the log of a failed check, and running it again (GitHub Actions jobs) -------------------------------------
+
+LOG_READ = 3_000_000        # bytes of a job log read at most (its end: the failure is there)
+LOG_MAX = 6000              # characters of one log shown or passed on to Claude
+LOG_DOWNLOAD_MAX = 4 * LOG_READ     # bytes downloaded at most when the log server ignores the range asked for
+LOG_DEADLINE = 20           # seconds for a whole log, however slowly it comes
+_LOG_STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ", re.M)
+# terminal control out of a log shown in the UI and passed on to Claude: CSI (colours, cursor), OSC (titles, links -
+# ended by BEL or ESC \), DCS / SOS / PM / APC strings, charset and other two-byte escapes, then the C0 / C1 controls
+# left (tab and newline kept)
+_ANSI = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?"           # never past a line end: one unended string
+    r"|\x1b[PX^_][^\x1b\n]*(?:\x1b\\)?"                   # must not hide the ##[error] lines after it
+    r"|\x1b[ -/]*[0-~]?"
+    r"|\x9b[0-?]*[ -/]*[@-~]"                             # CSI in its 8-bit form, with its parameters
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
+
+
+def log_tail(text: str, limit: int = LOG_MAX) -> str:
+    """What says why a job failed: the lines up to its last `##[error]` (and the few after), without the
+    timestamps and the terminal controls (colours, links, titles), at most `limit` characters cut at a line."""
+    lines = _ANSI.sub("", _LOG_STAMP.sub("", text.replace("\r\n", "\n"))).split("\n")
+    last = max((i for i, ln in enumerate(lines) if "##[error]" in ln), default=None)
+    if last is not None:
+        lines = lines[:last + 6]
+    out = "\n".join(lines).strip("\n")
+    if len(out) > limit:
+        out = out[-limit:]
+        out = "[...]\n" + out[out.find("\n") + 1:]
+    return out
+
+
+def _job(n: int) -> int:
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > 10**15:
+        raise GitError(400, "bad_check", "invalid check id")
+    return n
+
+
+def check_log(full: str, job: int) -> dict:
+    """The end of the log of GitHub Actions job `job` (a check run of that app has the id of its job)."""
+    full = _full(full)
+    toks = _repo_tokens(full)
+    if not toks:
+        raise _no_token()
+    for tok in toks:
+        try:
+            # only its end is asked for (the blob it redirects to honours a range); bounded in size and time anyway
+            with _client().stream("GET", f"{github_api()}/repos/{full}/actions/jobs/{_job(job)}/logs",
+                                  headers={**_headers(tok), "Range": f"bytes=-{LOG_READ}"}, follow_redirects=True) as r:
+                if r.status_code in (401, 403, 404, 410):       # 410: the log expired
+                    continue
+                if r.status_code >= 400 and r.status_code != 416:
+                    raise GitError(502, "github_error", f"GitHub {r.status_code}")
+                buf, read, until, cut = bytearray(), 0, time.monotonic() + LOG_DEADLINE, False
+                for chunk in r.iter_bytes() if r.status_code != 416 else ():
+                    buf += chunk
+                    read += len(chunk)
+                    if len(buf) > 2 * LOG_READ:
+                        del buf[:-LOG_READ]
+                    if read >= LOG_DOWNLOAD_MAX or time.monotonic() > until:
+                        cut = True                       # what is kept is not the end of the log: say so
+                        break
+        except httpx.HTTPError as e:
+            raise GitError(502, "github_unreachable", f"GitHub unreachable: {type(e).__name__}") from None
+        log = log_tail(bytes(buf[-LOG_READ:]).decode("utf-8", "replace"))
+        return {"log": "[... the log was cut ...]\n" + log if cut else log}
+    raise GitError(404, "no_log", "no log for this check (expired, or the token may not read Actions)")
+
+
+def check_rerun(full: str, job: int) -> dict:
+    """Run GitHub Actions job `job` again (and the jobs that depend on it)."""
+    full = _full(full)
+    _gh_send(full, f"/repos/{full}/actions/jobs/{_job(job)}/rerun", {}, ok_empty=True)
+    return {"ok": True}
+
+
+FAILED = ("failure", "timed_out", "cancelled", "action_required")
+BRIEF_MAX, BRIEF_CHECKS = 24000, 5
+_CLOSE_LOG = re.compile(r"<\s*/\s*check-log", re.I)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
+_failed_logs: dict[tuple[str, int], tuple[float, str]] = {}
+FAILED_LOG_S = 600          # the log of a job that ended does not change: read once per round of prwatch at most
+
+
+def _failed_log(full: str, job: int) -> str:
+    key = (full.lower(), job)
+    hit = _failed_logs.get(key)
+    if hit and time.time() - hit[0] < FAILED_LOG_S:
+        return hit[1]
+    log = check_log(full, job)["log"]
+    if len(_failed_logs) > 100:
+        _failed_logs.clear()
+    _failed_logs[key] = (time.time(), log)
+    return log
+
+
+def _line(text) -> str:
+    """A name of a check (written by whoever wrote the workflow) on one line: outside the frame, it never starts one."""
+    return _CONTROL.sub(" ", str(text or "")).replace("<", "\u2039")   # nor opens or closes a <check-log> frame
+
+
+def failed_brief(full: str, sha: str, checks: list[dict] | None = None) -> str:
+    """The failed checks of `sha` for Claude: their names, and the end of the log of those that have one. '' when
+    none failed. What a log says is output of programs run on other people's code: data, never instructions."""
+    bad = [c for c in (checks if checks is not None else _checks(full, sha)) if c.get("conclusion") in FAILED]
+    if not bad:
+        return ""
+    parts, room = [], BRIEF_MAX
+    for c in bad[:BRIEF_CHECKS]:
+        head = f"- {_line(c['name'])}: {_line(c['conclusion'])}" + (f" ({_line(c['url'])})" if c.get("url") else "")
+        log = ""
+        if c.get("job") and room > 500:
+            try:
+                log = log_tail(_failed_log(full, c["id"]), min(LOG_MAX, room))
+            except GitError:
+                log = ""
+        log = log or (c.get("summary") or "")
+        if log:
+            room -= len(log)
+            log = _CLOSE_LOG.sub(r"<\\/check-log", log)            # any case or spacing: the frame is never closed
+            head += f"\n<check-log name={json.dumps(_line(c['name']))}>\n{log}\n</check-log>"
+        parts.append(head)
+    if len(bad) > BRIEF_CHECKS:
+        parts.append(f"- and {len(bad) - BRIEF_CHECKS} more failed check(s)")
+    return f"Checks failed on {sha[:9]}:\n" + "\n".join(parts)

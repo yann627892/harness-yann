@@ -17,6 +17,7 @@ import fcntl
 import json
 import logging
 import os
+import sys
 import pickle
 import pwd
 import re
@@ -59,6 +60,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "claude_dir": "",
     "language": "en",
     "default_model": "",
+    # The model of the sub-agents a turn starts (Agent / Task tool, an agent file without a `model:` line) -> env
+    # CLAUDE_CODE_SUBAGENT_MODEL. "sonnet" (alias: the newest Sonnet): measured 29/11, 4 sub-agents on Sonnet did the
+    # same work as on Opus, as fast, for a third less. "" = Claude Code's default (the turn's model). An agent's own
+    # `subagent_model` wins; a Haiku turn keeps its own model (never a dearer one). An explicit `model` wins too.
+    "subagent_model": "sonnet",
     "permission_mode": "bypass",          # bypass | sandbox | acceptEdits | default | ask
     # A turn that ends above this context (tokens) is followed by a summary turn and a fresh thread seeded with it
     # (the same as "Compact"): long sessions stop re-sending their whole history. 0 = off. This threshold and the two
@@ -90,6 +96,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "onboarding_completed": False,
     "profile": {"name": "", "color": "", "emoji": ""},   # the user's pseudo: messages, notifications
     "daily_budget_usd": 0.0,           # Settings -> Usage: dollars a day for the whole server (budget.py), 0 = none
+    "metrics": False,                  # GET /metrics in the Prometheus format, with a bearer token (metrics.py)
     "usage_widget": False,             # Settings -> Usage: show plan usage (`maxxing init`: on for new installs since 2.0.0a132)
     "maxxing_mode": False,             # Settings -> Features (beta): a finished session comes to the front (Sessions page)
     "health_feed": False,              # server health problems also in the Notifications feed (`maxxing init`: on when new)
@@ -152,6 +159,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # seconds after the reset (crons.limit_retry_at)
     "limit_retry": True,
     "limit_retry_delay_s": 60,
+    # Settings -> Usage -> Alerts (usage_alerts.py): today costs this many times a usual day (0 = off), one turn
+    # costs at least this many dollars (0 = off), most tool calls of a turn failed
+    "alert_spend_factor": 3.0,
+    "alert_turn_usd": 0.0,
+    "alert_tool_errors": True,
 }
 
 FLOCK_WAIT_S = 10.0
@@ -793,6 +805,54 @@ def claude_dir() -> Path:
     if d:
         return Path(d)
     return Path(os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
+
+
+def user_mode() -> bool:
+    """Installed by a normal user, without root (install.sh run as that user): the service is a unit of their own
+    systemd (`systemctl --user`), sessions and jobs are plain processes, and nothing of the system is touched."""
+    return hasattr(os, "geteuid") and os.geteuid() != 0
+
+
+def sd(tool: str = "systemctl") -> list[str]:
+    """`systemctl` / `journalctl` / `systemd-run` for our own service: the user's manager in user mode. Its socket is
+    found through XDG_RUNTIME_DIR, which cron and some shells do not set."""
+    if not user_mode():
+        return [tool]
+    rt = f"/run/user/{os.geteuid()}"
+    if not os.environ.get("XDG_RUNTIME_DIR") and os.path.isdir(rt):
+        os.environ["XDG_RUNTIME_DIR"] = rt
+    return [tool, "--user"]
+
+
+if user_mode():     # no root: no transient system unit - turns, jobs and the browser are plain processes, everywhere
+    os.environ.setdefault("MAXXING_SPAWN", "direct")           # (the server, the CLI, a job started by cron)
+    os.environ.setdefault("MAXXING_BROWSER_LAUNCH", "direct")
+
+
+NO_SYSTEMD = ("systemctl", "journalctl", "timedatectl", "systemd-detect-virt")
+
+
+def no_systemd_shim(folder: Path | None = None) -> Path | None:
+    """macOS has no systemd: the places that ask systemd about a unit get "no such unit" (exit 1, nothing printed)
+    from stand-ins at the END of the PATH, instead of a missing command. Never `systemd-run`: its absence is how
+    the server knows that turns and jobs are plain processes there. Our own service goes through maxxing.mac."""
+    folder = folder or STATE / "tools" / "no-systemd"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in NO_SYSTEMD:
+            f = folder / name
+            if not f.exists():
+                f.write_text("#!/bin/sh\n# Harness Maxxing: there is no systemd on macOS\nexit 1\n")
+                f.chmod(0o755)
+    except OSError:
+        return None
+    if str(folder) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(folder)
+    return folder
+
+
+if sys.platform == "darwin":
+    no_systemd_shim()
 
 
 def state_dir(*parts: str) -> Path:

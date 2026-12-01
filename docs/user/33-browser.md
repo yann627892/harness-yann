@@ -34,8 +34,8 @@ Under the switch and **Set up**:
 
 - **My browser**: your browser, a Chromium that runs on your server (not on your computer): its picture (or
   "asleep"), its **Profile** and that profile's **Connection**; **Open my browser** (or a click on the picture) opens
-  it in a window to browse yourself (to sign in to a site for Claude, say). Under it, the agents' browsers. The
-  **Browser** line at the bottom of the sidebar and **Open my browser** in Ctrl+K open the same window from any page.
+  it in a window to browse yourself (to sign in to a site for Claude, say). Under it, the agents' browsers.
+  **Open my browser** in Ctrl+K opens the same window from any page.
 - **Profiles**: the sign-ins (cookies) and the connection the browsers use. **+ Add a profile** makes one
   more.
 - **Connections**: where the pages go out (the server's IP, your phone, your home box, a proxy). **+ Add a connection**
@@ -90,7 +90,7 @@ connection** offers four ways:
 | **My phone (Tailscale)** (recommended) | your phone's 4G, or your home connection | an iPhone, an Android phone or a computer that stays on, a free Tailscale account |
 | **Rented proxy** | an address in the country you choose | a residential or ISP proxy from a provider: its address (`socks5://` or `http://`), a user, a password |
 | **WireGuard** | your home connection, or the VPN's | a WireGuard configuration file from your router (Fritz!Box, OpenWrt...) or a VPN |
-| **My computer** | the computer you work on | soon |
+| **One of my devices (Harness Link)** | your home connection, or the phone's 4G | a computer or an Android phone already connected in **Settings -> Devices**, with Harness Link running |
 
 Then pick it at the top of a profile's page (**Connection**). One connection can serve several profiles.
 
@@ -108,6 +108,17 @@ Then pick it at the top of a profile's page (**Connection**). One connection can
 4. **Choose the device** the pages go out by.
 
 **Advanced: Headscale** takes your own Headscale server instead of Tailscale's. **Sign out of Tailscale** unlinks it.
+
+**One of my devices**: choose the computer or Android phone in the list (the devices of **Settings -> Devices**). Its
+Harness Link carries the pages' connections in the background, over the websocket it already keeps open: nothing else
+to install, no account. The device's screen, mouse and keyboard are not used, so you keep working on it, and a device in
+**View only** can carry the pages too (it gives Claude no access to the screen). It must be on and running Harness Link
+(a Terminal with `harness-link` on a computer, the app on a phone); offline, the pages wait for it like any other
+connection. Harness Link itself refuses your home network, any private address and mail (port 25), whatever the
+server asks. While pages go through a device, its line in **Settings -> Devices** says **Browser exit**. The speed is
+your home connection's upload (or the 4G's); fibre is fine. Devices must be on (**Settings -> Features -> Devices**),
+and the device needs Harness Link 0.1.2 or later (an older one is said plainly: install it again from Settings ->
+Devices).
 
 **Rented proxy** and **WireGuard**: a form (address and user, or the configuration to paste). The password and the
 WireGuard file go to **Settings -> Keys** (`BROWSER_EXIT_<ID>`), never into the settings. WireGuard needs a small tool
@@ -133,14 +144,14 @@ Safety:
 A phone switched off, a proxy that stopped: the profile **waits** for its connection, it never goes out by the server's
 address on its own (the sites would see your account move to a data center and could lock it).
 
-- Claude's browser action waits for the connection (3 minutes by default, **Settings -> Features -> Harness Browser ->
+- Claude's browser action waits for the connection (3 minutes by default, **Settings -> Browser -> How it works ->
   Wait for a connection that is down**), then stops using the browser, finishes what it can without it and tells you.
 - You get a notification **Browser exit offline** with **Retry now** and **Go on when it is back**.
 - The session shows a card **The connection ... is down** with **Go on when it is back**, **Retry now** and **Open the
   connection**. With **Go on when it is back**, Claude goes on by itself as soon as the connection works again.
 - In Settings -> Browser the profile says **paused** and the connection **offline**.
 
-A profile can choose the other way: **When the exit is down -> Go out by the server's address**. Its sites may then
+A profile can choose the other way: **When the connection is down -> Go out by the server's address**. Its sites may then
 see a data-center address and ask more checks.
 
 ## Which sites
@@ -163,11 +174,11 @@ keeps it.
 ## Using it, watching Claude
 
 The address bar opens what you type: an address (`example.com`), or a **search** for anything else - Google by
-default, or DuckDuckGo or Bing (**Settings -> Features -> Harness Browser -> Search engine**; Google sometimes asks a
+default, or DuckDuckGo or Bing (**Settings -> Browser -> How it works -> Search engine**; Google sometimes asks a
 browser driven by Claude to prove it is not a robot, the other two do not). A new tab has the same search box in its middle.
 
 - **Copy and paste**: Ctrl+C (⌘C) on the page copies its selected text to your clipboard; Ctrl+V pastes yours into
-  the page.
+  the page (up to 100,000 characters).
 - **A file for the page** (a photo, a PDF to send): click its file button on the page, then **Choose a file** in the
   bar that shows; the file goes from your device to that page only. Claude can give a page a file of its own project
   or topic folder (never one elsewhere on the server).
@@ -219,10 +230,9 @@ action. **Skip** tells it to do without that step. With no answer in time, it gi
   back, asleep, the next time it starts (when Claude needs it, or when you open it).
 - Each running profile is its own Chromium. At most 3 run at once: when another one is needed, the one unused the
   longest sleeps (one busy with Claude or with you is never put to sleep).
-- While one runs, the bottom of the sidebar shows **Browser · 620 MB · 6 tabs open**. When the server runs short of
-  memory, the line turns amber with **Sleep** (every tab not shown goes to sleep); when memory is critical, the
-  oldest tabs sleep by themselves.
-- These are in **Settings -> Features -> Harness Browser**: **A tab sleeps after**, **A profile sleeps after**, **Tabs
+- The status bar of the browser window shows the memory the profile takes, with a button that puts its tabs to
+  sleep; when memory is critical, the oldest tabs sleep by themselves.
+- These are in **Settings -> Browser -> How it works**: **A tab sleeps after**, **A profile sleeps after**, **Tabs
   awake at most**, **Profiles running at once**, **Wait for a connection that is down**, **Search engine**, plus **Ask me when it
   is stuck**, **Wait for me** and **Allow downloads** (off by default; files go to `downloads/browser` in the workspace).
 
@@ -279,5 +289,5 @@ Connections are added in Settings -> Browser (their passwords go to the vault). 
 - **The connection stays offline**: open it in Settings -> Browser. Tailscale: the phone must be on, signed in to the same
   account, with **Run as exit node** on, and the exit node approved in the Tailscale admin console (the phone ->
   **Edit route settings** -> **Use as exit node**). Proxy: check its address, user and password, then **Test**.
-- **The server is slow**: put tabs to sleep (status bar of the browser, or the sidebar line), lower **Tabs awake at
+- **The server is slow**: put tabs to sleep (status bar of the browser window), lower **Tabs awake at
   most** or **Profiles running at once**.

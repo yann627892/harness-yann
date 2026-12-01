@@ -139,6 +139,9 @@ messages) it deletes.
 
 ## Two-step sign-in
 
+This section is about the Telegram method. An authenticator app (with recovery codes) can be used as well, or
+instead: see [Security](security#sign-in).
+
 Settings -> Telegram (or Settings -> Security) -> **Two-step sign-in**: after the right password, a browser
 that is not trusted yet waits for your approval in Telegram. The *Alerts* thread (the main chat in Simple) gets a message with the IP,
 the browser, a 6-digit code and two buttons:

@@ -187,7 +187,7 @@ def test_runs_side_by_side_never_share_the_budget_or_the_hour(client, topic, mon
              and len([m for m in agents.thread(A) if m["kind"] == "result"]) == 3)     # each in its turn
     assert not [m for m in agents.thread(A) if m.get("waiting")]
     calls = _calls()
-    assert [c["argv"][c["argv"].index("--max-budget-usd") + 1] for c in calls] == ["2.00", "1.99", "1.98"]
+    assert [c["argv"][c["argv"].index("--max-budget-usd") + 1] for c in calls] == ["2.00", "1.50", "1.50"]   # by steps of 0.50 (agents.run_settings)
     assert "DATA from outside" in calls[2]["prompt"] and "NOTOOL e" in calls[2]["prompt"]   # still framed
     # runs per hour: two triggers at the same moment, one slot left -> one run
     client.patch("/api/agents/acme/blog/writer", json={"limits": {"usd_per_day": 0, "runs_per_hour": 4}})
@@ -1214,3 +1214,32 @@ def test_an_imported_name_loses_invisible_and_control_characters():
     assert agents.clean({"name": evil})["name"] == "Paygnp.exe bot"
     assert agents.clean({"name": "Team \U0001f469\u200d\U0001f4bb"})["name"] == "Team \U0001f469\u200d\U0001f4bb"   # ZWJ emoji kept
     assert agent_rooms._line("Room\u2066\x1b[31m", 60) == "Room[31m"
+
+
+def test_concurrent_creations_never_pass_the_per_topic_cap(client, topic, monkeypatch):
+    import threading
+    import time
+    from maxxing import agents, workspace
+    for i in range(agents.MAX_PER_TOPIC - 2):
+        agents.create("projects/acme/topics/blog", f"a{i}")
+    slow = workspace._init_level
+
+    def init_level(*a, **k):                    # a slower disk: the creations overlap
+        time.sleep(0.05)
+        return slow(*a, **k)
+    monkeypatch.setattr(workspace, "_init_level", init_level)
+    gate, ok = threading.Barrier(10), []
+
+    def one(i: int) -> None:
+        gate.wait()
+        try:
+            agents.create("projects/acme/topics/blog", f"b{i}")
+            ok.append(i)
+        except agents.AgentError as e:
+            assert e.code == "too_many"
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(10)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(ok) == 2 and len(agents.names("acme", "blog")) == agents.MAX_PER_TOPIC

@@ -392,6 +392,15 @@ function GuideRun({ state }: { state: GuideState }) {
             <span>{t(stepTip(id))}</span>
           </p>
 
+          {step.tools?.filter((x) => settings && !settings[x.key]).map((x) => (
+            <div key={x.key} className="flex items-center gap-2 rounded-md border border-dashed p-2.5 text-[13px]">
+              <span className="flex-1 text-muted-foreground">{t(x.label)}</span>
+              <Button size="sm" variant="outline" onClick={() => save.mutate({ [x.key]: true })} data-testid={`guide-tool-${x.key}`}>
+                {t('guide.enable')}
+              </Button>
+            </div>
+          ))}
+
           {featureOff && step.feature && (
             <div className="flex items-center gap-2 rounded-md border border-dashed p-2.5 text-[13px]">
               <span className="flex-1 text-muted-foreground">{t('guide.featureOff')}</span>
@@ -449,7 +458,8 @@ function GuideRun({ state }: { state: GuideState }) {
             </div>
           )}
 
-          <div className="flex items-center gap-2 pt-1">
+          {/* the card scrolls on a small phone: its buttons stay at its bottom edge */}
+          <div className={cn('sticky flex items-center gap-2 bg-popover pt-1', mobile ? '-bottom-4 -mb-4 pb-4' : '-bottom-5 -mb-5 pb-5')}>
             <Button variant="ghost" size="sm" onClick={pause} className="text-muted-foreground">
               <Pause /> {t('guide.pauseShort')}
             </Button>

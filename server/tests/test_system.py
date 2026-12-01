@@ -185,6 +185,8 @@ def test_services_one_systemctl_call_and_cache(client, monkeypatch):
            "Id=cron.service\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"
            "ActiveEnterTimestampMonotonic=7000000\nDescription=cron\n")
     calls = []
+    # This test asserts a single `systemctl show`: in user mode our unit is shown separately (systemctl --user).
+    monkeypatch.setattr(health.config, "user_mode", lambda: False)
     monkeypatch.setattr(health.subprocess, "run",
                         lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(returncode=0, stdout=out, stderr=""))
     lst = client.get("/api/system/services").json()

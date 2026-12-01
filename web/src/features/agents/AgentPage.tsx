@@ -9,6 +9,7 @@
 // - its profile on the right (a sheet on a phone): role edited in place, "When it works" (triggers as sentences,
 //   webhook address, what came in, test; one menu adds one), protection and budget, memory, settings (a sheet).
 // Opening the page marks its results as read (POST /seen).
+import { AgentUsage } from './AgentUsage'
 import * as React from 'react'
 import { AgentBrowserCard } from '@/features/browser/AgentBrowserCard'
 import { AgentDevicesCard } from '@/features/devices/AgentDevicesCard'
@@ -403,11 +404,17 @@ function Flow({ agent: a, onReply, onSuggest, ref }: { agent: AgentDetail; onRep
     const first = msgs[0]
     if (!more || loadingOlder || !first) return
     setLoadingOlder(true)
+    const shown = msgs // the live page may move on during the request: what it pushed out is kept below
     fetchAgentThreadBefore(a.path, first.at, THREAD_PAGE)
       .then((r) => {
         keep.current = box.current?.scrollHeight ?? null
         if (r.messages.length < THREAD_PAGE) setOlderDone(true)
-        setOlder((o) => [...r.messages, ...o])
+        const live = new Set(prevLatest.current.map((m) => m.id))
+        const gone = shown.filter((m) => !live.has(m.id)).map(({ waiting: _, ...m }) => m)
+        setOlder((o) => {
+          const seen = new Set<string>()
+          return [...r.messages, ...o, ...gone].filter((m) => !seen.has(m.id) && !!seen.add(m.id))
+        })
       })
       .catch(() => setOlderDone(true))
       .finally(() => setLoadingOlder(false))
@@ -1155,7 +1162,7 @@ function Profile({ agent: a }: { agent: AgentDetail }) {
       <BrokenBanner agent={a} />
       <SandboxBanner agent={a} />
       <AgentBrowserCard path={a.path} who={a.display_name} title={t('agents.panel.browser')} />
-      <AgentDevicesCard path={a.path} devices={a.devices || []} />
+      <AgentDevicesCard path={a.path} devices={a.devices || []} sandbox={!!a.sandbox} />
 
       <PanelSection title={t('agents.panel.role')}>
         <RoleEditor agent={a} />
@@ -1179,6 +1186,7 @@ function Profile({ agent: a }: { agent: AgentDetail }) {
               <div className={cn('h-full rounded-full', spent >= lim.usd_per_day ? 'bg-destructive' : 'bg-primary')} style={{ width: `${Math.min(100, (spent / lim.usd_per_day) * 100)}%` }} />
             </div>
           )}
+          <AgentUsage path={a.path} />
           {lim.runs_per_hour > 0 && (a.runs_last_hour || 0) >= lim.runs_per_hour && (
             <span className="text-warning tabular-nums">{t('agents.runsHour', { count: a.runs_last_hour || 0, max: lim.runs_per_hour })}</span>
           )}

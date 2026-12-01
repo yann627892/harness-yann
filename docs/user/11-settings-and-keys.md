@@ -14,15 +14,15 @@ blocks):
 | **General** | **General** | language (English, French, Spanish, German, Simplified Chinese or Japanese - see [Language](#language)), time zone, **App** (install it on this computer or phone, below), the getting started guide and the tutorial |
 | | **Appearance** | saved in this browser, in three cards. **Theme**: *Solid* (the default: plain colors) or *Glass* (the bars, menus and dialogs become see-through over a soft backdrop in your accent color; off when your system asks for less transparency), and the themes Harness installed for you next to them ([Themes](39-themes.md); **Ask Harness** for a new one), each shown as a small preview. **Options of the theme**: mode (dark, light or system), accent color (the logo takes it too), background (neutral or tinted with the accent), interface font (23, grouped by style: modern, with character, rounded, serif, easy to read, monospace) and code font (11; a font other than the default loads the first time you pick it) - the last mode, accent and background you pick also color the sign-in page and any browser that never chose one (new phone, private window). **Layout**: density, **layout** of this device (*Auto*: the touch layout on phones and tablets, the sidebar on computers; *Touch*; *Desktop* when the screen is wide enough), the first screen of the touch layout (*Last session* or *Dashboard*) |
 | | **Profile** | your pseudo, a **photo** (kept on this server, shown instead of the color and emoji, also to your Team contacts), color and emoji (picked from a searchable list) for messages, notifications and Team, with a preview; **Stay in touch**: the optional e-mail, news and anonymous counter (see [License](license)) |
-| | **Security** | change the password, two-step sign-in with Telegram (see [Telegram](telegram#two-step-sign-in)), **Privacy**: the presentation mode by default (new browsers start with your data masked), sign out everywhere |
+| | **Security** | **Protections** (what protects this server, and what is left to turn on), change the password, **Two-step sign-in** (Telegram, an authenticator app, recovery codes), **Privacy**: the presentation mode by default (new browsers start with your data masked), **Signed-in devices** (the browsers signed in, **Disconnect**, **Disconnect all the others**), sign out - see [Security](security#sign-in) |
 | | **Features** | every page of the sidebar: the ones always there, the optional ones with their switch, the options of the sessions under Sessions (below) |
 | | **Voice** | how voice messages and dictation are transcribed (on the server, Groq, OpenAI, or off), the microphone and call buttons, the voice mode |
-| **Claude** | **Claude** | authentication (status, token, API key or LLM gateway, live test), default model, automatic compaction threshold, compaction when you come back to an idle session, smart resume (a summary written for the message you come back with), short session titles (and whether Claude writes them), automatic Claude Code updates, permission mode |
+| **Claude** | **Claude** | authentication (status, token or API key or LLM gateway, live test), default model, **sub-agents model** (the model of the sub-agents Claude starts to split up the work: Sonnet by default, "Same as the session" for the old behaviour), automatic compaction threshold, compaction when you come back to an idle session, smart resume (a summary written for the message you come back with), short session titles (and whether Claude writes them), automatic Claude Code updates, permission mode |
 | | **Memory** | second brain cleaner: line limit per `memory.md`, **Clean now**, size of every memory file - see [Memory](memory) |
 | | **Skills** | the skills Claude sees on this server: **yours** (in `~/.claude/skills`, the workspace, a project or a topic, with where each one lives) and the ones **shipped with Harness** (refreshed by every update, read-only); **Open**, **Edit with Claude**, **Share with the community**, **New skill** - see [Skills](skills) |
 | | **MCP** | the MCP servers of Claude Code (a service's tools for Claude): every session or one topic, state, **Connect** (sign-in), **Remove** - see [MCP servers](28-mcp.md) |
 | | **Keys** | your secrets vault (below) |
-| | **Usage** | **Daily budget**: a ceiling in dollars per day for the whole server (0 = none), counted at the price Claude Code reports for each turn (on a subscription: what the same turns would cost with an API key). A [notification](feed) at 80 %, an alert when it is reached; from then on the scheduled prompt jobs and the agents' triggers wait for the next day (skipped, with the reason), while your own messages, your messages to an agent and **Run now** still run. The card shows what today cost so far. **Start again after the usage limit** (on by default): a scheduled job or an agent run stopped by the usage limit of your Claude plan starts again by itself once the limit resets, plus a delay (60 seconds by default). Then Claude plan usage (5-hour window, week) and the plan name (Pro, Max, Ultra): the same figures as the bars at the bottom of the sidebar, read from the last Claude answer; a verified **Ultra** account has no 5-hour limit, so only the week is shown; **Show plan usage** (on for new installs) shows them here and adds the dashboard widget (experimental: it may also ask Anthropic directly when no answer came for 10 minutes); tokens per project, topic and session, tokens per day, how fast turns start (Claude Code ready / first answer, median of recent turns) |
+| | **Usage** | **Daily budget**: a ceiling in dollars per day for the whole server (0 = none), counted at the price Claude Code reports for each turn (on a subscription: what the same turns would cost with an API key). A [notification](feed) at 80 %, an alert when it is reached; from then on the scheduled prompt jobs and the agents' triggers wait for the next day (skipped, with the reason), while your own messages, your messages to an agent and **Run now** still run. The card shows what today cost so far. **Alerts** (see [below](#usage-alerts)). **Start again after the usage limit** (on by default): a scheduled job or an agent run stopped by the usage limit of your Claude plan starts again by itself once the limit resets, plus a delay (60 seconds by default). Then Claude plan usage (5-hour window, week) and the plan name (Pro, Max, Ultra): the same figures as the bars at the bottom of the sidebar, read from the last Claude answer; a verified **Ultra** account has no 5-hour limit, so only the week is shown; **Show plan usage** (on for new installs) shows them here and adds the dashboard widget (experimental: it may also ask Anthropic directly when no answer came for 10 minutes); tokens and cost per project, topic, **agent** and session (**CSV** / **JSON** under the table download every row of the grouping shown, **Per day** the daily chart; `maxxing usage export`), tokens per day, how fast turns start (Claude Code ready / first answer, median of recent turns) |
 | **Automate** | **Crons** | the scheduled jobs: list, run now, history, editor (see [Crons](crons)); old `/crons` links open it |
 | | **Webhooks** | every URL that a service calls on this server (Stripe, Shopify, GitHub, a form, a phone Shortcut, n8n...): what each one does, its last calls, test, replay, new URL, secret; also the webhooks that post to the notifications feed and the ones of agents. Made by asking Harness - see [Webhooks](webhooks) |
 | | **Events** | when something happens in Harness (a notification, an agent run that ends, a cron that fails), do one thing without AI - see [Events](events) |
@@ -33,18 +33,20 @@ blocks):
 | | **Pages** | the page extensions: every page pinned or not, switch on/off, **Open page**, **In the sidebar** (pin: the sidebar's Extensions folder), **Rescan** – see [Page extensions](page-extensions) |
 | | **Agents views** | the extensions that bring a view of the Overview of the Agents page (a page or a widget that also brings one shows in both), switch on/off, **New view**, **Rescan** – see [Overview views](page-extensions#overview-views-of-the-agents-page) |
 | | **Themes** | the themes installed in `<workspace>/themes`: their state (in use, advanced CSS on or off, values ignored), folders that are not usable, **New theme** (asks Harness), **Choose in Appearance** – see [Themes](themes) |
+| | **Community** | the catalogue of the website in three tabs (Extensions, Themes, Skills): **Check and install** shows what a listing would do on this server, then installs it once you confirm – see [Community extensions](page-extensions#5-community-extensions) |
 | **Workspace** | **Templates** | add a ready-made project (**starter pack**) for your kind of work; an existing project is never overwritten - see [Starter projects](starter-projects) |
 | | **Import** | the memory of another agent (Hermes, OpenClaw, Claude Code, a zip) - see [Import](import); and the way to the other imports: a memory backup (**Backup**), an agent file (Agents page) |
 | | **Backup** | repository, schedule, whitelist, history, restore – see [Backup](backup) |
 | | **Trash** | deleted sessions, topics and files, restore them or empty the trash |
-| **Server** | **System** | health, **disk space** (see [below](#disk-space)), **CPU priorities** (see [below](#cpu-priorities)), services (start/stop/restart), logs, and the **address of the server**: public URL and files root (the folder the file viewer can show) |
+| **Server** | **System** | health, **disk space** (see [below](#disk-space)), **CPU priorities** (see [below](#cpu-priorities)), services (start/stop/restart), logs (see [below](#logs)), **metrics for a monitoring tool** (see [below](#metrics-for-a-monitoring-tool)), and the **address of the server**: public URL and files root (the folder the file viewer can show) |
 | | **Updates** | the installed version, **Check** and **Update** (with the smart update preflight), **Automatic update**, **What's new** (also shown once after each update; the main new features have a **Show me** button that takes you to them and highlights them), then every version of Harness Maxxing, newest first, with a search |
 | | **About** | the version and the useful links (docs, GitHub, community), the optional **Enterprise key** (only for companies that need one: record it, see it, remove it - see [License](license)), **Support**: Harness Maxxing is free, **Donate** opens the donation page of the website in a new tab (nothing is sent from the app); **Hide the Donate buttons** removes them from What's new and the Feedback window, in every browser - see [License](license#donations) |
 
 The docs are not in Settings: open them with the book icon at the bottom of the sidebar (in the ⊞ menu on a phone).
 The community catalogue (widgets, pages, Agents views, skills and themes shared by other users) is on the website,
-[harness-maxxing.com/community](https://harness-maxxing.com/community): Widgets, Pages, Agents views, Themes and Skills
-link to it.
+[harness-maxxing.com/community](https://harness-maxxing.com/community), and in **Settings -> Community** (Extensions,
+Themes, Skills): **Check and install** shows what a listing would do on your server, then installs it once you confirm -
+see [Extensions](page-extensions#5-community-extensions).
 Old links keep working: `/settings/stats` opens **Usage**, `/settings/license` and `/settings/support` open **About**, `/settings/packs` and `/settings/projects` open **Templates**, `/settings/extensions` opens
 **Widgets**, `/settings/docs` opens the docs.
 
@@ -99,6 +101,60 @@ processor most (Harness, a session, an agent, heavy work, a job, the browser, Do
 long programs wait for the processor. A high CPU figure alone is not a problem; when programs wait (more than 20 % of
 the time) the meter turns amber and says **waiting**. If the processor stays full for 10 minutes, a health problem
 (also in Settings -> Feed) names the program that takes the most; it clears itself.
+
+## Usage alerts
+
+**Settings -> Usage -> Alerts**: a [notification](feed) when the spend leaves its usual range, without a budget to
+set first. Nothing is stopped by an alert (a budget does that); each one is said once.
+
+- **An unusual day** (on, 3 times): what today cost so far is at least 3 times a usual day, the median of the last
+  14 days that had usage. Looked at for the whole server and for each agent, so an agent without a budget that
+  starts to run in a loop is noticed the same day. Silent below $5 for the server and $2 for an agent, and while
+  the server has fewer than 3 days of history. Choose 2, 3, 5 or 10 times, or **Off**.
+- **An expensive turn** (off): one turn costs at least the amount you enter. 0 = no alert.
+- **A turn that keeps failing** (on): at least 8 tool calls of a turn failed, and at least half of them: Claude kept
+  trying something that does not work. The notification opens the session; **Turn details** (the ⚙ under the
+  answer) lists the calls.
+
+## Logs
+
+**Settings -> System -> Logs** shows the journal of a service of this server (Harness Maxxing by default). Three
+filters narrow it down:
+
+- **Search**: the lines that contain a text (no difference between capitals and small letters);
+- **Level**: every line, warnings and errors, or errors only. A Python error keeps its whole trace;
+- **Period**: the last 15 minutes up to 30 days.
+
+Under the lines, a sentence says how many match and whether the journal held more than was read (a search reads the
+20 000 most recent lines of the period). Passwords, tokens and keys are masked as everywhere else.
+
+In a terminal: `maxxing logs --since 24h --level error`, `maxxing logs --grep telegram`,
+`maxxing logs --session <id>` (the lines about one session), `--json` for a script.
+
+## Metrics for a monitoring tool
+
+For those who already run Prometheus, Grafana or another monitoring system. Off by default: nothing is exposed
+until you turn it on, and most installations never need it (Settings -> Usage and the dashboard show the same
+figures).
+
+**Settings -> System -> Metrics for a monitoring tool -> Expose /metrics** (or `maxxing metrics on`) gives:
+
+- an address, `https://<your address>/metrics`, in the Prometheus text format;
+- a secret token, shown once: the monitoring tool sends it as `Authorization: Bearer <token>`. Without it the
+  address answers 401; with the switch off, 404. **New token** replaces it (the old one stops working at once).
+
+What it holds: tokens, cost and turns (in total, today, per project and per agent), the daily budget and whether it
+is reached, the usage of your Claude plan, the scheduled jobs (last run, its result and duration), sessions running,
+disk, memory, load, the health checks and the age of the last backup. No session title, message, file name or key
+is in it.
+
+```yaml
+scrape_configs:
+  - job_name: harness
+    scheme: https
+    authorization: { credentials: "hmx_..." }
+    static_configs: [{ targets: ["harness.example.com"] }]
+```
 
 ## Features
 
@@ -168,6 +224,11 @@ The getting started guide (also in Help, **?** at the bottom left) and the inter
 Security**.
 
 Also:
+- **Share to Harness** (installed app, Android): in any app - Photos, Files, the browser, a note - tap **Share** and
+  pick **Harness Maxxing**. A new session of the topic you were in opens with the photo, the file, the link or the
+  text already in the message box (10 files at most); nothing is sent before you send the message, and you can
+  move the session to another topic first. An iPhone does not offer installed web apps in its share sheet: attach
+  the file from the message box instead.
 - In the installed app, **swipe from the left edge** to open the page's list (the sessions on Sessions), from the
   right edge to open the menu;
   swipe a drawer back towards its edge to close it.
@@ -279,7 +340,8 @@ lists Claude Code under `claude_version` when it is behind.
 
 | Mode | Behaviour |
 |---|---|
-| `bypass` (default) | Claude runs every tool without asking (`--dangerously-skip-permissions`). Needed for unattended work; suitable for a server dedicated to Claude. |
+| `sandbox` (**Sandbox (this topic only)**) | the default of a new installation. Claude works without asking inside the topic folder: its commands write there only and cannot read the server's keys, the SSH keys nor the rest of the home folder. What has to leave the topic (install a package, restart a service, another folder) asks you first, with a **Full access** button that gives the topic full access. The topics of the `system` project keep full access. See [Security](security#what-claude-may-do-on-the-server-permission-mode) |
+| `bypass` (**Full access**) | Claude runs every tool without asking (`--dangerously-skip-permissions`). Needed for unattended work on the whole server; suitable for a server dedicated to Claude. A server installed before the sandbox became the default keeps this mode until you change it. |
 | `acceptEdits` | file edits are allowed, other actions (commands) are refused unless pre-approved in Claude Code settings |
 | `ask` (**Ask me**) | reading is free; every other tool that is not pre-allowed waits for your **Allow** / **Deny** (see below) |
 | `default` (**Strict**) | Claude Code's standard permissions, nobody is asked: what needs an approval is refused |

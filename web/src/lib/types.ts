@@ -65,6 +65,7 @@ export type ClaudeStatus = {
   /** Which side new sessions and background calls use when their model does not say. */
   default_provider?: ClaudeProvider
   default_model: string
+  subagent_model: string
   permission_mode: PermissionMode
   /** A turn ending above this context (tokens) is followed by an automatic compaction; 0 = off. */
   auto_compact_tokens: number
@@ -105,7 +106,7 @@ export type ClaudeGateway = {
 export type ClaudeAuthBody = { kind: 'oauth_token' | 'api_key' | 'gateway'; value: string; provider?: ClaudeGatewayProvider; base_url?: string }
 export type ClaudeAuthResult = { ok: boolean; error?: string }
 export type ClaudeTestResult = { ok: boolean; model: string; ms: number; error?: string }
-export type ClaudeSettingsBody = { default_model?: string; permission_mode?: PermissionMode; claude_provider?: ClaudeProvider; auto_compact_tokens?: number; idle_compact_tokens?: number; idle_compact_after_s?: number; smart_resume_tokens?: number; protect_secrets?: boolean; short_titles?: boolean; short_titles_model?: boolean; suggestions?: boolean; claude_auto_update?: boolean }
+export type ClaudeSettingsBody = { default_model?: string; subagent_model?: string; claude_provider?: ClaudeProvider; permission_mode?: PermissionMode; auto_compact_tokens?: number; idle_compact_tokens?: number; idle_compact_after_s?: number; smart_resume_tokens?: number; protect_secrets?: boolean; short_titles?: boolean; short_titles_model?: boolean; claude_auto_update?: boolean; suggestions?: boolean }
 
 /* ---------------------------------------------------------------- Workspace */
 export type Topic = {
@@ -195,6 +196,7 @@ export type Agent = {
   subagent: boolean
   /** the model of the owner's conversation ('' = `model`) */
   chat_model?: string
+  subagent_model?: string
   limits: AgentLimits
   triggers: AgentTrigger[]
   /** mailboxes of the E-mail page it may use (none by default) */
@@ -362,6 +364,7 @@ export type AgentInput = {
   rules?: AgentRule[]
   subagent?: boolean
   chat_model?: string
+  subagent_model?: string
   limits?: Partial<AgentLimits>
   triggers?: AgentTriggerInput[]
   mail?: MailGrantInput[]
@@ -599,7 +602,7 @@ export type FeedRule = 'auto' | 'off' | 'silent' | 'loud'
 export type FeedHookKind = 'stripe' | 'shopify' | 'github' | 'generic'
 export type FeedHook = { id: string; name: string; kind: FeedHookKind; created: number; url: string; has_secret: boolean }
 export type FeedSource = { source: string; label: string; builtin: boolean; rule: FeedRule; own_thread: boolean }
-export type FeedSettings = { telegram: boolean; health: boolean; sources: FeedSource[]; hooks: FeedHook[]; kinds: FeedHookKind[]; rules: FeedRule[] }
+export type FeedSettings = { telegram: boolean; push: 'all' | 'asks' | 'off'; health: boolean; sources: FeedSource[]; hooks: FeedHook[]; kinds: FeedHookKind[]; rules: FeedRule[] }
 
 /* ---------------------------------------------------------------- Webhooks & events (Settings -> Automate) */
 export type WebhookSource = 'stripe' | 'shopify' | 'github' | 'generic' | 'phone'
@@ -730,6 +733,16 @@ export type Task = {
   updated: number
   done_at: number | null
   order: number
+  /** The session started for the task, and where its code is (branch, pull request, checks): followed by the server. */
+  session?: string | null
+  work?: TaskWork | null
+}
+export type TaskWork = {
+  branch: string | null
+  github: string | null
+  pr: { number: number; url: string; draft: boolean } | null
+  checks: { total: number; ok: number; failed: number; pending: number } | null
+  merged: { number?: number; url?: string; local?: boolean } | null
 }
 /** `workspace` = the workspace project it follows (created, renamed with it); `hidden` = left out of the sidebar. */
 export type TaskProject = { id: string; name: string; color: string; workspace?: string | null; hidden?: boolean }
@@ -853,6 +866,8 @@ export type Device = {
   claude: boolean
   used_by: { session: string; owner: string; at: number } | null
   watched: boolean
+  /** connections of the Harness Browser going out through it now, and the last one (a browser exit) */
+  relay?: { open: number; at: number | null } | null
   hello: { v: string; os: string; arch: string; caps: string[]; screen: { w: number; h: number; scale?: number } | null; note: string; screens?: DeviceScreen[]; display?: number | null } | null
   /** the screen chosen (index in hello.screens), -1 / absent = the main one */
   display?: number
@@ -972,6 +987,10 @@ export type Settings = {
   daily_budget_usd?: number
   limit_retry?: boolean
   limit_retry_delay_s?: number
+  /** Settings -> Usage -> Alerts: today costs this many times a usual day (0 = off); one turn costs at least this (0 = off); most tools of a turn failed */
+  alert_spend_factor?: number
+  alert_turn_usd?: number
+  alert_tool_errors?: boolean
   usage_widget: boolean
   /** Settings -> Features: the Tasks page (/tasks), its sidebar entry and dashboard widget (off when new) */
   tasks_page?: boolean
@@ -1010,13 +1029,32 @@ export type Settings = {
 export type ResultField = 'model' | 'duration' | 'cost' | 'tokens' | 'cache'
 
 /* ---------------------------------------------------------------- Memory, stats, changelog */
-type MemoryFile = { path: string; level: 'global' | 'project' | 'topic'; lines: number; bytes: number; over: boolean; heavy?: boolean }
+type MemoryFile = { path: string; level: 'global' | 'project' | 'topic' | 'agent'; lines: number; bytes: number; over: boolean; heavy?: boolean; modified?: number }
+export type MemoryReviewAction = 'accept' | 'refuse' | 'undo'
+/** One thing the memory review wrote (`applied`) or proposes (`new`): a bullet of a memory.md, or a skill. */
+export type MemoryReviewItem = {
+  id: string
+  state: 'new' | 'applied'
+  level: 'global' | 'project' | 'topic' | 'agent' | 'skill'
+  action: 'add' | 'replace' | 'remove'
+  at: number
+  text: string
+  old: string
+  why: string
+  file: string
+  auto: boolean
+  session: { id: string; title: string; path: string } | null
+  can: MemoryReviewAction[]
+}
+export type MemoryReview = { mode: 'auto' | 'ask' | 'off'; items: MemoryReviewItem[] }
 export type MemoryInfo = { max_lines: number; max_bytes?: number; files: MemoryFile[] }
 export type TokenCounts = { input: number; output: number; cache_read: number; cache_write: number; total: number; cost_usd: number; turns: number; sessions: number }
 export type TokenStats = {
   totals: TokenCounts
   projects: (TokenCounts & { name: string })[]
   topics: (TokenCounts & { path: string })[]
+  /** One row per agent folder (what `topics` counts for it), with its own last 30 days. */
+  agents?: (TokenCounts & { path: string; name: string; label: string; days: { date: string; tokens: number; cost_usd: number }[] })[]
   sessions: (Omit<TokenCounts, 'sessions'> & { id: string; title: string; path: string; archived: boolean; updated: number })[]
   days: { date: string; tokens: number; cost_usd: number }[]
   /** Recent turns: median seconds until Claude Code's first event (start) and its first answer. */
@@ -1067,7 +1105,21 @@ export type CpuSnapshot = {
 }
 export type Service = { name: string; label: string; active: boolean; enabled: boolean; since: number | null; state: string }
 export type ServiceAction = 'start' | 'stop' | 'restart'
-export type LogsPayload = { lines: string[] }
+export type LogsPayload = { lines: string[]; /** a search only: lines that match, journal lines read, and whether the journal held more than was read */ matched?: number; scanned?: number; truncated?: boolean }
+export type LogFilters = { since: string; level: string; q: string }
+/** GET /metrics (Prometheus): its switch; `token` only in the answer that created it. */
+export type MetricsStatus = { enabled: boolean; has_token: boolean; url: string; token?: string | null }
+/** What a turn did (GET /api/sessions/{id}/turns): see docs/dev/API.md. */
+export type TurnInfo = {
+  n: number; at: number | null; prompt: string; state: 'done' | 'failed' | 'stopped' | 'timed_out' | 'running'; duration_s: number | null
+  cost_usd: number | null; model: string; tokens: { input: number; output: number; cache_read: number; cache_write: number }; total_tokens: number
+  model_calls: number; tool_calls: number; errors: number
+}
+export type TurnStep =
+  | { kind: 'model'; at: number | null; model: string; context: number; cache_read: number; cache_write: number; text_chars: number; thinking: boolean; sub: boolean }
+  | { kind: 'tool'; at: number | null; name: string; summary: string; duration_s: number | null; error: boolean; done: boolean; sub: boolean }
+  | { kind: 'note'; at: number | null; level: string; text: string }
+export type TurnDetail = TurnInfo & { steps: TurnStep[]; steps_dropped: number }
 export type VersionInfo = {
   version: string
   commit: string
@@ -1590,7 +1642,7 @@ type BrowserProfileRow = BrowserProfile & {
   /** agents whose browser is on and runs on it */
   agents: number
 }
-export type BrowserExitKind = 'proxy' | 'tailscale' | 'wireguard'
+export type BrowserExitKind = 'proxy' | 'tailscale' | 'wireguard' | 'device'
 /** What the sites see through an exit (ip-api.com through it), its delay and speed. */
 export type BrowserExitTest = {
   ok: boolean
@@ -1615,6 +1667,8 @@ export type BrowserExit = {
   user?: string
   node?: string
   login_server?: string
+  /** device exit: the id of the device (Settings -> Devices) */
+  device?: string
   state: 'up' | 'down' | 'unknown'
   since: number | null
   error: string

@@ -131,7 +131,7 @@ Session = {
 | GET | `/api/sessions/{id}` | – | `Session` |
 | GET | `/api/sessions/{id}/suggestions` | – | `{suggestions:[string]}` — the one short follow-up message for the composer: a small model on the session's provider reads the end of the conversation, one call per turn at most (cached by turn count + log size, 30 min). `[]` while a turn runs, before the first turn, while messages wait, for an archived session, or when config `suggestions` is off (INTERNALS.md `maxxing.sessions.suggest`) |
 | PATCH | `/api/sessions/{id}` | `{title?, model?, provider?, effort?, archived?, notify?, push?, plan_mode?, favorite?, path?}` | `Session` (`plan_mode:false` also clears `plan_ready`; `favorite` is carried over by a hand-off; `path` moves the session to another topic and its Claude transcript with it - `400 bad_path`, `409 busy` while a turn runs or messages wait; `model`: an id of letters, digits and `._:@/[]-`, 100 characters at most, not starting with `-`, else `400 bad_model`, also on create; `provider`: `"anthropic"` \| `"gateway:<id>"` (bare `"gateway"` = the default gateway) - the credential its turns run on, `""` back to the default one, else `400 bad_provider`; `effort`: `low\|medium\|high\|xhigh\|max` or `""` (Claude Code's default) -> `claude --effort`, else `400 bad_effort`, kept by a hand-off) |
-| POST | `/api/sessions/{id}/plan/approve` | `{text?}` (shown in the thread as the user's message) | `{queued:bool, session:Session}` — plan mode off, then a turn that tells Claude to implement its latest plan (queue item flag `plan_approved`, kept by steer like `hud`) |
+| POST | `/api/sessions/{id}/plan/approve` | `{text?}` (shown in the thread as the user's message) | `{queued:bool, session:Session}` — plan mode off, then a turn that tells Claude to implement its latest plan (queue item flag `plan_approved`, kept by steer); no plan waiting (approved already): nothing queued, `queued:false` |
 | DELETE | `/api/sessions/{id}` | – | `{ok}` (stops a running turn, moves the session to the trash) |
 | POST | `/api/sessions/{id}/messages` | `{text, attachments?:[filepath], voice?:filepath, client_id?, mentions?:[{kind: jarvis|session|agent|team, ref}]}` (`mentions`: the @ of the composer, refs from `/mentions` below; the server resolves them (unknown ones and the session itself dropped, at most 8) and adds to the prompt, not to the displayed message, the command that writes to each (`maxxing sessions send` / `agents send` / `team send`); its `user` event keeps `mentions: [{kind, ref, label, group?, avatar?}]` (never the command), drawn as chips; `client_id`: the sender's own id for the message, `[A-Za-z0-9_-]{1,64}`, kept in `client_ids` of its queue item (`queue_items`) and of its `user` event, so a page reloaded mid-send can tell whether it arrived; `voice`: a voice message sent directly - uploaded first with `/api/uploads`, queued at once, transcribed by the server, then its transcript is the prompt) | `{queued:bool, session:Session}` · `409 voice_off` (transcription not ready) |
 | GET | `/api/sessions/{id}/mentions` | - | `{items:[{kind: jarvis|session|agent|team, ref, label, hint, state?, avatar?, group?}]}`: who the composer's @ can name - Jarvis (its feature on, not from its own conversations: one row `ref: jarvis`, its conversation of the moment), the other sessions (running first, then the most recent 60, not archived, no agent chats, none of Jarvis's conversations), the agents (Agents page on), the Team contacts and groups (Team page on) |
@@ -145,6 +145,8 @@ Session = {
 | POST | `/api/sessions/{id}/compact` | – | `{ok}` summary → fresh Claude context, same session · `409 busy` while running · `400 empty_session` |
 | POST | `/api/sessions/{id}/handoff` | – | `Session` (new session seeded with a summary; old one archived). Messages sent to the new session before the summary arrives are queued (`queued:true`) and run after the seed (10 min at most, or at once when the summary fails) |
 | POST | `/api/sessions/{id}/seen` | `{seen=true}` (optional) | `{ok}` - read; `{seen:false}`: unread again until read ("Mark as unread") |
+| GET | `/api/sessions/{id}/turns` | – | `{turns:[Turn]}` oldest first: what each turn did, read from the session's log when asked (nothing more is stored). `Turn = {n (1 = the first), at, prompt (<= 300 chars), source, kind, state: "done"\|"failed"\|"stopped"\|"timed_out"\|"running", code, duration_s, cost_usd (null when Claude Code reported none), model, tokens:{input, output, cache_read, cache_write}, tokens_source: "result" (what Settings -> Usage counts) \| "calls" (a turn cut short: the sum of its model calls), total_tokens, model_calls, tool_calls, errors (failed tool calls), api?:{duration_s, first_token_s, model_turns}}` · `404 not_found` |
+| GET | `/api/sessions/{id}/turns/{n}?download=1` | – | `{session, turn: Turn + {steps:[Step], steps_dropped}}` (at most 3 000 steps, the first ones; `download=1` = as a file). `Step` = `{kind:"model", at, model, context (tokens the call read: input + cache read + cache written), cache_read, cache_write, text_chars, thinking, sub}` \| `{kind:"tool", at, name, summary, duration_s (null without a result), error, done, sub}` \| `{kind:"note", at, level, text}`; `sub` = a sub-agent's step. Output tokens and cost exist per turn only: Claude Code does not log them per call · `404 not_found`. CLI: `maxxing sessions trace` |
 | GET | `/api/sessions/{id}/events?tail=N` | – | last events, read backwards from the end (whole log lines, at least N events when available, max 5000): `{events, start, next, more_before:bool, state}` — `start` = offset of the first line returned, `next` = end offset (start the stream there). What the UI uses to open a thread |
 | GET | `/api/sessions/{id}/events?before=<offset>&limit=N` | – | events strictly before `offset` (backward paging, "Show earlier messages"): `{events, start, next:offset, more_before, state}` · `{events:[], reset:true, state}` when `offset` is not a line boundary of the current log |
 | GET | `/api/sessions/{id}/events?from=0` | – | forward reading `{events:[Event], next:int, state, more:bool}` (≤ 4 MB of log per call; `more` = call again from `next`) · `reset:true` when `from` is beyond the end / not a line boundary |
@@ -248,6 +250,7 @@ the change is re-applied on the fresh file (3 tries), then `409 conflict`. Not v
 | POST | `/api/tasks` | partial Task (title required) | `Task` · `422` when `order` is not a finite number |
 | PATCH | `/api/tasks/{id}` | partial Task, optional `prev_id` / `next_id` (the cards it was dropped between: placed there, the column renumbered when their orders leave no room) | `Task` · a status change without `order` puts it on top of `done`, at the bottom elsewhere · `422` when `order` is not a finite number |
 | DELETE | `/api/tasks/{id}` | – | `{ok}` |
+| POST | `/api/tasks/{id}/session` | `{session}` | `Task` — the session that does the task (`todo` becomes `doing`); the server then keeps `work` (`{branch, github, pr, checks, merged}`) up to date and marks the task done when its pull request is merged · `404 no_session` / `not_found` |
 | POST | `/api/tasks/bulk` | `{ids:[id], patch?:{status?, priority?, project_id?, due?, topic_path?, labels?}, labels_add?:[str], labels_remove?:[str], delete?:bool}` | `{ok, updated, deleted}` — one atomic write; unknown ids ignored; tasks entering a column keep their relative order (top of `done`, bottom elsewhere) · `400 invalid_ids`/`too_many_ids` (more than 1000 ids)/`invalid_labels` (more than 50 labels on a task)/validation codes of PATCH |
 | POST / PATCH / DELETE | `/api/tasks/projects[/{id}]` | `{name, color, hidden?}` | `TaskProject` · DELETE `409 linked_project` |
 
@@ -298,13 +301,18 @@ the interface's CSS, or an edit of the rules, makes it `stale` (off).
 | GET | `/api/themes/{id}/file/{name}` | - | an image the theme names (`wallpaper`, `wallpaper_dark`, `logo`, `logo_dark`, `preview`), else 404 |
 
 ## Community (packages from outside, `maxxing/community.py`)
-Nothing is installed from the UI. `maxxing community check PATH` reads a folder or a zip (an extension, a skill or a
+`maxxing community check PATH` reads a folder or a zip (an extension, a skill or a
 theme) without running it and reports what it would do; `maxxing community install PATH --sha256 HASH` installs only the
 content that report was shown for and records it in `<state>/installed.json`. A reading aid, not a verdict.
+Settings -> Community does the same for a listing of the website's catalogue (`MAXXING_COMMUNITY_URL`), downloaded at
+its reviewed commit: `check` then `install` with the `sha256` of that report. The catalogue is read only on request.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/community/installed` | - | `{packages: [{kind: extension\|skill\|theme, id, name, version, sha256, source, installed_at, counts: {danger, warn, info}, runs_on_server, state: ok\|modified\|removed}]}` (`modified`: its files changed since the install) |
+| GET | `/api/community/catalogue` | `?fresh=1` | `{items: [{slug, type: widget\|page\|view\|skill\|theme, tab: extension\|theme\|skill, title, description, repo, path, sha, server_code, stars, author, banner, reviewed_at, url}]}` (kept 60 s; 400 when the website cannot be reached) |
+| POST | `/api/community/catalogue/{slug}/check` | - | the report of `maxxing community check --json` + `listing`; nothing is installed |
+| POST | `/api/community/catalogue/{slug}/install` | `{sha256, read_it?, force?}` | `{kind, id, record}`; 409 when the content is not the one of `sha256`, or has points to read first without `read_it` |
 
 ## Webhooks & events (Settings -> Automate, `maxxing/webhooks.py`)
 Automations without AI: one trigger + one action. Made from the pages' short form (`POST /api/webhooks`, `PATCH`
@@ -427,7 +435,7 @@ McpServer = {id:"<scope>|<folder>|<name>", name, scope:"user"|"local"|"project",
 | POST | `/api/mcp` | `{name, where:"" \| "projects/…", type:"http"\|"sse"\|"stdio", url?, command?, args?, headers?, env?}` | `{id, exposed:[vault keys now exposed]}` · `400 bad_name\|bad_url\|bad_command\|bad_type\|bad_where\|too_long` (a value over 8192 characters, or 32768 in all), `404 folder_missing`, `409 exists` |
 | DELETE | `/api/mcp?id=` | – | `{ok}` |
 | POST | `/api/mcp/login` | `{id}` | `{login, url}` - runs `claude mcp login --no-browser` in a pseudo-terminal; replaces an attempt already open for that server · `400 no_login_url`, `404 folder_missing\|not_found` (no such server), `429 too_many_logins` (4 attempts of other servers open), `500 no_claude\|cli_failed` |
-| POST | `/api/mcp/login/{login}` | `{redirect}` (the localhost callback URL) | `{ok, message}` · `400 bad_redirect\|login_failed`, `404 login_expired` (also cancelled meanwhile), `409 busy` (already being finished), `504 timeout` |
+| POST | `/api/mcp/login/{login}` | `{redirect}` (the localhost callback URL, 8,192 characters at most) | `{ok, message}` · `400 bad_redirect\|login_failed`, `404 login_expired` (also cancelled meanwhile), `409 busy` (already being finished), `504 timeout` |
 | DELETE | `/api/mcp/login/{login}` | – | `{ok}` |
 
 ## Devices
@@ -440,7 +448,7 @@ Device = {id:"dev_<8 hex>", name, os:"linux"|"darwin"|"windows"|"android", os_na
   version, created, last_seen, confirmed:bool, mode:"view"|"control", scope:["*"] | ["project:<name>", "agent:<path>"],
   caps:[…], screen:{w,h,scale}|null, note, ip,
   online, paused, human (the person has it), claude (Claude acted in the last 15 s), used_by:{session,owner,at}|null,
-  watched, hello:{v,os,arch,caps,screen,note}|null}
+  watched, relay:{open, at}|null (connections of a browser exit now, the last one), hello:{v,os,arch,caps,screen,note}|null}
 DevicesStatus = {feature, available:[<target>…] (what can be downloaded now), latest (link.json version), devices:[Device],
   invites:[{os, expires_at}] (codes not used yet), asks:[DeviceAsk], actions:[{at,device,tool,args,ok,ms,session,owner,error?}]}
 DeviceInvite = {code (8 characters, once, 15 min), os, expires_at, expires_in, server, commands:{sh, ps1}, link
@@ -542,7 +550,11 @@ CallStatus = {settings:{mode:"local"|"cloud", provider:"openai"|"gemini"|null, o
 | POST | `/api/system/health/seen` | `{id, seen=true}` | the health above, fresh - marks a current issue as seen (or not): it stops counting in the sidebar dot until its text changes (numbers left out of the `id`) or for 24 h; marks in `<state>/health-seen.json` · `404 not_found` |
 | GET | `/api/system/services` | – | `[{name, label, active:bool, enabled:bool, since:float\|null, state}]` (claude-maxxing, caddy, tailscaled, cron + config `services_extra`; units not installed are omitted; one `systemctl show` call, cached 10 s, dropped by a service action) |
 | POST | `/api/system/services/{name}/{start\|stop\|restart}` | – | `{ok}` (self restart deferred 2 s) |
-| GET | `/api/system/logs?unit=&lines=200` | – | `{lines:[str]}` |
+| GET | `/api/system/logs?unit=&lines=200&since=&level=&q=&session=` | – | `{lines:[str]}`: the last lines of a unit's journal (a service of `/api/system/services` or a `maxxing-*` unit). With any of `since` (`15m\|1h\|6h\|24h\|7d\|30d`), `level` (`debug\|info\|warning\|error`: that level and above; a traceback keeps the level of its first line), `q` (a text, any case, <= 200 chars) or `session` (a session id: its turn unit + the server's lines naming it; `unit` is then ignored): a search over the newest 20 000 journal lines -> `{lines:["<iso time> <unit>: <text>"], matched, scanned, truncated}` (`lines` = the newest `lines` matches; secrets masked again) · `400 unit_not_allowed\|bad_level\|bad_since`, `404 not_found` (session), `502 journalctl_failed`. CLI: `maxxing logs` |
+| GET | `/api/system/metrics` | – | `{enabled, has_token, url}`: the switch of `GET /metrics` (config `metrics`, off by default) |
+| PUT | `/api/system/metrics` | `{enabled: bool}` | `{enabled, has_token, url, token}`: `token` = the bearer token when switching on made one (none existed), else null. Shown this once only |
+| POST | `/api/system/metrics/token` | – | `{enabled, has_token, url, token}`: a new token, the old one stops working |
+| GET | `/metrics` | – | **public** (no cookie): `404` while off, `401` without `Authorization: Bearer <token>`. The Prometheus text format (`text/plain; version=0.0.4`), every sample a gauge: `harness_build_info{version}`, `harness_usage_tokens{kind}`, `harness_usage_cost_usd`, `harness_usage_turns`, `harness_usage_today_tokens`, `harness_usage_today_cost_usd`, `harness_sessions`, `harness_sessions_running`, `harness_project_tokens\|cost_usd\|turns{project}`, `harness_agent_tokens\|cost_usd\|turns{agent, path}`, `harness_turn_start_seconds`, `harness_turn_first_answer_seconds`, `harness_budget_usd_per_day`, `harness_budget_reached`, `harness_plan_used_ratio{window}`, `harness_health_ok`, `harness_health_issues{level}`, `harness_cpu_percent`, `harness_load1`, `harness_memory_total\|available_bytes`, `harness_disk_total\|free_bytes`, `harness_uptime_seconds`, `harness_claude_signed_in`, `harness_backup_age_hours`, `harness_failed_logins_1h`, `harness_cron_jobs{state}`, `harness_cron_last_run_success\|timestamp_seconds\|duration_seconds{cron, name}`, `harness_metrics_parts_failed`. No session id, title or message. Usage values go down when sessions are deleted (gauges, not counters). CLI: `maxxing metrics` |
 | GET | `/api/system/cleanup?force=` | – | `{parts:[{id:"leftovers"\|"caches"\|"journal"\|"apt"\|"previews"\|"trash", bytes, default, items:[{path, why, bytes}]}], disk}`: what Settings -> System -> Disk space can free, measured only (cached 60 s; `maxxing/cleanup.py`) |
 | POST | `/api/system/cleanup` | `{parts:[id]}` | `{freed, parts:[{id, freed, error?}], disk}`; 400 `nothing_chosen` / `unknown_part`. Never touches the workspace: projects and attachments are for the "Clean up with Claude" session |
 | GET | `/api/system/version?refresh=1` | – | `{version, commit, latest_commit\|null, behind:int\|null, upstream_behind:int\|null, checking:bool, checked_at:float\|null, custom:{count, titles, dirty, rebase}, pending:{at, reason:"conflict"\|"health"\|"dependencies", target_version?, conflicts?}\|null, license:{enabled, key_hint, email, kind, updates_until, expires_at, channel, latest, message, max_servers, moved_to_git, move_error}, report:{at, version, ok, problems}\|null, after:{to, at, notes_session?, notes_path?, done}\|null}` (remote checked every 10 min with git and the update token; the original public project is also fetched to report
@@ -560,7 +572,7 @@ CallStatus = {settings:{mode:"local"|"cloud", provider:"openai"|"gemini"|null, o
 Zip layout and merge rules: `server/maxxing/importer.py` and docs/user/21-import.md.
 | GET | `/api/import/prompt?agent=hermes\|claude-code\|openclaw\|other` | – | `{agent, agents, prompt}` |
 | POST | `/api/import/upload` | multipart `file` (≤ 600 MB) | preview, writes nothing → `{id, name, projects:[{name, exists, topics:[{name, source, files, exists}]}], skills, aside, root_memory, files, size, skipped:[{file, reason}], secrets:[{file, kinds}], renamed:[{from, to}]}` · `400 bad_zip\|empty` · `413 too_big\|too_many_files` |
-| POST | `/api/import/{id}/apply` | – | imports (never overwrites: memory/CLAUDE.md get an "## Imported" section, other files `<name> (imported)`, skills `<name>-imported`; files with secrets refused; Claude Code settings and Harness folder settings `.maxxing.json` / `.order.json` refused; a file whose place is taken by a folder, sits behind a file, or would be written through a link leading out of the workspace is added to `skipped` and the import goes on) → `{ok, projects, topics, files, merged, renamed, skills, aside, secrets, skipped, folder, report, finish_prompt}` · `400 bad_zip` · `404 not_found` (expired, 24 h) · `409 busy` (another import is being applied) `\|conflict` |
+| POST | `/api/import/{id}/apply` | – | imports (never overwrites: memory/CLAUDE.md get an "## Imported" section, other files `<name> (imported)`, skills `<name>-imported`; files with secrets refused; Claude Code settings and Harness folder settings `.maxxing.json` / `.order.json` refused; a file whose place is taken by a folder, sits behind a file, or would be written through a link leading out of the workspace is added to `skipped` and the import goes on) → `{ok, projects, topics, files, merged, renamed, skills, aside, secrets, skipped, folder, report, finish_prompt}` · `400 bad_zip` · `404 not_found` (expired, 24 h) · `409 busy` (another import is being applied) `\|conflict` · `507 write_failed` (a write failed, e.g. a full disk: everything it wrote is put back, apply again) |
 | DELETE | `/api/import/{id}` | – | forgets an upload → `{ok}` |
 
 ## Agents
@@ -750,10 +762,11 @@ BrowserSettings { ask: bool (true), wait_min: int (30, 1..1440), downloads: bool
 BrowserProfile  { id (^[a-z0-9][a-z0-9-]{0,23}$, not "direct"), name (<= 40), exit: "direct"|exit id,
                   on_exit_down: "wait"|"vps", project: ""|"projects/<name>" (set by the server) }
                                                                                      (<= 40 profiles, main first)
-BrowserExit     { id, name, type: "proxy"|"tailscale"|"wireguard",
+BrowserExit     { id, name, type: "proxy"|"tailscale"|"wireguard"|"device",
                   proxy: url ("socks5://host:port"|"http://host:port"; no scheme = socks5), user
                   tailscale: node (the device used as exit node, its Tailscale IP), login_server ("https://..." Headscale, "" = Tailscale)
-                  wireguard: - }                                                     (<= 10 exits)
+                  wireguard: -
+                  device: device (id of a device of /api/devices, "" = not chosen yet) } (<= 10 exits)
                   secret (proxy password | WireGuard config | Tailscale auth key) = vault key BROWSER_EXIT_<ID>
                   (`-` -> `_`, upper case, not exposed to turns), never in config.json
 ExitView        = BrowserExit + { state: "up"|"down"|"unknown", since, error, latency_ms, test: ExitTest|null, checking: bool,
@@ -806,13 +819,13 @@ BrowserAction   { at, session, nav, tool, args (values typed -> "<n chars>", url
 | POST | `/api/browser/profiles/{pid}/stop` | – | `BrowserState`; the profile sleeps (its tabs are kept, asleep) |
 | POST | `/api/browser/profiles/{pid}/sleep` | – | `BrowserState` + `slept`: every tab not shown sleeps |
 | POST | `/api/browser/profiles/{pid}/forget` | – | `BrowserState`; stopped, sign-ins, tabs and journal erased |
-| GET | `/api/browser/profiles/{pid}/picture?nav=me&w=480` | – | JPEG (`no-store`) of the tab shown in that navigator, else its last used, `w` 160..960 px wide; `204` while the profile is not running (never starts it) (`404 no_profile`) |
+| GET | `/api/browser/profiles/{pid}/picture?nav=me&w=480` | – | JPEG (`no-store`) of the tab shown in that navigator, else its last used, `w` 160..960 px wide; `204` while the profile is not running (never starts it); an `ETag`, `304` with `If-None-Match` when the picture is the same (`404 no_profile`) |
 | POST | `/api/browser/profiles/{pid}/files?nav=me` | multipart `files` (<= 20, 50 MB each) | `BrowserState`; given to the page of that navigator that asked (its file input, `chooser`), copied into the profile's uploads folder (`409 no_chooser`, `413 too_large`) |
 | POST | `/api/browser/profiles/{pid}/tabs` | `{url?, nav?}` (`me`) | `BrowserState` of that navigator; a new tab of the person in it, in that navigator's window (`400 refused` for a page its rules refuse) |
 | POST | `/api/browser/profiles/{pid}/tabs/{key}/show` | – | `BrowserState`; shows it, wakes an asleep one (`404 no_tab`) |
 | DELETE | `/api/browser/profiles/{pid}/tabs/{key}` | – | `BrowserState` (show / close: of the tab's navigator) |
 | PUT | `/api/browser/navigators/{nav}` | `{profile}` (`nav` = `me`) | `{id, name, profile, at}`; the person's browser on another profile: its tabs move there, asleep (`404 no_navigator`, `404 no_profile`) |
-| POST | `/api/browser/exits` | `{type, name?, url?, user?, secret?, node?, login_server?}` | `ExitView`; the id is made from the name (`400 bad_exit` no type / bad url / bad login_server, `400 bad_secret`, `409 too_many`) |
+| POST | `/api/browser/exits` | `{type, name?, url?, user?, secret?, node?, login_server?, device?}` | `ExitView`; the id is made from the name (`400 bad_exit` no type / bad url / bad login_server, `400 bad_secret`, `409 too_many`) |
 | PUT | `/api/browser/exits/{eid}` | same, every key optional (`type` ignored) | `ExitView`; `secret` replaces the vault value; its runtime state is forgotten (`404 no_exit`) |
 | DELETE | `/api/browser/exits/{eid}` | – | `{ok}`; vault key, unit and `<state>/browser/exits/<eid>/` removed (`404`, `409 in_use` while a profile uses it) |
 | POST | `/api/browser/exits/{eid}/test` | – | `ExitTest` (`eid` = `direct`: the server's own address); an exit that cannot start = `{ok: false, error, at}`; updates its state (`404 no_exit`) |
@@ -820,6 +833,7 @@ BrowserAction   { at, session, nav, tool, args (values typed -> "<n chars>", url
 | POST | `/api/browser/exits/{eid}/tailscale` | `{node?}` \| `{action: "login"\|"logout"}` | same as GET; `node`: use that device (`--exit-node`, LAN access off) and save it (`400 bad_node`) |
 | GET | `/api/browser/owner?path=` | – | `OwnerView` (`400 bad_path`: not a project / topic / agent folder, `404 not_found`) |
 | PUT | `/api/browser/owner` | `{path, enabled?, profile?, inherit?: ["enabled"\|"profile"]}` | `OwnerView`; `inherit` removes the owner's own key (`profile` = back to its project's); `profile` / `inherit: ["profile"]` for an agent only (`400 bad_browser`, `404 no_profile`) |
+| POST | `/api/browser/owner/domains` | `{path, host}` | `OwnerView`; adds the site to the agent's stored `domains` (the rest of the list kept as stored: wildcards, addresses); `400 bad_path` (not an agent), `400 bad_site` |
 | POST | `/api/browser/waiting/{sid}` | `{action: "resume"\|"retry"\|"dismiss"}` | `resume` / `retry`: `{ok (the exit works now), waiting: Waiting\|null}` (`resume` = the turn goes on when the exit is back); `dismiss`: `{ok}` (`404 not_waiting`) |
 | GET | `/api/browser/asks?session=&path=` | – | `{asks: [BrowserAsk]}` pending |
 | POST | `/api/browser/asks/{id}` | `{action: "done"\|"skip", note?}` | `BrowserAsk` (`409 decided`); the person's hand is released. `done` stores the hand-back in the request file (never in the response): `trail` (pages the person went to in that session's tab, without query), `page`, `picture` (base64 JPEG): `ask_human` returns them to Claude (text + an image block) |
@@ -864,7 +878,7 @@ not_github|no_base`, `403 no_write`, `409 running`.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/sessions/{id}/changes?scope=turn&n=&base=` | – | `{scope, n, repos:[...]}` — `turn` (default: the last turn that changed something, or `n`): the `mx_changes` entry + live `branch, upstream, ahead, behind, remote`; `session` (first photo → now), `uncommitted` (HEAD → now), `branch` (merge-base with `base` or origin's default → now): one entry per known repository with changes (`error` when git failed) |
-| GET | `/api/code/diff?repo=&a=&b=&path=&old=&full=` | – | `{path, hunks:[{head, o, n, lines:[{t: ' '\|'+'\|'-', o, n, s}]}], binary, cut, lines}` (≤ 2 000 lines unless `full`) |
+| GET | `/api/code/diff?repo=&a=&b=&path=&old=&full=` | – | `{path, hunks:[{head, o, n, lines:[{t: ' '\|'+'\|'-', o, n, s}]}], binary, cut, lines}` (≤ 2 000 lines unless `full`, then ≤ 100 000 lines and 32 MB; `cut` when stopped) |
 | GET | `/api/code/commits?repo=&base=` | – | `[{sha, short, subject, author, at}]` (HEAD not in base, 100) |
 | GET | `/api/code/status?repo=` | – | `{root, name, branch, upstream, ahead, behind, remote, dirty (files a commit would take), github, pr:{number, url, title, draft, base}\|null (open), merged_pr:{number, url, title, merged_at, head_sha, base}\|null (no open one: the last merged PR of the branch), checks:{total, ok, failed, pending}\|null, github_error?}`; `remote` = `remote.origin.url` as configured (no `insteadOf` rewrite) |
 | POST | `/api/code/restore` | `{repo, source, paths?}` | `{undo, restored, removed}` — files back as in `source` (all that differ when no `paths`); `undo` = photo taken first |
@@ -903,11 +917,20 @@ A `.worktreeinclude` at the root of the clone (gitignore syntax) names ignored f
 | POST | `/api/sessions` | `{…, worktree:{repo, base?, prepare?, copy_env?, remember?}}` | Session (the copy is made before the first turn) |
 | GET | `/api/sessions/{id}/copy` | – | `{path, repo, branch, base, pr, prepare, env_copied, included, port, exists, removed, ahead, behind (against the base), dirty, upstream, pushed_ahead, github, fork, watch}` |
 | PUT | `/api/sessions/{id}/copy/watch` | `{on}` | `{watch}` — Claude watches the copy's PR (on by default; never a fork's or an outsider's PR) |
-| POST | `/api/sessions/{id}/copy/merge` | `{message?}` | `{merged, base, sha, removed, kept_branch}` — commits first with `message`; merges the base into the branch in the copy (aborted on a conflict: `409 conflict`), then moves the base forward (fast-forward only) and removes the copy |
+| POST | `/api/sessions/{id}/copy/merge` | `{message?, anyway?}` | `{merged, base, sha, removed, kept_branch}` — commits first with `message`; merges the base into the branch in the copy (aborted on a conflict: `409 conflict`), then moves the base forward (fast-forward only) and removes the copy |
 | POST | `/api/sessions/{id}/copy/remove` | `{force, merged_pr?}` | `{removed, kept_branch}` — `force` = discard (uncommitted files and the branch go); else refused with uncommitted files, and the branch is kept unless merged; `merged_pr`: its PR was merged on GitHub (looked up again: `409 not_merged` otherwise) - the branch goes when its tip is in the PR's head (squash / rebase merges too) |
 | GET | `/api/sessions/{id}/copy/prepare-log` | – | `{log}` |
 | GET | `/api/code/copies` | – | the copies still on disk: `[{sid, title, path, archived, …status}]` |
 | POST | `/api/code/pr-session` | `{repo: "github:owner/name", number, review, message?, clone?}` | Session — in the topic of a local clone, on a copy of the PR's branch (a fork: `pr/<n>` from `refs/pull/<n>/head`); plan mode when `review` or when the author is outside (`author_association` not OWNER / MEMBER / COLLABORATOR). `400 no_clone` |
+| POST | `/api/code/fix-checks` | `{repo: "github:owner/name", number}` | `{session, path, started}` — sends the failed checks of the pull request, with the end of their logs (5 checks, 24 000 characters at most, inside `<check-log>`: data, not instructions), to the session whose copy is on its branch; without one, a session is started on the pull request (`started: true`, as `pr-session`) · `409 no_failed_check` |
+| GET | `/api/code/verify?repo=` | | `{command, suggest: [str], run}` — the verification command of the repository (shared by its copies; `suggest` = what the repository declares, only while no command is set) and its last run in this folder: `{state: running\|passed\|failed\|stopped, command, sha, clean, started, ended, exit, fresh, tail}`; `fresh` = same commit, same working tree, same command (`verify.py`) |
+| PUT | `/api/code/verify` | `{repo, command?, gate?}` | same answer (+ `gate`); `command`: one line, 500 characters at most, empty = none; `gate`: the repository holds its merges (`gate.py`) |
+| POST | `/api/code/verify` | `{repo}` | same answer, the run started (`400 no_command`, `409 running`); 20 minutes at most |
+| POST | `/api/code/verify/stop` | `{repo}` | same answer; kills the running command and what it started |
+| POST | `/api/code/verify/fix` | `{repo, session}` | `{session}` — sends the end of the failed output (6 000 characters, framed as data) to the session (`409 not_failed`) |
+| GET | `/api/code/gate?repo=github:owner/name&number=` or `?session=` | | what the merge of this pull request (or of this session's separate copy) waits for: `{active: false}` when its repository does not hold its merges, else `{active, sha, branch, checks: {state: ok\|failed\|pending\|none, total, ok, failed} \| null, verify: {state: none\|missing\|running\|passed\|failed, command}, review: {state: missing\|running\|accepted\|changes\|failed, session, model, summary, comments, rounds, max}, open}` (`gate.py`). The gate is turned on per repository: `PUT /api/code/verify {repo, gate: true}` |
+| POST | `/api/code/gate/review` | `{repo, number}` or `{session}` | same answer + `started` (the review session, plan mode, a model of another family than the author's); `409 gate_off`, `409 review_running` |
+| POST | `/api/code/gate/verify` | `{repo, number}` or `{session}` | same answer; runs the verification command in a folder of this server that is on that commit (`409 no_folder`) |
 
 **The PR watch** (`maxxing/prwatch.py`, a loop of `api/code.py`, every 3 min; `MAXXING_PRWATCH_LOOP=0` turns it off):
 for each session on a copy whose branch has an open PR (and `watch`), the new events - every check of the head ended
@@ -928,11 +951,14 @@ GitHub accepts (writes: one that can write, else `403 no_write`; GitHub refusing
 | GET | `/api/git/pull?repo=&number=` | – | `{full, number, title, body, author:{login, avatar}, association, outside, state, draft, mergeable, mergeable_state, head, head_sha, head_repo, fork, base, url, created, updated, commits, add, del, files:[{path, old, status, add, del, hunks, binary, cut, lines}] (≤ 300), files_total, conversation:[{kind: comment\|review, id, author, body, state?, at, url}], line_comments:[{id, path, line, side, author, body, at, reply_to, outdated}], checks:[{name, status, conclusion, url}], methods, can_write, local_paths}` |
 | POST | `/api/git/pull/comment` | `{repo, number, body}` | `{id, url}` |
 | POST | `/api/git/pull/review` | `{repo, number, event: APPROVE\|REQUEST_CHANGES\|COMMENT, body, comments:[{path, line, side, body}], sha?}` (`sha`: the head commit that was read; refused when the pull request moved) | `{id, state, url}` |
-| POST | `/api/git/pull/merge` | `{repo, number, method: squash\|merge\|rebase, sha?}` | `{merged, sha, message}` |
+| POST | `/api/git/pull/merge` | `{repo, number, method: squash\|merge\|rebase, sha?, anyway?}` | `{merged, sha, message}`; `409 gate_closed` when the repository holds its merges (`gate.py`) and the commit is not verified and reviewed, unless `anyway`; held, the merge is of the reviewed commit only |
 | POST | `/api/git/pull/close` | `{repo, number}` | `{state}` |
+| GET | `/api/git/pull/check-log` | `?repo=github:owner/name&id=<check id>` | `{log}` — the end of the log of a GitHub Actions job (a check with `job: true`), up to its last `##[error]`, without timestamps and colours, 6 000 characters at most · `404 no_log` (expired, or no token may read Actions) |
+| POST | `/api/git/pull/check-rerun` | `{repo, id}` | `{ok}` — runs that GitHub Actions job again · `403 no_write` |
 
-A ` ```pr-review ` block in a message (`{"repo", "number", "event", "summary", "comments":[{path, line, body}]}`) is
-drawn as a review card with **Publish on GitHub** (the review `POST` above, on the user's click). Text from GitHub
+A ` ```pr-review ` block in a message (`{"repo", "number", "sha", "event", "summary", "comments":[{path, line, body}]}`) is
+drawn as a review card with **Publish on GitHub** (the review `POST` above, on the user's click, with the block's `sha`:
+refused when the pull request moved since; a block without `sha` cannot approve). Text from GitHub
 shown in the PR view never turns into such a card.
 
 ## Terminal
@@ -1123,8 +1149,10 @@ Built-in card links are SPA routes: `/sessions/<id>`, `/sessions`, `/tasks?task=
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/memory` | – | `{max_lines, max_bytes (the weight that goes with the line limit: 1 KB for 10 lines, 0 = no limit), files:[{path (workspace-relative), level:"global"\|"project"\|"topic"\|"agent", lines, bytes, over:bool (above the limit, in lines or in weight), heavy:bool (in weight)}]}` |
+| GET | `/api/memory` | – | `{max_lines, max_bytes (the weight that goes with the line limit: 1 KB for 10 lines, 0 = no limit), files:[{path (workspace-relative), level:"global"\|"project"\|"topic"\|"agent", lines, bytes, over:bool (above the limit, in lines or in weight), heavy:bool (in weight), modified (epoch s of the last change)}]}` |
 | POST | `/api/memory/compact` | – | `{session: Session}` — a session at the workspace root runs the memory-compaction skill now with the limit (lines and weight) |
+| GET | `/api/memory/review` | – | `{mode:"auto"\|"ask"\|"off", items:[{id, state:"new"\|"applied", level:"global"\|"project"\|"topic"\|"agent"\|"skill", action:"add"\|"replace"\|"remove", at, text, old, why, file (workspace-relative memory.md or skill folder), auto:bool (written without asking), session:{id, title, path}\|null (where it was read), can:["accept"\|"refuse"\|"undo"]}]}` — what the memory review wrote or proposes, newest first, 50 at most (Settings -> Memory). A bullet it writes ends with its date, ` (YYYY-MM-DD)`, unless it carries one |
+| POST | `/api/memory/review/{pid}/{action}` | – | `action` = `accept` \| `refuse` \| `undo` → `{result}` (what happened, e.g. `added`, `taken back`, `unknown or already handled`); the proposal's notification is closed · `404 not_found` (another action) |
 
 ## Push (Web Push, Settings -> Alerts -> Mobile notifications)
 
@@ -1137,13 +1165,14 @@ Web Push (VAPID) with no dependency: ES256 on P-256 in pure Python (`webpush.py`
 | POST | `/api/push/devices` | `{endpoint, label?}` | `{id, label}` (registers or refreshes) · `400 bad_endpoint` (not a known push service, or 20 devices) |
 | DELETE | `/api/push/devices/{id}` | – | `{ok: true}` · `404` |
 | POST | `/api/push/test` | – | `{sent}`: devices woken with a test notification |
-| POST | `/api/push/pending` | `{device}` | `{items: [{title, body, url, tag}]}`: what the woken device shows, then forgets (`[]` for an unknown device) |
+| POST | `/api/push/pending` | `{device}` | `{items: [{title, body, url, tag, event?, actions?: [{id, label}]}]}`: what the woken device shows, then forgets (`[]` for an unknown device). `event` + `actions` (two at most): an event of the Notifications feed and its buttons, answered by the service worker with `POST /api/feed/{event}/act/{id}`; an event answered meanwhile is left out. The feed reaches the phones through `api/push.py` `scan_feed` (every 3 s, events of any process): `feed.rings_phone` = an event with buttons, plus the warnings and errors when `push` is `all` |
 
 ## Stats
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/stats/tokens?force=1` | – | `{totals, projects:[{name, …}], topics:[{path, label ("acme / blog", "acme / blog / Writer" for an agent folder), agent (display name or null), …}], sessions:[{id, title, path, archived, updated, …}] (top 100), days:[{date, tokens, cost_usd}] (90 days), latency:{start_s, first_answer_s, turns}, at}` (latency: medians over the last 20 turns of every session: seconds from starting `claude` to its first event / first answer); each group has `input, output, cache_read, cache_write, total, cost_usd, turns, sessions` (sorted by `total`; project `""` = workspace root). Cached 20 s |
+| GET | `/api/stats/tokens?force=1` | – | `{totals, projects:[{name, …}], topics:[{path, label ("acme / blog", "acme / blog / Writer" for an agent folder), agent (display name or null), …}], agents:[{path, name, label, agent, …, days:[{date, tokens, cost_usd}] (30 days)}] (one row per agent folder: the `topics` row of that folder + its own days), sessions:[{id, title, path, archived, updated, …}] (top 100), days:[{date, tokens, cost_usd}] (90 days), latency:{start_s, first_answer_s, turns}, at}` (latency: medians over the last 20 turns of every session: seconds from starting `claude` to its first event / first answer); each group has `input, output, cache_read, cache_write, total, cost_usd, turns, sessions` (sorted by `total`; project `""` = workspace root). Cached 20 s |
+| GET | `/api/stats/export?group=days\|projects\|topics\|agents\|sessions&format=csv\|json` | – | the usage as a file (`Content-Disposition: attachment`, `harness-usage-<group>.<format>`), **every** session (not the top 100). CSV: a header line then one row per item; a text cell starting with `= + - @` gets a leading `'` (never run as a formula by a spreadsheet). JSON: `{group, columns:[str], rows:[{…}]}`. Columns: days `date, tokens, cost_usd`; projects `project, total, input, output, cache_read, cache_write, cost_usd, turns, sessions`; topics `path, label, agent, …`; agents `path, agent, label, …`; sessions `id, title, path, archived, updated, …` (no `sessions`) · `400 bad_group\|bad_format`. CLI: `maxxing usage export` |
 | GET | `/api/stats/budget` | – | the server's daily budget: `{usd_per_day (settings `daily_budget_usd`, 0 = none), spent_today ($ of today in the Harness time zone, every session, job and agent), reached:bool}`. Once reached, scheduled prompt jobs and agent triggers wait for the next day (run `skipped`, reason `limit`); the user's own messages and "Run now" still run. Notifications: one at 80 %, an alert when reached (ref `budget:reached`, closed when work runs again) |
 
 ## Feed (notifications)
@@ -1162,7 +1191,7 @@ cause is handled; their `actions` are then `[]`. `open` is a link button (the UI
 | POST | `/api/feed` | `{title, body?, level?, source?, url?, dedupe?, group?}` | `{event, duplicate}` (`dedupe` = idempotent per source; `group` folds into the latest unread row of that group, 24 h) · `400 empty\|bad_level\|bad_source` |
 | POST | `/api/feed/read` | `{ids?: number[], source?, all?: bool, upto?: number}` (`upto`: with `all` / `source`, the newest id shown; newer events stay unread) | `{unread}` |
 | DELETE | `/api/feed/{id}` | – | `{ok}` |
-| GET / PUT | `/api/feed/settings` | PUT `{telegram?: bool, health?: bool, rules?: {<source>: "auto"\|"off"\|"silent"\|"loud"}}` (merged; at most 200 non-auto rules, else `400 too_many_rules`) | `{telegram, health, sources: [{source, label, builtin, rule, own_thread}], hooks: FeedHook[], kinds, rules}`; `health` = config `health_feed` (server health problems as alerts; `maxxing init`: on for a new install, off for an older one) |
+| GET / PUT | `/api/feed/settings` | PUT `{telegram?: bool, push?: "all"\|"asks"\|"off" (what of the feed rings on the phones, `400 bad_push`), health?: bool, rules?: {<source>: "auto"\|"off"\|"silent"\|"loud"}}` (merged; at most 200 non-auto rules, else `400 too_many_rules`) | `{telegram, push, health, sources: [{source, label, builtin, rule, own_thread}], hooks: FeedHook[], kinds, rules}`; `health` = config `health_feed` (server health problems as alerts; `maxxing init`: on for a new install, off for an older one) |
 | POST | `/api/feed/hooks` | `{name, kind: "stripe"\|"shopify"\|"github"\|"generic", secret?}` | `FeedHook = {id, name, kind, created, url, has_secret}` · `409 exists\|reserved`, `400 bad_kind` |
 | PATCH | `/api/feed/hooks/{id}` | `{secret?, regenerate?: bool}` | `FeedHook` (regenerate = new token, the old URL dies) |
 | DELETE | `/api/feed/hooks/{id}` | – | `{ok}` |

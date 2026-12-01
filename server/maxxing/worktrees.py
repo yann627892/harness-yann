@@ -85,14 +85,16 @@ def _entry(d: dict, repo: Path | str) -> dict:
 def prefs(repo: Path | str) -> dict:
     p = _entry(_all_prefs(), repo)
     prefix = str(p.get("prefix") if p.get("prefix") is not None else DEFAULT_PREFIX).strip().strip("/")
-    return {"prefix": prefix, "prepare": str(p.get("prepare") or ""), "copy_env": bool(p.get("copy_env"))}
+    return {"prefix": prefix, "prepare": str(p.get("prepare") or ""), "copy_env": bool(p.get("copy_env")),
+            # edited by hand: "gate": "false" never holds the merges, a non-text "verify" is never run as a command
+            "verify": p["verify"] if isinstance(p.get("verify"), str) else "", "gate": p.get("gate") is True}
 
 
 def set_prefs(repo: Path | str, **kw) -> dict:
     with _lock:
         d = _all_prefs()
         cur = _entry(d, repo)
-        for k in ("prefix", "prepare", "copy_env"):
+        for k in ("prefix", "prepare", "copy_env", "verify", "gate"):
             if kw.get(k) is not None:
                 cur[k] = kw[k]
         d[str(repo)] = cur
@@ -241,7 +243,7 @@ def _exclude(holder: Path, folder: Path) -> None:
 # ---- creating ------------------------------------------------------------------------------------------------
 
 def create(topic_path: str, repo: str, base: str | None, title: str, sid: str, *, pr: dict | None = None,
-           prepare: str | None = None, copy_env: bool | None = None) -> dict:
+           prepare: str | None = None, copy_env: bool | None = None, untrusted: bool = False) -> dict:
     """A new copy of `repo` for session `sid`, on a new branch from `base` (default: the default base, else the
     current branch). `pr` = {number, ref, fork} to work on a pull request's branch instead."""
     _need_enabled()
@@ -259,7 +261,7 @@ def create(topic_path: str, repo: str, base: str | None, title: str, sid: str, *
         wt["pr"] = {k: pr.get(k) for k in ("number", "url", "fork", "full") if pr.get(k) is not None}
     # a pull request from a fork or from someone outside the repository: its code is read before anything of it
     # runs, so no prepare command (`npm ci` runs its scripts) and none of the clone's ignored files (.env...)
-    untrusted = bool(pr and (pr.get("fork") or pr.get("outside")))
+    untrusted = bool(untrusted or (pr and (pr.get("fork") or pr.get("outside"))))
     try:
         if not untrusted and (copy_env if copy_env is not None else p["copy_env"]):
             wt["env_copied"] = _copy_env(r, folder)
@@ -609,6 +611,15 @@ def _checked_out(repo: Path, branch: str) -> Path | None:
     return None
 
 
+def _commit_sha(repo: Path, sha: object) -> str | None:
+    """`sha` when it is the full id of a commit of `repo`, else None. It comes from tasks.json, which may be edited
+    by hand: a branch name or HEAD there would make the copy's own branch look merged, and delete it."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return None
+    got = codediff._run(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
+    return sha if got.returncode == 0 and got.stdout.strip() == sha else None
+
+
 def remove(meta: dict, force: bool = False, delete_branch: bool = True, merged_sha: str | None = None) -> dict:
     """Remove the copy's folder (refused with uncommitted changes unless `force`). The branch goes too when it is
     merged into the base, has nothing of its own, its tip is in `merged_sha` (the head of its pull request, merged
@@ -630,6 +641,7 @@ def remove(meta: dict, force: bool = False, delete_branch: bool = True, merged_s
                       timeout=codediff.WRITE_TIMEOUT)
     codediff._run(repo, "worktree", "prune", check=False, write=True)
     kept = None
+    merged_sha = _commit_sha(repo, merged_sha)
     if branch and delete_branch and _branch_exists(repo, branch) and (not wt.get("pr") or merged_sha):
         bases = {b for b in (wt.get("base"), wt.get("base_ref")) if b}     # main, or origin/main
         merged = any(codediff._run(repo, "merge-base", "--is-ancestor", branch, b, check=False).returncode == 0

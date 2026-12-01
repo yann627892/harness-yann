@@ -269,7 +269,8 @@ def record(o: dict, prompt: str, images: int = 0, continued: bool = False) -> No
                                                                    "ANTHROPIC_AUTH_TOKEN",
                                                                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
                                                                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                                                                   "ANTHROPIC_DEFAULT_HAIKU_MODEL")},
+                                                                   "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                                                                    "CLAUDE_CODE_SUBAGENT_MODEL")},
                             "at": time.time(), **({"continued": True} if continued else {})}) + "\n")
 
 

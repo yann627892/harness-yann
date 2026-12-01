@@ -14,7 +14,8 @@ import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import type { Session } from '@/lib/types'
 import { openFileViewer } from '@/features/files/viewerStore'
-import { codeApi, useRepoStatus } from './api'
+import { codeApi, useGate, useRepoStatus } from './api'
+import { GatePanel } from './Gate'
 import { copyApi, copyKeys, useCopyStatus, type CopyStatus } from './copyApi'
 import { prPath } from './prApi'
 
@@ -118,7 +119,7 @@ export function CopyBar({ session, running, onAsk }: { session: Session; running
         </span>
       )}
       {s?.prepare?.state === 'failed' && (
-        <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] text-destructive hover:underline" onClick={() => void copyApi.prepareLog(session.id).then((r) => onAsk(t('copy.prepareFailedAsk', { cmd: s.prepare!.cmd, log: r.log.slice(-3000) })))}>
+        <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] text-destructive hover:underline" onClick={() => void copyApi.prepareLog(session.id).then((r) => onAsk(t('copy.prepareFailedAsk', { cmd: s.prepare!.cmd, log: r.log.slice(-3000) })), (e) => toast.error(t('code.failed'), errorMessage(e)))}>
           <CircleAlert className="size-3" />
           {t('copy.prepareFailed')}
         </button>
@@ -196,6 +197,7 @@ function EndDialog({ session, st, what, onClose, onAsk }: { session: Session; st
   const [prBody, setPrBody] = React.useState('')
   const [writing, setWriting] = React.useState(false)
   const asked = React.useRef(false)
+  const committed = React.useRef(false) // the commit went in but the PR failed: a new try must not commit again
   const canPr = !!st.github && !st.fork && !st.pr
   const choices: End[] = [...(canPr ? (['pr'] as End[]) : []), ...(!st.pr ? (['merge'] as End[]) : []), 'discard']
   const propose = async (auto = false) => {
@@ -241,10 +243,13 @@ function EndDialog({ session, st, what, onClose, onAsk }: { session: Session; st
         await copyApi.remove(session.id, true)
         toast.success(t('copy.discarded'))
       } else if (choice === 'merge') {
-        const r = await copyApi.merge(session.id, commitFirst && dirty ? msg.trim() : undefined)
+        const r = await copyApi.merge(session.id, commitFirst && dirty ? msg.trim() : undefined, held)
         toast.success(t('copy.merged', { base: r.base }))
       } else {
-        if (commitFirst && dirty) await codeApi.commit(st.path, msg.trim(), false)
+        if (commitFirst && dirty && !committed.current) {
+          await codeApi.commit(st.path, msg.trim(), false)
+          committed.current = true
+        }
         const out = await codeApi.pr(st.path, { title: prTitle.trim() || undefined, body: prBody.trim() ? prBody : undefined })
         toast.success(t('code.prOpened'))
         if (st.github) openFileViewer(prPath({ full: st.github, n: out.number }))
@@ -253,6 +258,7 @@ function EndDialog({ session, st, what, onClose, onAsk }: { session: Session; st
       void qc.invalidateQueries({ queryKey: ['sessions'] })
       onClose()
     } catch (e) {
+      void qc.invalidateQueries({ queryKey: copyKeys.status(session.id) }) // what is left to commit, as it is now
       const conflict = isApiError(e, 'conflict')
       if (conflict) {
         onClose()
@@ -263,6 +269,10 @@ function EndDialog({ session, st, what, onClose, onAsk }: { session: Session; st
       setBusy(null)
     }
   }
+  // the repository holds its merges (gate.py): what the merge waits for, and "Merge anyway"
+  const gateAt = React.useMemo(() => ({ session: session.id }), [session.id])
+  const gate = useGate(gateAt, choice === 'merge').data
+  const held = choice === 'merge' && !!gate?.active && !gate.open
   const lost = choice === 'discard' && (dirty > 0 || (st.ahead ?? 0) > 0)
   const needMsg = choice !== 'discard' && dirty > 0 && commitFirst && !msg.trim()
   const blocked = choice !== 'discard' && dirty > 0 && !commitFirst
@@ -321,13 +331,14 @@ function EndDialog({ session, st, what, onClose, onAsk }: { session: Session; st
             <Textarea value={prBody} onChange={(e) => setPrBody(e.target.value)} minRows={4} maxRows={12} placeholder={writing ? t('copy.prWriting') : t('copy.prBodyPh')} className="text-[13px]" />
           </div>
         )}
+        {choice === 'merge' && gate?.active && <GatePanel target={gateAt} gate={gate} onLeave={onClose} />}
         {lost && <p className="text-xs text-destructive">{t('copy.lost', { files: dirty, commits: st.ahead ?? 0 })}</p>}
         {blocked && <p className="text-xs text-muted-foreground">{t('copy.commitNeeded')}</p>}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button variant={choice === 'discard' ? 'destructive' : 'default'} onClick={() => void go()} disabled={!!busy || needMsg || blocked} data-testid="copy-end-go">
+          <Button variant={choice === 'discard' || held ? 'destructive' : 'default'} onClick={() => void go()} disabled={!!busy || needMsg || blocked} data-testid="copy-end-go">
             {busy === 'go' ? <Loader2 className="animate-spin" /> : <Check />}
-            {choice === 'discard' ? (st.pr ? t('copy.tidy') : t('copy.discard')) : choice === 'merge' ? t('copy.merge') : t('code.openPrBtn')}
+            {choice === 'discard' ? (st.pr ? t('copy.tidy') : t('copy.discard')) : choice === 'merge' ? (held ? t('code.gate.anyway') : t('copy.merge')) : t('code.openPrBtn')}
           </Button>
         </DialogFooter>
       </DialogContent>

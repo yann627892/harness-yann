@@ -9,10 +9,11 @@
  *   /api/*, /ext/*, non-GET, cross-origin   never touched (straight to the network)
  *
  * Web Push ("Harness has finished", server/maxxing/webpush.py): the server sends an EMPTY push; the worker then asks
- * POST /api/push/pending (same origin, the app's cookie) what to show, one notification per session; a tap opens it.
+ * POST /api/push/pending (same origin, the app's cookie) what to show, one notification per session or per event of
+ * the Notifications feed (with its Allow / Deny buttons when it waits for an answer); a tap opens it.
  */
-const VERSION = "38cbfdfdab2b"
-const PRECACHE = ["/assets/index-CNS7WMt5.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-C7ou1-DF.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-Sf4fNM8D.js","/assets/pwa-CG09SY0R.js","/assets/queries-DUur5dPn.js","/assets/toast-BGeVKAou.js","/assets/vendor-ui-frGWvPt-.js","/assets/upload-DZjIXHd7.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/folder-open-D5GQqdU9.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-DZE5RZ42.js","/assets/index-ESMEj_2i.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
+const VERSION = "5b1317025e84"
+const PRECACHE = ["/assets/index-B9v_x8Jn.js","/assets/rolldown-runtime-hePW80VL.js","/assets/vendor-react-CATZNyVw.js","/assets/react-DGdUkIGQ.js","/assets/middleware-BFT4dOcN.js","/assets/ui-C5MsgHI_.js","/assets/vendor-router-DxJHOyP5.js","/assets/vendor-query-CthOliPc.js","/assets/media-BDDi165K.js","/assets/pwa-CG09SY0R.js","/assets/files-DHYKpXAC.js","/assets/toast-CyEfhEy7.js","/assets/vendor-ui-frGWvPt-.js","/assets/queries-3SSOT-rT.js","/assets/upload-BNtoRsC6.js","/assets/createLucideIcon-BWohsRmo.js","/assets/bot-BwRRiF4v.js","/assets/check-Ce_XXrw7.js","/assets/chevron-right-B1DLb8VQ.js","/assets/list-checks-QHA9z6pg.js","/assets/git-branch-C7GPyGy4.js","/assets/x-BpV09p2K.js","/assets/utils-CkeNbGwD.js","/assets/spinner-bq4wLMuP.js","/assets/sheet-drag-DpXxKMUz.js","/assets/index-Dm-amCzI.css","/assets/inter-latin-wght-normal-Dx4kXJAl.woff2"]
 const SHELL = `mx-shell-${VERSION}`
 const ASSETS = `mx-assets-${VERSION}`
 const OFFLINE = '/offline.html'
@@ -48,8 +49,31 @@ self.addEventListener('message', (event) => {
 
 const bypass = (url) => url.pathname.startsWith('/api/') || url.pathname === '/api' || url.pathname.startsWith('/ext/') || url.pathname === '/sw.js'
 
+// Shared to the installed app from another one (manifest share_target: a photo, a file, a link, a text): kept in a
+// cache of this browser, then the app opens a new session with it (web/src/pwa/share.ts). Nothing is sent before the
+// user sends the message.
+const SHARE = 'mx-share'
+const keepShare = async (req) => {
+  try {
+    const form = await req.formData()
+    const files = form.getAll('files').filter((f) => f && typeof f === 'object' && 'name' in f).slice(0, 10)
+    const words = ['title', 'text', 'url'].map((k) => String(form.get(k) || '').trim()).filter((v, i, a) => v && a.indexOf(v) === i)
+    await caches.delete(SHARE)
+    const cache = await caches.open(SHARE)
+    for (let i = 0; i < files.length; i++) await cache.put(`/__share/${i}`, new Response(files[i]))
+    await cache.put('/__share/meta', new Response(JSON.stringify({ text: words.join('\n'), files: files.map((f) => ({ name: f.name || 'file', type: f.type || '' })) })))
+  } catch (e) {
+    /* nothing kept: the app opens anyway */
+  }
+  return Response.redirect('/sessions?shared=1', 303)
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request
+  if (req.method === 'POST' && new URL(req.url).origin === self.location.origin && new URL(req.url).pathname === '/share') {
+    event.respondWith(keepShare(req))
+    return
+  }
   if (req.method !== 'GET') return
   const url = new URL(req.url)
   if (url.origin !== self.location.origin || bypass(url)) return
@@ -140,7 +164,9 @@ self.addEventListener('push', (event) => {
           tag: m.tag || undefined,
           icon: '/icons/icon-192.png',
           badge: '/icons/icon-192.png',
-          data: { url: m.url || '/' },
+          data: { url: m.url || '/', event: m.event || 0 },
+          // the buttons of a request waiting for an answer (Android and computers; an iPhone shows none: a tap opens it)
+          ...(m.event && m.actions && m.actions.length ? { actions: m.actions.map((a) => ({ action: a.id, title: a.label })), requireInteraction: true } : {}),
         })
       }
     })(),
@@ -149,10 +175,25 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const url = new URL((event.notification.data && event.notification.data.url) || '/', self.location.origin)
+  const data = event.notification.data || {}
+  const url = new URL(data.url || '/', self.location.origin)
   if (url.origin !== self.location.origin) return
   event.waitUntil(
     (async () => {
+      // A button (Allow, Deny...): answer the event of the feed from here. Not signed in any more, or it failed:
+      // open the app on it instead, the answer is given there.
+      if (event.action && data.event) {
+        try {
+          const r = await fetch(`/api/feed/${data.event}/act/${encodeURIComponent(event.action)}`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-Maxxing': '1' },
+          })
+          if (r.ok) return
+        } catch (e) {
+          /* opened below */
+        }
+      }
       const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
       const open = wins.find((c) => new URL(c.url).origin === url.origin)
       if (open) {

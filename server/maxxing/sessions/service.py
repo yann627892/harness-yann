@@ -429,7 +429,8 @@ def create_session(path: str, message: str | None = None, title: str | None = No
         try:
             meta["worktree"] = worktrees.create(p, str(worktree.get("repo") or ""), worktree.get("base"),
                                                 given or meta["title"], meta["id"], pr=worktree.get("pr"),
-                                                prepare=worktree.get("prepare"), copy_env=worktree.get("copy_env"))
+                                                prepare=worktree.get("prepare"), copy_env=worktree.get("copy_env"),
+                                                untrusted=bool(worktree.get("untrusted")))
         except GitError as e:
             raise SessionError(e.status, e.code, e.message) from None
     if automatic and not has_text:
@@ -893,7 +894,10 @@ def approve_plan(sid: str, text: str = "") -> dict:
     (a message shown as the user's `text`). -> {queued, session}"""
     _require(sid)
     with store.edit(sid) as m:
+        was_ready = bool(m.get("plan_ready"))
         m["plan_mode"], m["plan_ready"] = False, False
+    if not was_ready:                                # approved already (a double click, another tab): queued once
+        return {"queued": False, "session": get_session(sid)}
     queued = _enqueue(sid, _item((text or "").strip() or "Plan approved.", [], "web", plan_approved=True))
     return {"queued": queued, "session": get_session(sid)}
 
