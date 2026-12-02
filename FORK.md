@@ -40,6 +40,10 @@ connection — that migration must keep working.
 - **The upstream counter is informational only**: `upstream_behind` counts original-project commits not merged into
   the fork; `behind` still means this fork's updates and keeps the Update button. Keys stay in the `system` group.
 - **`web/dist` is committed**: any `web/` change needs `npm run build` and the rebuilt `dist` in the same commit.
+- **Updates from this fork are not signed by upstream's publishers.** Upstream 2.0.0 verifies that `stable` points
+  at a version tag signed by one of its two publishers; a fork merge commit cannot carry that signature. Set
+  `"update_verify_signature": false` in `/var/lib/claude-maxxing/config.json` before the first 2.0.x update
+  (`maxxing doctor` then reports the check as off). Upstream's own installs keep the default.
 - **`README.md` is the fork's landing page**: its title is `# Harness Yann` and a block between
   `<!-- FORK: start -->` and `<!-- FORK: end -->`, right under the badges, states that this is an unofficial fork
   of Harness Maxxing and what it adds (the license forbids using their names for the fork beyond that). Upstream
