@@ -2,7 +2,7 @@
 
 Config `team_page` (off by default). The chats live in `<state>/team/team.json` and are also sent to the other
 members' servers by `teampeer` (connections, signing, delivery); their events come back through `apply_remote()`. Nothing written in a chat ever reaches Claude by itself:
-the user clicks "Summarize" (one `claude -p` call without tools on the messages shown) or "Send to a session" on a
+the user clicks "Summarize" (one short call to the engine, without tools, on the messages shown) or "Send to a session" on a
 message (the text goes to a session as a normal web message, quoted and labelled with its author).
 
 Document: {"me": "me", "chats": [{id, kind: dm|group, name,
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
 import logging
 import math
 import mimetypes
@@ -24,7 +23,7 @@ import os
 import re
 import secrets
 import shutil
-import subprocess
+import subprocess  # noqa: F401 - the tests patch subprocess.run (engines.quick runs it)
 import threading
 import time
 import unicodedata
@@ -621,7 +620,7 @@ def set_muted(cid: str, muted: bool) -> dict:
         return _summary(chat, doc)
 
 
-# ---- summary (one claude -p call, no tools) -----------------------------------------------------------------
+# ---- summary (one short call to the engine, no tools) -----------------------------------------------------------------
 SUMMARY_PROMPT = (
     "You summarize a chat between humans (friends or colleagues working together, each with their own AI assistant). "
     "Write everything in the language of the chat, section titles included. Markdown, short: a one-line gist, then "
@@ -651,9 +650,7 @@ def _transcript(msgs: list[dict]) -> list[str]:
 def summarize(cid: str, ids: list[str] | None = None, since: float | None = None) -> dict:
     """Summarize the chosen messages (`ids`), else those after `since` (default: after the last summary); the
     summary is posted as a message of the user."""
-    from .sessions import spawn
-    cmd = [spawn.claude_bin(), "-p", "--output-format", "json", "--model", SUMMARY_MODEL, "--tools", "",
-           "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt", SUMMARY_PROMPT]
+    from . import engines
     with _lock:
         if cid in _summarizing:              # another tab or device asked already: Claude is not paid twice
             raise TeamError(409, "busy", "A summary of this chat is already being written")
@@ -675,30 +672,21 @@ def summarize(cid: str, ids: list[str] | None = None, since: float | None = None
             part, lines = part[1:], lines[1:]
         text = "\n".join(x for x in lines if x)
         _summarizing.add(cid)
-    cmd = [spawn.claude_bin(), "-p", "--output-format", "json", "--model", _summary_model(), "--tools", "",
-           "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt", SUMMARY_PROMPT]
     try:
         t0 = time.time()
-        try:
-            r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=SUMMARY_TIMEOUT_S,
-                               cwd=config.state_dir("claude-titles"), env=spawn.claude_env(None, "default"))
-        except subprocess.TimeoutExpired:
-            raise TeamError(504, "timeout", f"No summary after {SUMMARY_TIMEOUT_S} s") from None
-        except OSError as e:
-            raise TeamError(500, "spawn_failed", f"Claude could not start: {e}") from None
-        try:
-            data = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-        except ValueError:
-            data = {}
-        data = data if isinstance(data, dict) else {}
-        out = str(data.get("result") or "").strip()
-        if r.returncode != 0 or not out or data.get("is_error"):
-            err = out or (r.stderr or "").strip()[-300:] or f"exit code {r.returncode}"
-            raise TeamError(502, "summary_failed", err)
+        r = engines.quick(text, system=SUMMARY_PROMPT, model=SUMMARY_MODEL, small=False, timeout=SUMMARY_TIMEOUT_S,
+                          cwd=str(config.state_dir("claude-titles")))
+        if r.get("timeout"):
+            raise TeamError(504, "timeout", f"No summary after {SUMMARY_TIMEOUT_S} s")
+        if r.get("spawn_failed"):
+            raise TeamError(500, "spawn_failed", r["error"])
+        out = r["text"].strip()
+        if not r["ok"] or not out:
+            raise TeamError(502, "summary_failed", out or r["error"])
         return _post_mine(cid, out, kind="summary",
                           summary={"from": part[0]["at"], "to": part[-1]["at"], "count": len(part),
-                                   "cost_usd": round(float(data.get("total_cost_usd") or 0), 4),
-                                   "duration_ms": int(data.get("duration_ms") or (time.time() - t0) * 1000)})
+                                   "cost_usd": round(float(r.get("cost") or 0), 4),
+                                   "duration_ms": int(r.get("duration_ms") or (time.time() - t0) * 1000)})
     finally:
         _summarizing.discard(cid)
 
@@ -843,8 +831,10 @@ def _remote_message(frm_pid: str, raw: dict) -> dict:
     raw_files = raw.get("files") or []
     if not isinstance(raw_files, list):
         raise ValueError("files must be a list")
+    seen: set[str] = set()
     for f in raw_files[:FILES_MAX]:
-        if isinstance(f, dict) and f.get("id"):
+        if isinstance(f, dict) and f.get("id") and str(f["id"])[:40] not in seen:   # one id, one file: never an orphan
+            seen.add(str(f["id"])[:40])
             name = _safe_name(f.get("name"))
             size = max(int(_finite(f.get("size"), 0)), 0)
             files.append({"path": "", "name": name, "size": size,
@@ -1073,6 +1063,9 @@ def _fetch(frm: str, cid: str, mid: str, f: dict) -> None:
         _save(doc)
 
 
+_DOWNLOAD_TMP = re.compile(r"\.[0-9a-f]{8}\.part$")
+
+
 def fail_stale_downloads() -> None:
     """At start-up: a received file still pending was being downloaded when the server stopped, nothing resumes it."""
     with _lock:
@@ -1086,13 +1079,17 @@ def fail_stale_downloads() -> None:
                         f["failed"] = changed = True
         if changed:
             _save(doc)
-        kept = {str(x["path"]) for c in doc["chats"] for m in c.get("messages") or []
+        kept = {str(Path(str(x["path"])).resolve()) for c in doc["chats"] for m in c.get("messages") or []
                 for x in m.get("files") or [] if x.get("path")}
-    # the .part file and the empty file reserved for a download the restart cut
-    root = config.workspace() / "team" / "attachments"
+    # the download's own temporary file (X.<8 hex>.part, see teampeer.fetch_file) and the empty file reserved for a
+    # download the restart cut; a file of a message (even one named draft.part) always stays
+    # both sides resolved: sent files are stored resolved (_clean_files), the workspace may be reached via a symlink
+    root = (config.workspace() / "team" / "attachments").resolve()
     for f in root.glob("*/*") if root.is_dir() else []:
         try:
-            if f.is_file() and (f.name.endswith(".part") or (f.stat().st_size == 0 and str(f) not in kept)):
+            if str(f.resolve()) in kept or not f.is_file():
+                continue
+            if _DOWNLOAD_TMP.search(f.name) or f.stat().st_size == 0:
                 f.unlink(missing_ok=True)
         except OSError:
             log.exception("team: cleaning %s", f)

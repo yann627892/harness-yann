@@ -70,6 +70,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # (the same as "Compact"): long sessions stop re-sending their whole history. 0 = off. This threshold and the two
     # below follow the model: never above its context window - 70k (sessions/resume.fit), 130k on a 200k model.
     "auto_compact_tokens": 300000,
+    "engine_raw_log_days": 3,           # what the engine printed, kept apart for debugging (0 = not kept)
     # Idle compaction: a message that comes back to a session after its prompt cache expired (last call more than
     # idle_compact_after_s ago) with a context of at least idle_compact_tokens is preceded by the same summary turn:
     # the history would be re-sent uncached anyway. 0 = off; a lower non-zero value is raised to 20000.
@@ -96,6 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "onboarding_completed": False,
     "profile": {"name": "", "color": "", "emoji": ""},   # the user's pseudo: messages, notifications
     "daily_budget_usd": 0.0,           # Settings -> Usage: dollars a day for the whole server (budget.py), 0 = none
+    "daily_budget_hard": False,        # True: once reached, the owner's own messages and "Run now" stop too (budget.hard)
     "metrics": False,                  # GET /metrics in the Prometheus format, with a bearer token (metrics.py)
     "usage_widget": False,             # Settings -> Usage: show plan usage (`maxxing init`: on for new installs since 2.0.0a132)
     "maxxing_mode": False,             # Settings -> Features (beta): a finished session comes to the front (Sessions page)
@@ -117,6 +119,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "browser_feature": False,          # Settings -> Features: the Harness Browser (one Chromium for the user, sessions, agents)
     "browser": {},                     # its settings (maxxing/browser DEFAULTS: sites, sign-ins, asks, sleep)
     "devices_feature": False,          # Settings -> Features: Devices (Claude uses the user's computers and phones)
+    "engine": "claude-code",           # Settings -> Engine: THE engine of the whole of Harness (engines.active)
+    "engines": {},                     # per engine settings: {<engine id>: {"model", "small_model", "favorites"}}
+    "providers": {},                   # Settings -> Providers: {"openrouter": {"key": "<vault entry>"}}
+    "local_models_feature": False,     # Settings -> Features: Local models (Ollama & co. behind one address and API keys)
+    "local_models_backends": [],       # its OpenAI-compatible servers added by hand (base URLs, local_models.py)
     "jarvis_feature": False,           # Settings -> Features: Jarvis (one assistant who runs Harness: jarvis.py)
     "jarvis": {},                      # its settings (jarvis.DEFAULTS: model, root, ask_first, internals, daily, brief, dream)
     "dashboard": {"order": [], "hidden": []},
@@ -137,7 +144,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                "include": ["**/CLAUDE.md", "**/memory.md", "**/NOTES.md", "tasks.json",
                            "projects/*/topics/*/accounts.md", "extensions/**", ".claude/skills/**"]},
     "voice": {"engine": "off", "model": "small", "language": "auto", "auto_send": False},
-    "update_verify_signature": False,      # maxxing update: "stable" = a published version (branch stable) must be signed by its
+    "update_verify_signature": "stable",     # maxxing update: "stable" = a published version (branch stable) must be signed by its
                                            # publishers (maxxing/release-signers); true = every branch; false = never
     "upload_max_mb": 2048,                 # per upload (one request of the UI); 0 = no cap
     "upload_min_free_mb": 1024,            # uploads refused (507) when they would leave less free disk
@@ -152,6 +159,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Settings -> System -> CPU priorities (maxxing/cpu.py): when the processor is full, the server (UI) goes first,
     # then turns, then jobs and `maxxing heavy` (CPUWeight/IOWeight of three slices, never a cap); false = all equal.
     "cpu_priorities": True,
+    # Settings -> Trash: archived sessions untouched for this many days go to the trash on the nightly pass
+    # (sessions/maintenance.py; favorites, running ones and separate copies stay); 0 = never.
+    "archive_keep_days": 90,
     # true = programs a scheduled job leaves running in the background outlive it (KillMode=process), as before
     # 2.0.0a70; `maxxing init` writes true on installs that existed before (no silent change), new ones end them.
     "cron_keep_background": False,
@@ -159,11 +169,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # seconds after the reset (crons.limit_retry_at)
     "limit_retry": True,
     "limit_retry_delay_s": 60,
+    # ...and a turn of one of the owner's sessions too (sessions/limitretry.py): off by default, the server would
+    # send messages in their sessions by itself
+    "session_limit_retry": False,
     # Settings -> Usage -> Alerts (usage_alerts.py): today costs this many times a usual day (0 = off), one turn
     # costs at least this many dollars (0 = off), most tool calls of a turn failed
     "alert_spend_factor": 3.0,
     "alert_turn_usd": 0.0,
     "alert_tool_errors": True,
+    # Settings -> Providers: a turn stopped by the usage limit runs again under another subscription account of
+    # its engine (engines/accounts.py): sessions, agents and scheduled jobs
+    "account_auto_switch": False,
+    "plan_alert_pct": 80,              # ...a window of the Claude plan (5 hours, 7 days) is that much used (0 = off)
 }
 
 FLOCK_WAIT_S = 10.0
@@ -329,7 +346,7 @@ def _document(path: Path) -> dict:
             data = json.load(f)
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:              # RecursionError: nested too deep
         log.error("%s is damaged (%s): using defaults, a copy is kept before the next save", path, e)
         return {}
     if not isinstance(data, dict):
@@ -349,18 +366,20 @@ def damaged_copy_of(path: Path) -> Path | None:
     return copies[-1] if copies else None
 
 
-def _keep_damaged(path: Path) -> None:
+def _keep_damaged(path: Path, valid: Callable[[Any], bool] | None = None) -> None:
     """Before overwriting a file that exists but does not parse, keep it: nothing is ever lost (a
-    damaged secrets.json would otherwise be replaced by an almost empty vault on the next save)."""
+    damaged secrets.json would otherwise be replaced by an almost empty vault on the next save). `valid`: what a
+    sound content is for this store (default: a JSON object)."""
     if not path.exists():
         return
     try:
         with open(path, encoding="utf-8") as f:
-            if isinstance(json.load(f), dict):
+            data = json.load(f)
+            if valid(data) if valid else isinstance(data, dict):
                 return
     except FileNotFoundError:
         return
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     stamp = time.strftime('%Y%m%d-%H%M%S')
     dest = path.with_name(f"{path.name}.damaged-{stamp}")
@@ -373,10 +392,10 @@ def _keep_damaged(path: Path) -> None:
     log.error("%s was damaged: kept as %s before saving", path, dest)
 
 
-def keep_damaged(path: Path) -> None:
+def keep_damaged(path: Path, valid: Callable[[Any], bool] | None = None) -> None:
     """`_keep_damaged` for the other stores (peers.json, devices.json): call it before writing over their file."""
     try:
-        _keep_damaged(Path(path))
+        _keep_damaged(Path(path), valid)
     except OSError:
         log.exception("could not keep a copy of the damaged %s", path)
 

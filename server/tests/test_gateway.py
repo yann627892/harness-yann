@@ -12,6 +12,7 @@ import pytest
 
 from conftest import wait_idle
 from maxxing import config, gateway
+from maxxing.engines import claude_code
 from maxxing.sessions import service, spawn
 
 ZEN_KEY = "oc_sk-0123456789abcdef"
@@ -307,12 +308,12 @@ def test_anthropic_turn_drops_an_environment_gateway(client, mx, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.example.com/api")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-key")
     client.post("/api/claude/auth", json={"kind": "api_key", "value": "sk-ant-api-0123456789"})
-    env = spawn.claude_env(None, "bypass", provider="anthropic")
+    env = claude_code.claude_env(None, "bypass", provider="anthropic")
     assert "ANTHROPIC_BASE_URL" not in env and "ANTHROPIC_AUTH_TOKEN" not in env
     assert env["ANTHROPIC_API_KEY"] == "sk-ant-api-0123456789"
-    assert spawn.claude_env(None, "bypass", provider="gateway")["ANTHROPIC_BASE_URL"] == "https://gw.example.com/api"
+    assert claude_code.claude_env(None, "bypass", provider="gateway")["ANTHROPIC_BASE_URL"] == "https://gw.example.com/api"
     config.set_secret("anthropic_api_key", None)                         # nothing Anthropic left:
-    env = spawn.claude_env(None, "bypass", provider="anthropic")          # the env gateway is it
+    env = claude_code.claude_env(None, "bypass", provider="anthropic")          # the env gateway is it
     assert env["ANTHROPIC_BASE_URL"] == "https://gw.example.com/api"
 
 

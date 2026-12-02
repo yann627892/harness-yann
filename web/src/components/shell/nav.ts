@@ -1,5 +1,5 @@
 // Primary navigation — single source for the sidebar, the mobile tab bar, the palette and shortcuts.
-import { Bot, FolderOpen, GitBranch, LayoutDashboard, ListChecks, Mail, MessagesSquare, Network, Settings, Sparkles, UsersRound, type LucideIcon } from 'lucide-react'
+import { Bot, Boxes, FolderOpen, GitBranch, LayoutDashboard, ListChecks, Mail, MessagesSquare, Network, Settings, Sparkles, UsersRound, type LucideIcon } from 'lucide-react'
 import type { TKey } from '@/i18n'
 import { useExtensions, useSettings, useWorkspace } from '@/lib/queries'
 import { cn } from '@/lib/utils'
@@ -12,7 +12,7 @@ export const navRow = (collapsed: boolean, active?: boolean) =>
     // by `transform: scale()` (composited, no layout or style per frame; Chromium never composites the independent
     // `scale` property on an <svg>). A fine stroke (1.7, 2 on the current page) whatever the icon's own
     // attribute, so every row of the bar has the same weight (folded, divided by the scale so it looks the same).
-    'mx-nav-row group relative flex h-9 w-full items-center gap-3 rounded-md px-2.5 text-sm font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring',
+    'mx-nav-row group relative flex h-9 w-full items-center gap-3 rounded-md px-2.5 text-sm max-md:text-[15px] font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring',
     '[&>svg]:transition-transform [&>svg]:duration-300 [&>svg]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:[&>svg]:transition-none',
     // the highlight itself is ActiveMark's pill, so it can glide to the next row
     active ? 'isolate text-foreground' : '',
@@ -29,7 +29,7 @@ export const iconBtn = (active?: boolean) =>
     active && 'bg-accent text-foreground [&_svg]:text-primary [&_svg]:[stroke-width:2]',
   )
 
-type FeatureSetting = 'tasks_page' | 'git_page' | 'infra_page' | 'team_page' | 'agents_page' | 'mail_page' | 'browser_feature' | 'jarvis_feature'
+type FeatureSetting = 'tasks_page' | 'git_page' | 'infra_page' | 'team_page' | 'agents_page' | 'mail_page' | 'browser_feature' | 'jarvis_feature' | 'local_models_feature'
 
 export type NavItem = {
   to: string
@@ -65,6 +65,7 @@ export const NAV: NavItem[] = [
   { to: '/team', label: 'nav.team', icon: UsersRound, key: 'm', setting: 'team_page', group: 'main' },
   { to: '/mail', label: 'nav.mail', icon: Mail, key: 'e', setting: 'mail_page', group: 'main' },
   { to: '/infra', label: 'nav.infra', icon: Network, key: 'i', setting: 'infra_page', group: 'main' },
+  { to: '/local-models', label: 'nav.localModels', icon: Boxes, key: 'l', setting: 'local_models_feature', group: 'main' },
   { to: '/git', label: 'nav.git', icon: GitBranch, key: 'b', setting: 'git_page', group: 'main' },
   { to: '/files', label: 'nav.files', icon: FolderOpen, key: 'f', group: 'main' },
   { to: '/settings', label: 'nav.settings', icon: Settings, key: ',', group: 'end' },

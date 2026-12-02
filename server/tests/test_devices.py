@@ -684,27 +684,31 @@ def test_the_actions_log_keeps_a_last_line_without_a_newline(mx, monkeypatch, tm
 
 # ---- runner, CLI, guards, doctor -----------------------------------------------------------------------------------------
 def test_a_turn_gets_the_devices_only_when_one_is_visible(dv):
+    from maxxing.engines import claude_code
     from maxxing.sessions import runner
-    assert runner.devices_args("sess08", T, {}) == []
+    free: list[str] = []
+    assert runner.devices_config("sess08", T, {}, free) == "" and free == []
     p = _pair(dv, confirm=False)
-    assert runner.devices_args("sess08", T, {}) == []                 # not accepted yet
+    assert runner.devices_config("sess08", T, {}, free) == ""                 # not accepted yet
     dv.post(f"/api/devices/{p['device_id']}/confirm", json={"ok": True})
-    args = runner.devices_args("sess08", T, {})
-    assert args[0] == "--mcp-config" and args[2:] == ["--allowedTools", "mcp__harness-devices"]
-    spec = json.loads(Path(args[1]).read_text())["mcpServers"]["harness-devices"]
-    assert oct(Path(args[1]).stat().st_mode & 0o777) == "0o600"
+    f = runner.devices_config("sess08", T, {}, free)
+    assert free == ["mcp(harness-devices)"] and claude_code._native_all(free) == ["mcp__harness-devices"]
+    spec = json.loads(Path(f).read_text())["mcpServers"]["harness-devices"]
+    assert oct(Path(f).stat().st_mode & 0o777) == "0o600"
     assert spec["env"]["MAXXING_DEVICES_URL"].endswith("/api/devices/mcp/sess08")
     assert turns.check_turn("sess08", spec["env"]["MAXXING_DEVICES_TOKEN"])["path"] == T
-    web = ["--mcp-config", "/x.json", "--allowedTools", "mcp__maxxing-browser"]
-    assert runner.devices_args("sess09", T, {}, web)[2:] == [] and web[-1] == "mcp__maxxing-browser,mcp__harness-devices"
-    agent = {"args": ["--allowedTools", "Read"]}
-    runner.devices_args("sess10", T, agent)
-    assert agent["args"] == ["--allowedTools", "Read,mcp__harness-devices"]
-    assert "--allowedTools" not in runner.devices_args("sess11", T, {"approvals_forced": True})
+    web = ["mcp(maxxing-browser)"]
+    runner.devices_config("sess09", T, {}, web)
+    assert claude_code._native_all(web) == ["mcp__maxxing-browser", "mcp__harness-devices"]
+    agent_free = ["Read"]
+    runner.devices_config("sess10", T, {}, agent_free)
+    assert claude_code._native_all(agent_free) == ["Read", "mcp__harness-devices"]
+    forced: list[str] = []
+    assert runner.devices_config("sess11", T, {"approvals_forced": True}, forced) and forced == []
     runner.devices_done("sess08")
-    assert not Path(args[1]).exists() and turns.read_turn("sess08") is None
+    assert not Path(f).exists() and turns.read_turn("sess08") is None
     dv.put("/api/settings", json={"devices_feature": False})
-    assert runner.devices_args("sess12", T, {}) == []
+    assert runner.devices_config("sess12", T, {}, []) == ""
 
 
 def test_a_session_turn_lists_the_device_tools(dv, topic, mx):
@@ -1074,3 +1078,24 @@ def test_only_ask_human_may_wait_long_for_the_server(monkeypatch):
     for name in ("screenshot", "ask_human"):
         devices_mcp._call(1, "tools/call", {"name": name, "arguments": {}})
     assert seen == [devices_mcp.CALL_TIMEOUT_S, devices_mcp.ASK_TIMEOUT_S] and devices_mcp.CALL_TIMEOUT_S <= 300
+
+
+def test_two_devices_of_the_same_name_a_tool_never_picks_the_first(dv):
+    a = _pair(dv, name="Android phone")["device_id"]
+    b = _pair(dv, name="android phone")["device_id"]
+    names = {d["id"]: d["name"] for d in dv.get("/api/devices").json()["devices"]}
+    assert names[a] == "Android phone" and names[b] == "android phone 2"     # pairing never reuses a name
+    with store._lock:                                   # an older install may already hold two of the same name
+        d = store.load()
+        next(x for x in d["devices"] if x["id"] == b)["name"] = "Android phone"
+        store.save(d)
+    r = _call(dv, "sessdup", "screenshot", {"device": "android PHONE"})
+    assert r.get("isError") and "several devices" in _text(r) and a in _text(r) and b in _text(r)
+
+
+def test_a_damaged_actions_log_does_not_stop_the_log(dv):
+    p = store.home() / "actions.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b'{"at": 1, "tool": "old"}\n\xff\xfe broken\n')
+    store.log_action("dev_x", "click", {"x": 1}, True, 3)
+    assert json.loads(p.read_text(errors="replace").strip().split("\n")[-1])["tool"] == "click"

@@ -322,7 +322,7 @@ function HookRow({ hook, kind, now, https, open, onOpen, onEdit }: { hook: Webho
     </button>
   )
   return (
-    <li className={cn('grid', open && 'bg-fill-1')} data-hook-id={hook.id}>
+    <li className={cn('grid grid-cols-1', open && 'bg-fill-1')} data-hook-id={hook.id}>
       <div className={cn('flex items-start gap-3 px-4 py-3 transition-colors', !open && 'hover:bg-muted', !hook.enabled && 'opacity-70')}>
         <button type="button" onClick={onOpen} aria-expanded={open} className="flex min-w-0 flex-1 items-start gap-3 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted text-muted-foreground">
@@ -403,6 +403,19 @@ function HookDetails({ hook, kind, now, https, onFix, onEdit }: { hook: Webhook;
           }
         >
           {t('webhooks.needsSecretDesc')}
+        </Callout>
+      )}
+      {hook.open && !(hook.trigger.kind === 'in' && hook.trigger.unsigned) && (
+        <Callout
+          tone="warning"
+          action={
+            <Button size="sm" variant="outline" onClick={() => setSecret(true)}>
+              <KeyRound />
+              {t('webhooks.setSecret')}
+            </Button>
+          }
+        >
+          {t('webhooks.openDesc')}
         </Callout>
       )}
       {kind === 'in' && hook.url && (
@@ -827,7 +840,7 @@ function FeedHookRow({ hook, https, open, onOpen }: { hook: FeedHookRef; https: 
     </Badge>
   )
   return (
-    <li className={cn('grid', open && 'bg-fill-1')} data-hook-id={hook.id} data-testid="feed-hook">
+    <li className={cn('grid grid-cols-1', open && 'bg-fill-1')} data-hook-id={hook.id} data-testid="feed-hook">
       <div className={cn('flex items-start gap-3 px-4 py-3 transition-colors', !open && 'hover:bg-muted')}>
         <button type="button" onClick={onOpen} aria-expanded={open} className="flex min-w-0 flex-1 items-start gap-3 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted text-muted-foreground">
@@ -882,6 +895,19 @@ function FeedHookDetails({ hook, https, page, needsSecret }: { hook: FeedHookRef
           }
         >
           {t('feed.noSecretWarn')}
+        </Callout>
+      )}
+      {hook.open && !hook.unsigned && (
+        <Callout
+          tone="warning"
+          action={
+            <Button size="sm" variant="outline" onClick={() => setSecret(true)}>
+              <KeyRound />
+              {t('webhooks.setSecret')}
+            </Button>
+          }
+        >
+          {t('webhooks.openDesc')}
         </Callout>
       )}
       <div className="grid gap-1.5">

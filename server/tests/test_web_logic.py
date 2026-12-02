@@ -230,7 +230,7 @@ def test_html_to_text_of_a_long_page_takes_linear_time(tmp_path):
 
 def test_the_context_window_and_the_draft_attachments_read_stored_data_with_their_types():
     util = (WEB / "pages" / "sessions" / "util.ts").read_text(encoding="utf-8")
-    body = util[util.index("export function contextWindow"):util.index("export function modelLabel")]
+    body = util[util.index("export function windowOf"):util.index("export function modelLabel")]
     assert "Object.hasOwn(windows" in body and not re.search(r"windows\[(chosen|real)\]", body)   # `constructor` is not a window
     store = (WEB / "pages" / "sessions" / "store.ts").read_text(encoding="utf-8")
     atts = store[store.index("export function loadAtts"):store.index("export function saveAtts")]
@@ -1114,12 +1114,12 @@ def test_a_writing_command_behind_sudo_env_timeout_or_nice_is_not_folded_as_a_re
     out = _run_ts(tmp_path, WEB / "pages" / "sessions" / "toolLabel.ts", """return [
         'sudo sort -o x a', 'env sort -o x a', 'timeout 5 xxd -r a b', 'nice fd -x rm', "sudo sed -n 'w out' f",
         'sudo uniq in out', 'sudo tree -o x', 'sudo journalctl --vacuum-time=1s', 'command sort -o x a',
-        'env -u HOME LC_ALL=C sort -o x a', 'sudo cat f'].map((c) => m.toolKind('Bash', { command: c }))""")
+        'env -u HOME LC_ALL=C sort -o x a', 'sudo cat f'].map((c) => m.toolKind('Bash', 'shell', { command: c }))""")
     assert out == ["other"] * 10 + ["read"]
 
 
 def test_sed_that_writes_or_runs_and_sort_or_xxd_writing_a_file_are_not_folded_as_reads(tmp_path):
-    out = _run_ts(tmp_path, WEB / "pages" / "sessions" / "toolLabel.ts", """const k = (c) => m.toolKind('Bash', { command: c })
+    out = _run_ts(tmp_path, WEB / "pages" / "sessions" / "toolLabel.ts", """const k = (c) => m.toolKind('Bash', 'shell', { command: c })
         return [['sed -n wout f', 'sed -e 1wout f', 'sed "s/a/touch x/e" f', 'sed -Ei s/a/Z/ e', 'sort --outp=x a',
                  'sort --o=x a', 'xxd in out', "sed -n '$w out' f", "sed 's/a/b/gw out' f", "sed '1e date' f",
                  'sed -f script.sed f', 'sed -ixe1p f'].map(k),
@@ -1144,7 +1144,7 @@ def test_two_quick_show_earlier_clicks_add_two_pages(tmp_path):
 
 def test_the_danger_check_stays_fast_on_a_long_line_after_git_push(tmp_path):
     out = _run_ts(tmp_path, WEB / "pages" / "sessions" / "toolLabel.ts", """
-        const d = (c) => m.toolLabel('Bash', { command: c }, (k) => k, (p) => p).danger
+        const d = (c) => m.toolLabel('Bash', 'shell', { command: c }, (k) => k, (p) => p).danger
         const long = 'git push' + ' '.repeat(800000) + 'x'
         const t0 = performance.now(); const slow = d(long); const ms = performance.now() - t0
         return [slow, ms < 150, d('git push  --force origin main'), d('git push origin main')]""")
@@ -1153,7 +1153,7 @@ def test_the_danger_check_stays_fast_on_a_long_line_after_git_push(tmp_path):
 
 def test_forced_or_deleting_pushes_and_find_delete_get_the_danger_badge(tmp_path):
     out = _run_ts(tmp_path, WEB / "pages" / "sessions" / "toolLabel.ts", """
-        const d = (c) => m.toolLabel('Bash', { command: c }, (k) => k, (p) => p).danger
+        const d = (c) => m.toolLabel('Bash', 'shell', { command: c }, (k) => k, (p) => p).danger
         return [['git push origin +main', 'git push -uf origin main', 'git push -fu origin main',
                  'git push origin --delete feat', 'git push -d origin feat', 'git push origin :main',
                  'find . -name "*.log" -delete'].map(d),
@@ -1314,3 +1314,31 @@ def test_a_free_agent_named_in_a_devices_access_shows_it_on(tmp_path):
         return [m.agentDevice(['agent:' + A], A, false, [], 'd1'), m.agentDevice(['agent:' + A], A, true, [], 'd1'),
                 m.agentDevice(['agent:' + A], A, true, ['d1'], 'd1'), m.agentDevice(['project:acme'], A, false, [], 'd1')]""")
     assert out == ["access", "", "switch", ""]
+
+
+LISTEN_AUDIO = WEB / "features" / "voice" / "listen-audio.ts"
+
+
+def test_one_kana_in_an_answer_does_not_disable_listen(tmp_path):
+    out = _run_ts(tmp_path, LISTEN_AUDIO, """return [
+        m.isJapanese('Here is the recipe for ramen (ラーメン): boil water, add the noodles and wait four minutes.'),
+        m.isJapanese('ラーメンの作り方を説明します。お湯を沸かしてください。'),
+        m.isJapanese('拉面的做法很简单。'),
+        m.isJapanese('No Japanese at all.')]""")
+    assert out == [False, True, False, False]
+
+
+def test_a_listen_part_the_browser_refuses_to_play_is_said(tmp_path):
+    """play() rejected by the autoplay rules used to end each part silently: it now says why, and listen.tsx shows
+    an error when no part could be heard. The element is made in the click and reused for every part."""
+    out = _run_ts(tmp_path, LISTEN_AUDIO, """
+        const made = []
+        globalThis.Audio = class { constructor(src) { this.src = src; made.push(this) }
+          play() { return this.src.startsWith('data:') ? Promise.resolve()
+            : this.src === 'refused' ? Promise.reject(new Error('NotAllowedError')) : (setTimeout(() => this.onended(), 0), Promise.resolve()) } }
+        const a = m.unlockedAudio()
+        const signal = new AbortController().signal
+        return [await m.play(a, 'refused', signal), await m.play(a, 'ok.wav', signal), made.length]""")
+    assert out == ["NotAllowedError", None, 1]
+    src = (WEB / "features" / "voice" / "listen.tsx").read_text(encoding="utf-8")
+    assert "heard === 0) fail(" in src and "unlockedAudio()" in src

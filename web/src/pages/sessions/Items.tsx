@@ -1,6 +1,8 @@
 // Rendering of one thread item. Every row is memoised on the item object (items keep their identity
 // when the log grows, see log.ts), so appending events only renders the new rows.
 import * as React from 'react'
+import { authServer as authServerOf, legacyKind, ownCostTexts } from '@/engines'
+import { useActiveEngine } from '@/lib/queries/engines'
 import { AlertTriangle, Brain, FolderSearch, Check, ChevronRight, CircleAlert, Copy, FileText, GripVertical, History, Info, MessageSquarePlus, Mic, Paperclip, Pause, Pencil, Play, ScrollText, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useT, useLang, withGroups } from '@/i18n'
@@ -9,7 +11,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Markdown } from '@/components/ui/markdown'
 import { filePreviewUrl, fileRawUrl, fileStamp, fileThumbUrl, prefetchImage, PREVIEW_W } from '@/lib/queries/files'
 import { Thumb } from '@/features/files/Thumb'
-import type { ChangesEvent, ClaudeModel, MessageFrom, ResultField, SentMention } from '@/lib/types'
+import type { ChangesEvent, ClaudeModel, MessageFrom, ResultField, SentMention, ToolKind } from '@/lib/types'
 import { MessageCard, messageFrom } from './MessageCard'
 import { ChipText } from './mentions'
 import { costTip, ResultLineMenu, useCostIsBilled, useResultLine } from './resultLine'
@@ -24,9 +26,10 @@ import { CutCard } from './Cut'
 import { useRevert } from '@/features/code/useRevert'
 import { SendToDialog, SendToSub, type SendTarget } from '@/features/team/SendTo'
 import { gripRef } from './contentDrag'
+import { ListenItem } from '@/features/voice/listen'
 import { toolKind, toolLabel } from './toolLabel'
-import { authServerOf, McpAuthButton } from '@/features/mcp/AuthButton'
-import { audioPaths, baseName, diffStats, FILE_HREF, fileHrefPath, fmtCost, fmtMs, fmtTokens, isAudio, isImage, isVideo, lineDiff, linkifyMarkdown, mediaPaths, modelLabel, scopeOf, quotedFile, relPath, relPaths, splitQuotes, toolIcon, type DiffLine } from './util'
+import { McpAuthButton } from '@/features/mcp/AuthButton'
+import { audioPaths, baseName, diffStats, FILE_HREF, fileHrefPath, fmtCost, fmtMs, fmtTokens, isAudio, isImage, isVideo, kindOf, lineDiff, linkifyMarkdown, mediaPaths, modelLabel, noteOf, scopeOf, quotedFile, relPath, relPaths, splitQuotes, toolIcon, toolName, type DiffLine } from './util'
 
 export type ItemCtx = {
   filesRoot: string | null
@@ -124,8 +127,8 @@ export const ItemRow = React.memo(function ItemRow({
 
 /** A sent message split back into what the composer holds: its leading quotes, then the typed text. */
 function userSeed(text: string): Omit<Seed, 'attachments'> {
-  const { quotes, rest } = splitQuotes(text)
-  return { text: (quotes.length ? rest : text).trim(), quotes }
+  const { quotes, notes, rest } = splitQuotes(text)
+  return { text: (quotes.length ? rest : text).trim(), quotes, notes }
 }
 
 /* ---------------------------------------------------------------- message menu */
@@ -143,16 +146,18 @@ type MsgActions = {
   onRevert?: () => void
   /** Offer the menu (Copy, Send to) even when there is nothing else in it. */
   copy?: boolean
+  /** An answer of Claude: "Listen" reads it aloud (Settings -> Voice -> Listen turns the item off). */
+  listen?: boolean
 }
 
 /** Right click (a long press on a phone) on a message: a menu at the pointer (placed inside the row - the thread scroller is a containing block).
  *  A selection keeps the browser's own menu (copy it, or Quote from the pill), and so does a link. With Team on, "Send to" a friend. */
-export function useMessageMenu({ text, onFork, onEdit, onDelete, onRevert, copy }: MsgActions) {
+export function useMessageMenu({ text, onFork, onEdit, onDelete, onRevert, copy, listen }: MsgActions) {
   const t = useT()
   const [menuAt, setMenuAt] = React.useState<{ x: number; y: number } | null>(null)
   const after = React.useRef<(() => void) | undefined>(undefined)
   const [sendTo, setSendTo] = React.useState<SendTarget | null>(null)
-  const any = !!(onFork || onEdit || onDelete || onRevert || (copy && text?.trim()))
+  const any = !!(onFork || onEdit || onDelete || onRevert || ((copy || listen) && text?.trim()))
   const onContextMenu = any
     ? (e: React.MouseEvent<HTMLElement>) => {
         if ((e.target as Element).closest('a')) return
@@ -222,6 +227,7 @@ export function useMessageMenu({ text, onFork, onEdit, onDelete, onRevert, copy 
             <Copy /> {t('common.copy')}
           </DropdownMenuItem>
         )}
+        {listen && text?.trim() && <ListenItem text={text} />}
         {onFork && (
           <DropdownMenuItem onSelect={() => (after.current = onFork)} data-testid="msg-fork">
             <MessageSquarePlus /> {t('sessions.msg.newSession')}
@@ -321,7 +327,7 @@ export function UserMessage({
   const { tz, path } = React.useContext(ItemContext)
   const card = messageFrom(from, source)
   // Quotes sent from the composer lead the message as Markdown blockquotes: shown as quote blocks (Copy keeps the raw text).
-  const { quotes, rest } = React.useMemo(() => splitQuotes(text), [text])
+  const { quotes, notes, rest } = React.useMemo(() => splitQuotes(text), [text])
   const { onContextMenu, touch, menu } = useMessageMenu({ text: [text, heard?.text].filter(Boolean).join('\n\n'), onFork, onEdit, onDelete, onRevert })
   return (
     <div className={cn('group/msg relative flex flex-col items-end gap-1.5 pl-8', pending && 'opacity-70')} onContextMenu={onContextMenu} {...touch}>
@@ -334,13 +340,19 @@ export function UserMessage({
           <Sensitive block className="min-w-24 bg-transparent">
             {quotes.map((q, i) =>
               quotedFile(q) ? (
-                <div key={i} className="mb-2 border-l-[3px] border-muted-foreground/30 pl-1.5 whitespace-normal last:mb-0">
-                  <QuotedFile path={quotedFile(q)!} draggable className="pr-2 text-muted-foreground" />
-                </div>
+                <React.Fragment key={i}>
+                  <div className={cn('mb-2 border-l-[3px] border-muted-foreground/30 pl-1.5 whitespace-normal last:mb-0', noteOf(notes, q) && 'mb-1')}>
+                    <QuotedFile path={quotedFile(q)!} draggable className="pr-2 text-muted-foreground" />
+                  </div>
+                  {noteOf(notes, q) && <p className="mb-2.5 pl-3.5 text-[14px] whitespace-pre-wrap">{noteOf(notes, q)}</p>}
+                </React.Fragment>
               ) : (
-                <blockquote key={i} className="mb-2 border-l-[3px] border-muted-foreground/30 py-px pl-2.5 text-[13px] text-muted-foreground last:mb-0">
-                  {q}
-                </blockquote>
+                <React.Fragment key={i}>
+                  <blockquote className={cn('mb-2 border-l-[3px] border-muted-foreground/30 py-px pl-2.5 text-[13px] text-muted-foreground last:mb-0', noteOf(notes, q) && 'mb-1')}>
+                    {q}
+                  </blockquote>
+                  {noteOf(notes, q) && <p className="mb-2.5 pl-3.5 text-[14px] whitespace-pre-wrap">{noteOf(notes, q)}</p>}
+                </React.Fragment>
               ),
             )}
             <ChipText text={quotes.length ? rest : text} mentions={mentions} path={path} />
@@ -596,7 +608,7 @@ export function MessageMedia({ text }: { text: string }) {
 const AssistantMessage = React.memo(function AssistantMessage({ text, onFork }: { text: string; onFork?: (seed: Seed) => void }) {
   const { filesRoot } = React.useContext(ItemContext)
   // "New session from this message": the reply goes along as a quote.
-  const { onContextMenu, touch, menu } = useMessageMenu({ text, onFork: onFork && (() => onFork({ text: '', quotes: [text.trim()], attachments: [] })) })
+  const { onContextMenu, touch, menu } = useMessageMenu({ text, listen: true, onFork: onFork && (() => onFork({ text: '', quotes: [text.trim()], attachments: [] })) })
   const md = React.useMemo(() => linkifyMarkdown(text, filesRoot), [text, filesRoot])
   const onLink = useFileLink()
   return (
@@ -653,7 +665,7 @@ function Thinking({ text }: { text: string }) {
 
 /* ---------------------------------------------------------------- tools */
 const OUT_PREVIEW = 1600
-const FILE_TOOLS = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'NotebookRead'])
+const FILE_KINDS = new Set<ToolKind>(['read', 'write', 'edit'])
 
 /** Tool cards the user opened (by call id), outside the card: a 3rd read in a row turns the row into a ToolGroup and
  *  mounts its cards again - the open one, and the group around it, open again. */
@@ -676,7 +688,8 @@ function ToolCard({ item, live }: { item: Extract<Item, { kind: 'tool' }>; live:
   const t = useT()
   const { use, result } = item
   const [open, setOpen] = useCardOpen(use.id)
-  const Icon = toolIcon(use.name)
+  const kind = kindOf(use)
+  const Icon = toolIcon(use.name, kind)
   const { running } = React.useContext(ItemContext)
   // A sub-agent or a background command: its own state, not its tool result ("launched" comes back at once).
   const task = isShownTask(item.task) ? item.task : undefined
@@ -687,20 +700,20 @@ function ToolCard({ item, live }: { item: Extract<Item, { kind: 'tool' }>; live:
   useOpenTaskLine(task ? use.id : undefined, React.useCallback(() => setOpen(true), []), root)
   const input = (use.input && typeof use.input === 'object' ? use.input : {}) as Record<string, unknown>
   // A long Write comes clipped: the server sends the file's real line count.
-  const writeLines = use.name === 'Write' ? (use.input_lines?.content ?? (typeof input.content === 'string' ? input.content.split('\n').length : 0)) : 0
-  const diff = React.useMemo(() => (open || ['Edit', 'MultiEdit', 'Write'].includes(use.name) ? toolDiff(use.name, input, writeLines) : null), [open, use.name, input, writeLines])
-  const stats = diff ? (use.name === 'Write' ? { add: writeLines, del: 0 } : diffStats(diff)) : null
-  const authServer = authServerOf(use.name)
-  const name = use.name.startsWith('mcp__') ? use.name.split('__').slice(2).join('__') || use.name : use.name
+  const writeLines = kind === 'write' ? (use.input_lines?.content ?? (typeof input.content === 'string' ? input.content.split('\n').length : 0)) : 0
+  const diff = React.useMemo(() => (open || kind === 'edit' || kind === 'write' ? toolDiff(use.name, input, writeLines, false, kind) : null), [open, use.name, kind, input, writeLines])
+  const stats = diff ? (kind === 'write' ? { add: writeLines, del: 0 } : diffStats(diff)) : null
+  const authServer = authServerOf(use)
+  const name = toolName(use.name, kind, use.server)
   const { topicDir = null, wsRoot = null } = React.useContext(ItemContext)
   const bases = { topicDir, wsRoot }
   const file = typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : null
   // Full one-line description (server summaries are cut at 120 chars: rebuild file ones from the input).
-  const full = file && FILE_TOOLS.has(use.name) ? file : use.summary.startsWith(use.name) ? use.summary.slice(use.name.length).replace(/^[:\s]+/, '') : use.summary
-  const summary = file && FILE_TOOLS.has(use.name) ? relPath(file, bases) : relPaths(full, bases)
+  const full = file && FILE_KINDS.has(kind) ? file : use.summary.startsWith(use.name) ? use.summary.slice(use.name.length).replace(/^[:\s]+/, '') : use.summary
+  const summary = file && FILE_KINDS.has(kind) ? relPath(file, bases) : relPaths(full, bases)
   // A plain-language title ("Runs the tests") and what it runs after it; '' = a tool it does not know (name + summary).
-  const label = toolLabel(use.name, input, t, (p) => relPath(p, bases))
-  const detail = label.title && label.detail ? (file && FILE_TOOLS.has(use.name) ? label.detail : relPaths(label.detail, bases)) : ''
+  const label = toolLabel(use.name, kind, input, t, (p) => relPath(p, bases))
+  const detail = label.title && label.detail ? (file && FILE_KINDS.has(kind) ? label.detail : relPaths(label.detail, bases)) : ''
   return (
     <div ref={root} className={cn('min-w-0 overflow-hidden rounded-lg border bg-card text-[13px]', err && 'border-destructive/40')}>
       <button
@@ -748,7 +761,7 @@ function ToolCard({ item, live }: { item: Extract<Item, { kind: 'tool' }>; live:
         <div className="grid gap-2 border-t bg-sunken p-2.5">
           <Sensitive block>
             {task && status && <TaskDetails task={task} status={status} />}
-            <ToolInput name={use.name} input={input} diff={diff} display={file ? relPath(file, bases) : null} />
+            <ToolInput name={use.name} kind={kind} input={input} diff={diff} display={file ? relPath(file, bases) : null} />
             {task && (task.background || task.summary) ? null : result ? (
               <ToolOutput text={result.text} error={result.is_error} />
             ) : (
@@ -767,7 +780,7 @@ export const GROUP_MIN = 3
 export function groupable(it: Item): boolean {
   if (it.kind !== 'tool' || isShownTask(it.task)) return false
   const input = (it.use.input && typeof it.use.input === 'object' ? it.use.input : {}) as Record<string, unknown>
-  return toolKind(it.use.name, input) !== 'other'
+  return toolKind(it.use.name, kindOf(it.use), input) !== 'other'
 }
 
 /** "Explored 4 files · 2 searches": the read-only calls of a row as one line, their cards inside. */
@@ -779,7 +792,7 @@ export function ToolGroup({ items, live }: { items: Extract<Item, { kind: 'tool'
   let failed = false
   items.forEach((it, i) => {
     const input = (it.use.input && typeof it.use.input === 'object' ? it.use.input : {}) as Record<string, unknown>
-    const k = toolKind(it.use.name, input)
+    const k = toolKind(it.use.name, kindOf(it.use), input)
     if (k !== 'other') n[k]++
     if (live[i]) pending = true
     if (it.result?.is_error) failed = true
@@ -813,10 +826,9 @@ export function ToolGroup({ items, live }: { items: Extract<Item, { kind: 'tool'
 }
 
 /** `whole`: every line of a Write (what an approval is about); a tool card shows its first 200. */
-export function toolDiff(name: string, input: Record<string, unknown>, writeLines = 0, whole = false): DiffLine[] | null {
+export function toolDiff(name: string, input: Record<string, unknown>, writeLines = 0, whole = false, kind: ToolKind = legacyKind(name)): DiffLine[] | null {
   const s = (v: unknown) => (typeof v === 'string' ? v : '')
-  if (name === 'Edit') return lineDiff(s(input.old_string), s(input.new_string))
-  if (name === 'MultiEdit' && Array.isArray(input.edits)) {
+  if (kind === 'edit' && Array.isArray(input.edits)) {
     const out: DiffLine[] = []
     input.edits.forEach((e: { old_string?: string; new_string?: string }, i: number) => {
       if (i) out.push({ t: ' ', s: '⋯' })
@@ -824,7 +836,9 @@ export function toolDiff(name: string, input: Record<string, unknown>, writeLine
     })
     return out
   }
-  if (name === 'Write') {
+  // a notebook edit has other fields (new_source…): no diff
+  if (kind === 'edit') return 'old_string' in input || 'new_string' in input ? lineDiff(s(input.old_string), s(input.new_string)) : null
+  if (kind === 'write') {
     const lines = s(input.content).split('\n')
     const shown: DiffLine[] = (whole ? lines : lines.slice(0, 200)).map((l) => ({ t: '+' as const, s: l }))
     const rest = Math.max(writeLines, lines.length) - shown.length
@@ -834,7 +848,7 @@ export function toolDiff(name: string, input: Record<string, unknown>, writeLine
   return null
 }
 
-export function ToolInput({ name, input, diff, display }: { name: string; input: Record<string, unknown>; diff: DiffLine[] | null; display: string | null }) {
+export function ToolInput({ name, kind = legacyKind(name), input, diff, display }: { name: string; kind?: ToolKind; input: Record<string, unknown>; diff: DiffLine[] | null; display: string | null }) {
   const t = useT()
   const open = useOpenPreview()
   // the diff shows one occurrence: say when the edit changes them all
@@ -854,12 +868,12 @@ export function ToolInput({ name, input, diff, display }: { name: string; input:
       {diff && everywhere && <p className="text-xs font-medium text-warning" data-testid="tool-replace-all">{t('sessions.diff.all')}</p>}
       {diff ? (
         <DiffView lines={diff} />
-      ) : name === 'Bash' && typeof input.command === 'string' ? (
+      ) : kind === 'shell' && typeof input.command === 'string' ? (
         <pre className="overflow-x-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
           <span className="text-muted-foreground select-none">$ </span>
           {input.command}
         </pre>
-      ) : name === 'TodoWrite' && Array.isArray(input.todos) ? (
+      ) : kind === 'todo' && Array.isArray(input.todos) ? (
         <ul className="grid gap-1 text-[13px]">
           {(input.todos as { content?: string; status?: string }[]).map((td, i) => (
             <li key={i} className="flex items-start gap-2">
@@ -974,6 +988,7 @@ function ResultRow({ ev, changes }: { ev: Extract<Item, { kind: 'result' }>['ev'
   const { models, sid } = React.useContext(ItemContext)
   const { hidden } = useResultLine()
   const billed = useCostIsBilled()
+  const ownCost = ownCostTexts(useActiveEngine().id)
   const [details, setDetails] = React.useState(false)
   const show = (f: ResultField) => !hidden.includes(f)
   const u = ev.usage
@@ -994,7 +1009,7 @@ function ResultRow({ ev, changes }: { ev: Extract<Item, { kind: 'result' }>['ev'
       {[
         ev.model && show('model') ? part('m', t('sessions.result.modelTip'), modelLabel(ev.model, models)) : null,
         ev.duration_ms > 0 && show('duration') ? part('d', t('sessions.result.durationTip'), fmtMs(ev.duration_ms)) : null,
-        ev.cost_usd > 0 && show('cost') ? part('c', costTip(t, billed), <Sensitive length={4}>{fmtCost(ev.cost_usd)}</Sensitive>) : null,
+        ev.cost_usd > 0 && show('cost') ? part('c', costTip(t, billed, undefined, ev.cost_kind, ownCost), <Sensitive length={4}>{fmtCost(ev.cost_usd)}</Sensitive>) : null,
         hasTokens && show('tokens') ? part('t', tokensTip, `${fmtTokens(ctx)} → ${fmtTokens(u?.output || 0)}`) : null,
         hasTokens && show('cache') ? part('k', t('sessions.result.cacheTip', { share }), t('sessions.cacheShare', { share })) : null,
       ]

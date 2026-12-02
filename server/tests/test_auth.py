@@ -354,8 +354,28 @@ def test_a_damaged_signins_file_is_reported_and_kept(mx, caplog):
     assert cmd_core.check_state_files()["level"] == cmd_core.WARN
 
 
+
+def test_a_signins_file_without_a_devices_object_is_kept_too(mx):
+    """{"devices": []} parses as an object but is no list: announced as kept, it was overwritten without a copy."""
+    from maxxing import config
+    security.make_cookie()
+    security.signins_path().write_text('{"devices": []}')
+    security.make_cookie()
+    kept = config.damaged_copy_of(security.signins_path())
+    assert kept and kept.read_text() == '{"devices": []}'
+
+
 @pytest.mark.parametrize("bad", [["en"], {"a": 1}, 12, "x" * 100000, "klingon"])
 def test_auth_state_gives_a_known_language_whatever_config_json_holds(client, bad):
     from maxxing import config
     config.update_config(language=bad)
     assert client.get("/api/auth/state").json()["language"] == "en"
+
+
+def test_a_deeply_nested_secrets_file_falls_back_to_defaults(client):
+    """A damaged secrets.json nested too deep for the JSON parser: the server keeps running on defaults."""
+    from maxxing import config
+    config.secrets_path().write_text("[" * 200000)
+    config._forget_secrets()
+    r = TestClient(client.app, raise_server_exceptions=False).get("/api/auth/state")
+    assert r.status_code == 200

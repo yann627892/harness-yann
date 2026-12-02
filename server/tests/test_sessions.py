@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from maxxing.engines import claude_code
 from maxxing.sessions import normalize, service, store
 
 from conftest import all_events, wait_for, wait_idle
@@ -118,10 +119,11 @@ def test_failed_turn_sets_error(client, topic):
     assert any(e["type"] == "result" and e["ok"] is False for e in evs)
 
 
-def test_resume_failure_falls_back_to_new_thread(client, topic, mx):
+@pytest.mark.parametrize("fail", ["RESUME_FAIL", "RESUME_FAIL0"])    # 0: exit code 0, nothing on stderr (Claude 2.1.3xx)
+def test_resume_failure_falls_back_to_new_thread(client, topic, mx, fail):
     s = client.post("/api/sessions", json={"path": topic, "message": "start NOTOOL"}).json()
     wait_idle(client, s["id"])
-    client.post(f"/api/sessions/{s['id']}/messages", json={"text": "RESUME_FAIL NOTOOL"})
+    client.post(f"/api/sessions/{s['id']}/messages", json={"text": f"{fail} NOTOOL"})
     s2 = wait_idle(client, s["id"])
     assert s2["state"] == "idle" and s2["turns"] == 2
     meta = store.read(s["id"])
@@ -434,7 +436,7 @@ def test_topic_permission_deny_rules_and_turn_env(client, topic, mx):
     assert argv[argv.index("--permission-mode") + 1] == "default" and "--dangerously-skip-permissions" not in argv
     rules = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
     assert f"Read(/{config.STATE}/secrets.json)" in rules and any(r.startswith("Read(//") and ".ssh/**" in r for r in rules)
-    assert c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == str(300000 + spawn.COMPACT_WINDOW_MARGIN)
+    assert c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == str(300000 + claude_code.COMPACT_WINDOW_MARGIN)
     assert c["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     # back to the global mode; protection, compaction and quiet start can be turned off
     client.patch(f"/api/workspace/projects/{project}/topics/{name}", json={"permission_mode": ""})
@@ -449,9 +451,9 @@ def test_topic_permission_deny_rules_and_turn_env(client, topic, mx):
     assert c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] is None
     assert c["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] is None
     config.update_config(claude_deny=["Bash(rm -rf /*)"])
-    assert spawn.deny_rules(config.load_config())[2:] == ["Bash(rm -rf /*)"]
+    assert claude_code.policy_settings(spawn.base_policy(config.load_config()))["permissions"]["deny"][2:] == ["Bash(rm -rf /*)"]
     config.update_config(claude_deny="Bash(rm:*)")      # one rule written as a string, not split per character
-    assert spawn.deny_rules(config.load_config())[2:] == ["Bash(rm:*)"]
+    assert claude_code.policy_settings(spawn.base_policy(config.load_config()))["permissions"]["deny"][2:] == ["Bash(rm:*)"]
 
 
 def test_dead_runner_is_repaired(client, topic):
@@ -655,6 +657,12 @@ def test_side_question_answers_without_touching_the_session(client, topic, mx):
     argv = call["argv"]
     assert argv[argv.index("--resume") + 1] == sid                                        # the session's own thread
     assert "--fork-session" in argv and "--no-session-persistence" in argv                 # a throwaway copy
+    from maxxing.sessions import store as _store
+    with _store.edit(sid) as m:                         # a thread key, not an engine id: Claude Code through a provider
+        m["csid_engine"] = "claude-code@openrouter"
+    assert client.post(f"/api/sessions/{sid}/ask", json={"question": "still there?"}).status_code == 200
+    with _store.edit(sid) as m:
+        m["csid_engine"] = "claude-code"
     assert argv[argv.index("--permission-mode") + 1] == "plan"                            # read-only
     assert call["prompt"].endswith("where are you at?")
     after = client.get(f"/api/sessions/{sid}").json()
@@ -690,11 +698,12 @@ def test_side_question_during_the_first_turn_of_a_thread(client, topic, mx):
 def test_side_question_with_an_odd_answer_line(client, tmp_path, monkeypatch, out, status):
     """A last line that is not an object is a failed question (502), a cost that is not a number counts as 0."""
     from maxxing import config
+    from maxxing.engines import claude_code
     from maxxing.sessions import aside, spawn
     fake = tmp_path / "claude"
     fake.write_text(f"#!/bin/sh\ncat >/dev/null\necho '{out}'\n")
     fake.chmod(0o755)
-    monkeypatch.setattr(spawn, "claude_bin", lambda: str(fake))
+    monkeypatch.setattr(claude_code, "claude_bin", lambda: str(fake))
     try:
         r = aside._run({"id": "s", "model": ""}, "c", str(tmp_path), config.load_config(), "q")
     except service.SessionError as e:
@@ -706,18 +715,19 @@ def test_side_question_with_an_odd_answer_line(client, tmp_path, monkeypatch, ou
 def test_move_session_to_another_topic(client, topic, mx):
     from pathlib import Path
     from maxxing import workspace
+    from maxxing.engines import claude_code
     from maxxing.sessions import spawn
     client.post("/api/workspace/projects/acme/topics", json={"name": "shop"})
     s = client.post("/api/sessions", json={"path": topic, "message": "hello"}).json()
     wait_idle(client, s["id"])
     csid = store.read(s["id"]).get("csid") or s["id"]
     projects = Path(spawn.base_env()["HOME"]) / ".claude" / "projects"
-    old = projects / service._claude_slug(workspace.root() / topic) / f"{csid}.jsonl"
+    old = projects / claude_code.project_slug(workspace.root() / topic) / f"{csid}.jsonl"
     old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text("{}\n")
     p = client.patch(f"/api/sessions/{s['id']}", json={"path": "projects/acme/topics/shop"}).json()
     assert p["path"] == "projects/acme/topics/shop"
-    new = projects / service._claude_slug(workspace.root() / "projects/acme/topics/shop") / f"{csid}.jsonl"
+    new = projects / claude_code.project_slug(workspace.root() / "projects/acme/topics/shop") / f"{csid}.jsonl"
     assert new.is_file() and not old.exists()                   # --resume still finds the conversation
     assert [x["id"] for x in client.get("/api/sessions", params={"path": "projects/acme/topics/shop"}).json()] == [s["id"]]
     assert client.patch(f"/api/sessions/{s['id']}", json={"path": "projects/acme/topics/nope"}).status_code == 400
@@ -1106,6 +1116,29 @@ def test_a_session_moved_into_a_sandboxed_topic_follows_its_mode(client, topic):
         m["permission_mode"] = "bypass"
     assert client.patch(f"/api/sessions/{s['id']}", json={"path": "projects/acme/topics/safe"}).status_code == 200
     assert runner.effective_mode(store.read(s["id"]), config.load_config()) == "sandbox"
+
+
+def test_old_archived_sessions_go_to_the_trash(client, topic):
+    """archive_keep_days: archived and untouched that long -> trash; recent, favorite or live ones stay; 0 = never."""
+    ids = {}
+    for name in ("old", "recent", "fav", "open"):
+        ids[name] = service.create_session(topic, title=name)["id"]
+    now = time.time()
+    for name in ("old", "recent", "fav"):
+        assert client.patch(f"/api/sessions/{ids[name]}", json={"archived": True}).status_code == 200
+    assert store.read(ids["old"])["archived_at"] >= now - 5
+    store.update(ids["old"], archived_at=now - 100 * 86400, updated=now - 120 * 86400, created=now - 130 * 86400)
+    store.update(ids["fav"], favorite=True, archived_at=now - 100 * 86400, updated=now - 120 * 86400, created=now - 130 * 86400)
+    store.update(ids["recent"], updated=now - 120 * 86400, created=now - 130 * 86400)   # archived just now
+    store.update(ids["open"], updated=now - 120 * 86400, created=now - 130 * 86400)     # not archived
+    assert service.purge_archived(0) == []
+    assert service.purge_archived(90) == [ids["old"]]
+    assert store.read(ids["old"]) is None
+    assert all(store.read(ids[n]) for n in ("recent", "fav", "open"))
+    from maxxing import trash
+    assert any(i.get("kind") == "session" and i.get("name") == "old" for i in trash.list_items(purge=False))
+    client.patch(f"/api/sessions/{ids['recent']}", json={"archived": False})
+    assert "archived_at" not in store.read(ids["recent"])
 
 
 def test_approving_a_plan_twice_queues_it_once(client, topic, monkeypatch):

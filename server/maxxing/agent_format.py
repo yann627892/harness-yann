@@ -86,13 +86,14 @@ def _code_ranges(s: str) -> tuple[list[tuple[int, int]], list[int]]:
     lone: list[int] = []
     pos, fence, text_from = 0, None, 0
     chunks: list[tuple[int, int]] = []
+    # As Claude Code's parser (marked) reads it, and when in doubt as text: a "@path" taken for code is imported.
     for line in s.splitlines(keepends=True):
         m = FENCE_RE.match(line)
-        if fence is None and m:
+        if fence is None and m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):   # ```a`b: no fence
             chunks.append((text_from, pos))
             fence, text_from = (m.group(1)[0], len(m.group(1)), pos), None
         elif fence is not None and m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1] \
-                and not line[m.end():].strip():
+                and not line[m.end():].strip(" \t\r\n~`"):                              # ```~ closes it too
             ranges.append((fence[2], pos + len(line)))
             fence, text_from = None, pos + len(line)
         pos += len(line)
@@ -110,7 +111,8 @@ def _code_ranges(s: str) -> tuple[list[tuple[int, int]], list[int]]:
                 i += 1
                 continue
             n = len(s[i:b]) - len(s[i:b].lstrip("`"))
-            close = re.compile(r"(?<!`)`{%d}(?!`)" % n).search(s, i + n, b)
+            eol = s.find("\n", i, b)                   # a span that runs past its line may cross a blank line, a
+            close = re.compile(r"(?<!`)`{%d}(?!`)" % n).search(s, i + n, b if eol < 0 else eol)   # title, an item
             if close:
                 ranges.append((i, close.end()))
                 i = close.end()
@@ -215,7 +217,7 @@ def import_md(topic_path: str, text: str, name: str | None = None) -> dict:
 
 # ---- the agents of a topic as subagents of its sessions --------------------------------------------
 def subagents(topic_path: str) -> dict:
-    """{name: {description, prompt, tools?, model?}} for `--agents`: the agents of this topic with `subagent` on.
+    """{name: {description, prompt, tools?, model?}} (TurnSpec.subagents): the agents of this topic with `subagent` on.
     A subagent runs inside the session that calls it (its permissions, its budget), not as a run of the agent."""
     m = re.fullmatch(r"projects/([a-z0-9][a-z0-9-]{0,47})/topics/([a-z0-9][a-z0-9-]{0,47})", (topic_path or "").strip("/"))
     if not m:
@@ -236,8 +238,3 @@ def subagents(topic_path: str) -> dict:
                              "fact), as a short dated bullet; never a log of the task: most tasks add nothing."}
         out[n] = {**d, **{k: a[f] for k, f in (("tools", "allowed_tools"), ("model", "model")) if a[f]}}
     return out
-
-
-def subagents_args(topic_path: str) -> list[str]:
-    s = subagents(topic_path)
-    return ["--agents", json.dumps(s, separators=(",", ":"), ensure_ascii=False)] if s else []

@@ -3,7 +3,7 @@ import { Link } from 'react-router'
 import { BarChart3, Download, RotateCw } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
-import { qk, useBudget, useSaveSettings, useSettings, useTokenStats, useUsage } from '@/lib/queries'
+import { qk, useBudget, useEngines, useProviders, useSaveSettings, useSettings, useTokenStats, useUsage } from '@/lib/queries'
 import type { TokenCounts, TokenStats, UsageWindow } from '@/lib/types'
 import { fmtDate, fmtNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -81,7 +81,31 @@ function QuotaCard() {
           )}
         </div>
       )}
+      <OtherEnginesQuota />
     </SettingsCard>
+  )
+}
+
+/** The credits left on the providers paid by key (OpenRouter): the plan usage above is the Claude subscription's. */
+function OtherEnginesQuota() {
+  const t = useT()
+  const { data } = useProviders(true)
+  const rows = (data?.providers || []).filter((p) => p.connected && p.usage)
+  if (!rows.length) return null
+  const usd = (n: number) => '$' + n.toFixed(2)
+  return (
+    <ul className="mt-4 grid gap-1 border-t pt-3 text-sm" data-testid="quota-engines">
+      {rows.map((p) => (
+        <li key={p.id} className="flex flex-wrap gap-x-2">
+          <span className="font-medium">{p.label}</span>
+          <span className="text-muted-foreground">
+            {p.usage!.remaining != null
+              ? t('providers.credits', { left: usd(p.usage!.remaining), limit: usd(p.usage!.limit ?? 0) })
+              : t('providers.used', { used: usd(p.usage!.used) })}
+          </span>
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -119,6 +143,9 @@ function BudgetCard() {
           }}
         />
       </SettingRow>
+      <SettingRow label={t('stats.budgetHard')} description={t('stats.budgetHardDesc')} htmlFor="mx-budget-hard">
+        <Switch id="mx-budget-hard" data-testid="budget-hard" checked={!!settings?.daily_budget_hard} disabled={!settings} onCheckedChange={(v) => save.mutate({ daily_budget_hard: v })} />
+      </SettingRow>
       {b && b.usd_per_day > 0 && (
         <div className="mt-4 grid gap-1.5" data-testid="budget-today">
           <div className="flex items-baseline justify-between gap-3 text-sm">
@@ -126,7 +153,7 @@ function BudgetCard() {
             <span className="tabular-nums">{t('stats.budgetSpent', { spent: b.spent_today.toFixed(2), limit: b.usd_per_day.toFixed(2) })}</span>
           </div>
           <ProgressBar value={pct} tone={b.reached ? 'error' : pct >= 80 ? 'warn' : undefined} label={t('stats.budgetToday')} />
-          {b.reached && <p className="text-xs text-muted-foreground">{t('stats.budgetReached')}</p>}
+          {b.reached && <p className="text-xs text-muted-foreground">{t(settings?.daily_budget_hard ? 'stats.budgetReachedHard' : 'stats.budgetReached')}</p>}
         </div>
       )}
     </SettingsCard>
@@ -134,6 +161,7 @@ function BudgetCard() {
 }
 
 const SPEND_FACTORS = [0, 2, 3, 5, 10]
+const PLAN_PCTS = [0, 50, 70, 80, 90, 95]
 
 /** Usage alerts: the feed says when a day, an agent or a turn leaves the usual range (server/maxxing/usage_alerts.py;
  *  config `alert_spend_factor`, `alert_turn_usd`, `alert_tool_errors`). Nothing is stopped: that is the budgets' job. */
@@ -150,6 +178,8 @@ function AlertsCard() {
     if (!Number.isFinite(n) || n < 0 || n > 100000 || Math.round(n * 100) / 100 === saved) return
     save.mutate({ alert_turn_usd: Math.round(n * 100) / 100 })
   }
+  const plan = s?.plan_alert_pct ?? 80
+  const plans = PLAN_PCTS.includes(plan) ? PLAN_PCTS : [...PLAN_PCTS, plan].sort((a, b) => a - b)
   const factors = SPEND_FACTORS.includes(factor) ? SPEND_FACTORS : [...SPEND_FACTORS, factor].sort((a, b) => a - b)
   return (
     <SettingsCard title={t('stats.alerts')} description={t('stats.alertsDesc')}>
@@ -179,6 +209,17 @@ function AlertsCard() {
           }}
         />
       </SettingRow>
+      <SettingRow label={t('stats.alertPlan')} description={t('stats.alertPlanDesc')} htmlFor="mx-alert-plan">
+        <Select
+          id="mx-alert-plan"
+          data-testid="alert-plan"
+          className="w-36"
+          disabled={!s}
+          value={String(plan)}
+          onValueChange={(v) => save.mutate({ plan_alert_pct: Number(v) })}
+          options={plans.map((p) => ({ value: String(p), label: p ? t('stats.alertPlanFrom', { n: p }) : t('stats.alertOff') }))}
+        />
+      </SettingRow>
       <SettingRow label={t('stats.alertErrors')} description={t('stats.alertErrorsDesc')} htmlFor="mx-alert-errors">
         <Switch id="mx-alert-errors" data-testid="alert-errors" checked={s?.alert_tool_errors !== false} disabled={!s} onCheckedChange={(v) => save.mutate({ alert_tool_errors: v })} />
       </SettingRow>
@@ -187,7 +228,8 @@ function AlertsCard() {
 }
 
 /** A job or an agent run stopped by the plan's usage limit starts again after the reset (config `limit_retry`,
- *  `limit_retry_delay_s`; server/maxxing/crons.py limit_retry_at). */
+ *  `limit_retry_delay_s`; server/maxxing/crons.py limit_retry_at); the owner's sessions only when
+ *  `session_limit_retry` is on (off by default; server/maxxing/sessions/limitretry.py). */
 function LimitRetryCard() {
   const t = useT()
   const { data: s } = useSettings()
@@ -206,6 +248,17 @@ function LimitRetryCard() {
       <SettingRow label={t('stats.limitRetry')} description={t('stats.limitRetryDesc')} htmlFor="mx-limit-retry">
         <Switch id="mx-limit-retry" data-testid="limit-retry" checked={on} disabled={!s} onCheckedChange={(v) => save.mutate({ limit_retry: v })} />
       </SettingRow>
+      {on && (
+        <SettingRow label={t('stats.sessionLimitRetry')} description={t('stats.sessionLimitRetryDesc')} htmlFor="mx-session-limit-retry">
+          <Switch
+            id="mx-session-limit-retry"
+            data-testid="session-limit-retry"
+            checked={s?.session_limit_retry === true}
+            disabled={!s}
+            onCheckedChange={(v) => save.mutate({ session_limit_retry: v })}
+          />
+        </SettingRow>
+      )}
       {on && (
         <SettingRow label={t('stats.limitRetryDelay')} description={t('stats.limitRetryDelayDesc')} htmlFor="mx-limit-retry-delay">
           <Input
@@ -246,6 +299,7 @@ function rowsOf(data: TokenStats, group: Group, root: string) {
 
 function TokensCard() {
   const t = useT()
+  const defaultEngine = useEngines().data?.default
   const lang = useLang()
   const qc = useQueryClient()
   const q = useTokenStats()
@@ -293,6 +347,16 @@ function TokensCard() {
               />
             )}
           </div>
+          {data.engines && (data.engines.length > 1 || data.engines.some((e) => !!defaultEngine && e.engine !== defaultEngine)) && (
+            <div className="grid gap-1.5" data-testid="usage-engines">
+              <h4 className="text-[13px] font-medium">{t('stats.byEngine')}</h4>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {data.engines.map((e) => (
+                  <Tile key={e.engine} label={e.label} value={n(e.total)} hint={t('stats.engineHint', { cost: `$${e.cost_usd.toFixed(2)}`, count: e.sessions })} />
+                ))}
+              </div>
+            </div>
+          )}
           {days.length > 1 && (
             <div className="grid gap-1.5">
               <h4 className="text-[13px] font-medium">{t('stats.perDay')}</h4>

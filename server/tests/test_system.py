@@ -128,6 +128,16 @@ def test_a_mark_made_before_ids_held_the_job_keeps_the_issue_seen(mx, monkeypatc
     assert other["seen"] is False
 
 
+def test_a_mark_in_the_future_or_infinite_does_not_hide_an_issue(mx):
+    """now - at < TTL held for a mark in the future (clock set back) or Infinity (damaged file): hidden for years."""
+    for at in (time.time() + 10 * 365 * 86400, "Infinity"):
+        iss = health._issue("warn", "claude_auth", "Claude is not connected")
+        mark = json.dumps(at) if at != "Infinity" else "Infinity"
+        health._seen_path().write_text('{"%s": %s}' % (health.issue_id(iss), mark))
+        health._apply_seen([iss])
+        assert iss["seen"] is False, at
+
+
 def test_two_marks_at_once_are_both_kept(mx, monkeypatch):
     iss = [health._issue("warn", "cron_failed", 'Scheduled job "Alpha" failed (code 1)'),
            health._issue("warn", "claude_auth", "Claude is not connected")]
@@ -354,6 +364,7 @@ def test_usage(client, org, monkeypatch):
                            "seven_day": {"utilization": 7, "resets_at": None}})
     monkeypatch.setattr(httpx, "get", fake_get)
     u = client.get("/api/usage?force=1").json()
+    assert u.pop("engine")["provider"] == "claude"              # the active engine and what pays it (the sidebar)
     assert seen["url"] == health.USAGE_URL and seen["headers"]["anthropic-beta"] == "oauth-2025-04-20"
     assert seen["headers"]["Authorization"] == "Bearer tok"
     assert u == {"available": True, "five_hour": {"pct": 42.0, "resets_at": 1791633600.0},

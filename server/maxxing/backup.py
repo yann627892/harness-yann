@@ -34,6 +34,8 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -105,11 +107,11 @@ LEAKS: list[tuple[str, re.Pattern[bytes]]] = [(k, re.compile(p.encode())) for k,
 
 # Config keys restored from a backup (paths, network and Telegram ids are server-specific).
 RESTORABLE_CONFIG = ("timezone", "language", "default_model", "subagent_model", "permission_mode", "dashboard", "extensions",
-                     "usage_widget", "tasks_page", "git_page", "infra_page", "team_page", "agents_page", "mail_page", "browser_feature", "devices_feature", "maxxing_mode", "sidebar_order", "nav_badges_hidden",
-                     "daily_budget_usd")
+                     "usage_widget", "tasks_page", "git_page", "infra_page", "team_page", "agents_page", "mail_page", "browser_feature", "devices_feature", "local_models_feature", "local_models_backends", "engine", "engines", "providers", "maxxing_mode", "sidebar_order", "nav_badges_hidden",
+                     "daily_budget_usd", "daily_budget_hard")
 # Settings a restore on a server already in use leaves as they are: they decide what Claude may do and spend.
 TELEGRAM_KEYS = ("notify_crons", "notify_system", "login_alerts", "reply_mode", "reply_mode_chosen")
-HELD_CONFIG = ("permission_mode", "daily_budget_usd")
+HELD_CONFIG = ("permission_mode", "daily_budget_usd", "daily_budget_hard")
 
 
 class BackupError(Exception):
@@ -630,18 +632,29 @@ def _history_path() -> Path:
     return _dir() / "history.jsonl"
 
 
+_history_lock = threading.Lock()
+
+
 def _record(entry: dict) -> None:
+    """Append to the history. Two runs ending together (threads, or the UI and the cron) never lose a line nor
+    share a temporary file: a thread lock, a file lock across processes, a temporary name of its own."""
     p = _history_path()
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines() if p.exists() else []
-    except OSError:
-        lines = []
     # a file name that is not UTF-8 (a lone surrogate from os.walk) is written as "?", not raised from run()
     line = json.dumps(entry, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
-    lines = (lines + [line])[-HISTORY_MAX:]
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    with _history_lock, open(p.with_name(p.name + ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines() if p.exists() else []
+        except OSError:
+            lines = []
+        lines = (lines + [line])[-HISTORY_MAX:]
+        fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", dir=p.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp, p)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
     bus.invalidate("backup", "health")
 
 

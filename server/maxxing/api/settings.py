@@ -12,20 +12,22 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, StrictFloat, StrictInt
 
 from .. import budget, bus, config, crons, memory, profile_photo, usage_alerts
+from ..engines import accounts
 from ..security import require_auth
+from ..sessions import limitretry
 from ..vault import _is_text as _utf8
 
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
 
-KEYS = ("timezone", "language", "public_url", "files_root", "presentation_default", "usage_widget", "tasks_page", "git_page", "infra_page", "team_page", "agents_page", "mail_page", "browser_feature", "devices_feature", "jarvis_feature",
-        "maxxing_mode", "memory_max_lines", "cpu_priorities", "result_line_hidden", "donation_hidden", "sidebar_order", "nav_badges_hidden",
-        "daily_budget_usd", "limit_retry", "limit_retry_delay_s", "alert_spend_factor", "alert_turn_usd", "alert_tool_errors")
+KEYS = ("timezone", "language", "public_url", "files_root", "presentation_default", "usage_widget", "tasks_page", "git_page", "infra_page", "team_page", "agents_page", "mail_page", "browser_feature", "devices_feature", "local_models_feature", "jarvis_feature",
+        "maxxing_mode", "memory_max_lines", "archive_keep_days", "cpu_priorities", "result_line_hidden", "donation_hidden", "sidebar_order", "nav_badges_hidden",
+        "daily_budget_usd", "daily_budget_hard", "limit_retry", "limit_retry_delay_s", "session_limit_retry", "alert_spend_factor", "alert_turn_usd", "alert_tool_errors", "plan_alert_pct", "account_auto_switch")
 RESULT_FIELDS = ("model", "duration", "cost", "tokens", "cache")   # parts of the line under each answer
 BADGE_PAGES = ("/", "/sessions", "/team", "/agents")                 # sidebar entries with a counter badge
 # on / off settings, off by default (code_mode is read-only here: /api/term/enable|disable)
 FLAGS = ("presentation_default", "usage_widget", "tasks_page", "git_page", "code_mode", "infra_page", "team_page",
-         "agents_page", "mail_page", "browser_feature", "devices_feature", "jarvis_feature", "maxxing_mode",
-         "donation_hidden")
+         "agents_page", "mail_page", "browser_feature", "devices_feature", "local_models_feature", "jarvis_feature",
+         "maxxing_mode", "donation_hidden", "daily_budget_hard")
 _ROUTE = re.compile(r"^/(x/[a-z0-9][a-z0-9-]{0,47}|[a-z0-9-]{0,40})\Z")   # a page (/sessions) or a pinned extension page (/x/<id>)
 _URL = config.PUBLIC_URL_RE
 
@@ -46,8 +48,10 @@ class SettingsIn(BaseModel):
     mail_page: Optional[bool] = None
     browser_feature: Optional[bool] = None
     devices_feature: Optional[bool] = None
+    local_models_feature: Optional[bool] = None
     jarvis_feature: Optional[bool] = None
     memory_max_lines: Optional[int] = None
+    archive_keep_days: Optional[StrictInt] = None  # Settings -> Trash: archived sessions older than this go to the trash, 0 = never
     result_line_hidden: Optional[list[Literal[RESULT_FIELDS]]] = None  # type: ignore[valid-type]
     donation_hidden: Optional[bool] = None
     cpu_priorities: Optional[bool] = None         # Settings -> System: the UI first when the processor is full
@@ -55,11 +59,15 @@ class SettingsIn(BaseModel):
     nav_badges_hidden: Optional[list[Literal[BADGE_PAGES]]] = None  # type: ignore[valid-type]  # Features: pages whose badge is off
     # strict: a JSON true is not 1 (a budget of $1, a delay of 1 s)
     daily_budget_usd: Optional[StrictFloat] = None  # Settings -> Usage: dollars a day for the whole server, 0 = none
+    daily_budget_hard: Optional[bool] = None      # ...once reached, the owner's messages and Run now stop too
     limit_retry: Optional[bool] = None            # Settings -> Usage: a run stopped by the usage limit starts again
     limit_retry_delay_s: Optional[StrictInt] = None  # ...this many seconds after the reset (0-3600)
+    session_limit_retry: Optional[bool] = None    # ...and a turn of the owner's sessions too (off by default)
     alert_spend_factor: Optional[StrictFloat] = None  # Settings -> Usage -> Alerts: today = N usual days, 0 = off
     alert_turn_usd: Optional[StrictFloat] = None      # ...one turn costs at least this, 0 = off
     alert_tool_errors: Optional[bool] = None          # ...most tool calls of a turn failed
+    account_auto_switch: Optional[bool] = None    # Settings -> Providers: a usage limit switches to another account
+    plan_alert_pct: Optional[StrictInt] = None        # ...a window of the Claude plan is this % used (1-100, 0 = off)
 
 
 def _err(code: str, msg: str) -> HTTPException:
@@ -75,15 +83,24 @@ def current() -> dict:
             **{k: bool(cfg.get(k)) for k in FLAGS},
             "daily_budget_usd": budget.limit(),
             "limit_retry": crons.limit_retry_on(),
+            "account_auto_switch": accounts.auto_on(),
+            "session_limit_retry": limitretry.setting(),
             "alert_spend_factor": usage_alerts.settings()["spend_factor"],
             "alert_turn_usd": usage_alerts.settings()["turn_usd"],
             "alert_tool_errors": usage_alerts.settings()["tool_errors"],
+            "plan_alert_pct": int(usage_alerts.settings()["plan_pct"]),
             "limit_retry_delay_s": int(crons.limit_retry_delay()),
             "memory_max_lines": memory.max_lines(),
+            "archive_keep_days": _archive_keep_days(cfg),
             "cpu_priorities": cfg.get("cpu_priorities", True) is not False,
             "result_line_hidden": [f for f in RESULT_FIELDS if f in hidden],
             "sidebar_order": sidebar_order(cfg.get("sidebar_order")),
             "nav_badges_hidden": [p for p in BADGE_PAGES if p in _list(cfg.get("nav_badges_hidden"))]}
+
+
+def _archive_keep_days(cfg: dict) -> int:
+    from ..sessions import service
+    return service.archive_keep_days(cfg)
 
 
 def _list(v: object) -> list:
@@ -366,6 +383,8 @@ def put_settings(body: SettingsIn):
         n = changes["memory_max_lines"]
         if n != 0 and not 50 <= n <= 5000:
             raise _err("invalid_memory_max_lines", "memory_max_lines is 0 (no limit) or between 50 and 5000")
+    if "archive_keep_days" in changes and not 0 <= changes["archive_keep_days"] <= 3650:
+        raise _err("invalid_archive_keep_days", "archive_keep_days is 0 (never) or between 1 and 3650 days")
     if "limit_retry_delay_s" in changes and not 0 <= changes["limit_retry_delay_s"] <= 3600:
         raise _err("invalid_limit_retry_delay", "limit_retry_delay_s is between 0 and 3600 seconds")
     if "daily_budget_usd" in changes:
@@ -379,6 +398,8 @@ def put_settings(body: SettingsIn):
             raise _err("invalid_alert_spend_factor", f"alert_spend_factor is 0 (off) or between "
                        f"{usage_alerts.FACTOR_MIN:g} and {usage_alerts.FACTOR_MAX:g}")
         changes["alert_spend_factor"] = round(f, 2)
+    if "plan_alert_pct" in changes and not 0 <= changes["plan_alert_pct"] <= 100:
+        raise _err("invalid_plan_alert_pct", "plan_alert_pct is 0 (off) or between 1 and 100")
     if "alert_turn_usd" in changes:
         usd = changes["alert_turn_usd"]
         if not 0 <= usd <= usage_alerts.TURN_USD_MAX:
@@ -417,7 +438,7 @@ def put_settings(body: SettingsIn):
             topics += ["crons", "tasks"]
         if "usage_widget" in changes:
             topics.append("extensions")
-        if "daily_budget_usd" in changes:             # its alert opens or closes now, not at the next turn end
+        if "daily_budget_usd" in changes or "daily_budget_hard" in changes:     # its alert opens or closes now, not at the next turn end
             budget.check_quietly()
         if "cpu_priorities" in changes:               # the slices' weights now (the server runs as root)
             from .. import cmd_core

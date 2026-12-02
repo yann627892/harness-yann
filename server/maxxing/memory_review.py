@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import subprocess
 import threading
 import time
 import uuid
@@ -29,7 +28,6 @@ from pathlib import Path
 from . import config
 
 log = logging.getLogger("maxxing.memory_review")
-MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5"}
 TRANSCRIPT_MAX = 40_000        # characters of the conversation sent (the start and the end are kept)
 MEMORY_MAX = 12_000            # characters of each memory file sent
 TIMEOUT_S = 180
@@ -139,10 +137,23 @@ def _write(d: dict) -> None:
     tmp.replace(p)
 
 
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _seen(d: dict, key: str) -> dict:
+    """The map `key` of the state file (topic or session -> when it was last read); {} when damaged."""
+    v = d.get(key)
+    return v if isinstance(v, dict) else {}
+
+
 def load() -> list[dict]:
-    """The proposals; an entry without its id, state, level, action or path (a hand edit) is left out."""
-    return [x for x in _data().get("proposals") or [] if isinstance(x, dict) and x.get("id")
-            and all(isinstance(x.get(k), str) for k in ("state", "level", "action", "path"))]
+    """The proposals; an entry without its id, state, level, action, path or text, or with a date that is not a
+    number (a hand edit), is left out."""
+    items = _data().get("proposals")
+    return [x for x in items if isinstance(x, dict) and x.get("id")
+            and all(isinstance(x.get(k), str) for k in ("state", "level", "action", "path", "text"))
+            and isinstance(x.get("old", ""), str) and _num(x.get("at", 0))] if isinstance(items, list) else []
 
 
 def _save(items: list[dict]) -> None:
@@ -418,23 +429,19 @@ def _reject(pid: str) -> str:
 
 def _ask(system: str, payload: str, model: str) -> tuple[dict, float, str]:
     """One call without tools -> (the JSON object of the answer, its cost, an error or "")."""
-    from .sessions import spawn
-    cmd = [spawn.claude_bin(), "-p", "--output-format", "json", "--model", MODELS.get(model, model), "--tools", "",
-           "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt", system]
-    try:
-        r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=TIMEOUT_S,
-                           cwd=config.state_dir("claude-memory"), env=spawn.claude_env(None, "default"))
-        data = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        return {}, 0.0, str(e) or type(e).__name__
-    if r.returncode != 0 or not isinstance(data, dict) or data.get("is_error"):
-        return {}, 0.0, f"exit {r.returncode}"
-    m = re.search(r"\{.*\}", str(data.get("result") or ""), re.DOTALL)
+    from . import engines
+    eng = engines.active(config.load_config())
+    pinned = getattr(engines.module(eng), "REVIEW_MODELS", {})     # an alias -> the exact model the review was tuned on
+    r = engines.quick(payload, system=system, model=pinned.get(model, model),
+                      small=False, timeout=TIMEOUT_S, cwd=str(config.state_dir("claude-memory")))
+    if not r["ok"]:
+        return {}, 0.0, r["error"] or "failed"
+    m = re.search(r"\{.*\}", r["text"], re.DOTALL)
     try:
         out = json.loads(m.group(0)) if m else {}
     except ValueError:
         out = {}
-    return (out if isinstance(out, dict) else {}), float(data.get("total_cost_usd") or 0.0), ""
+    return (out if isinstance(out, dict) else {}), float(r["cost"] or 0.0), ""
 
 
 def learn(path: str, model: str = "haiku") -> dict:
@@ -467,7 +474,10 @@ def skill_file(path: str, skill: dict) -> Path:
     folder = (ws / path.strip("/")).resolve()
     if folder != ws and ws not in folder.parents:
         raise ValueError(f"{path!r} is not a folder of the workspace")
-    return config.workspace() / path.strip("/") / ".claude" / "skills" / skill_name(skill) / "SKILL.md"
+    f = config.workspace() / path.strip("/") / ".claude" / "skills" / skill_name(skill) / "SKILL.md"
+    if ws not in f.resolve().parents:                                         # a .claude or skill folder linked out
+        raise ValueError(f"{path!r}: its skills folder leads outside the workspace")
+    return f
 
 
 def write_skill(path: str, skill: dict, asked: bool = True) -> Path:
@@ -565,11 +575,12 @@ def settle(it: dict) -> None:
         reject(it["id"])
         return
     if said in ("added", "replaced", "removed", "skill written"):
-        items = load()
-        for x in items:
-            if x["id"] == it["id"]:
-                x["auto"] = True
-        _save(items)
+        with _lock:                                                            # read, change, write: one step
+            items = load()
+            for x in items:
+                if x["id"] == it["id"]:
+                    x["auto"] = True
+            _save(items)
         announce(it, done=True)
     elif said != "a skill of that name exists":
         reject(it["id"])
@@ -592,7 +603,7 @@ def after_run(session: dict) -> list[dict]:
 def _learnable() -> list[tuple[str, float]]:
     """(topic path, its newest session) for the topics with enough recent sessions and a new one since the last look."""
     from .sessions import store
-    seen = _data().get("learned") or {}
+    seen = _seen(_data(), "learned")
     since, by = time.time() - LEARN_DAYS * 86400, {}
     for i in store.list_ids():
         m = store.read(i) or {}
@@ -609,7 +620,7 @@ def _reviewable() -> list[tuple[str, int, str]]:
     read, quiet now. Agent runs (read after each run) and scheduled jobs are not the owner's."""
     from . import agents
     from .sessions import store
-    seen, now, out = _data().get("reviewed") or {}, time.time(), []
+    seen, now, out = _seen(_data(), "reviewed"), time.time(), []
     for i in store.list_ids():
         m = store.read(i) or {}
         turns, at, path = int(m.get("turns") or 0), float(m.get("updated") or 0), str(m.get("path") or "")
@@ -631,7 +642,7 @@ def _sessions_review() -> list[dict]:
             reject(it["id"])
         with _lock:
             d = _data()
-            d.setdefault("reviewed", {})[sid] = turns
+            d["reviewed"] = {**_seen(d, "reviewed"), sid: turns}
             _write(d)
         for it in new[:keep]:
             settle(it)
@@ -647,12 +658,9 @@ def _own_skills() -> list[dict]:
             for k in skills.list_skills() if k.get("origin") != "product"]
 
 
-_USED = re.compile(r'"name": ?"Skill", ?"input": ?\{"skill": ?"([^"]+)"')
-
-
 def _used_skills(since: float) -> set[str]:
     """The names of the skills started (by Claude, or by /name) in the sessions written since `since`."""
-    from .sessions import store
+    from .sessions import journal, store
     used: set[str] = set()
     for i in store.list_ids():
         f = store.log_path(i)
@@ -660,11 +668,14 @@ def _used_skills(since: float) -> set[str]:
             if f.stat().st_mtime < since:
                 continue
             with f.open(encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if '"Skill"' in line:
-                        used.update(_USED.findall(line))
-                    elif '"mx_user"' in line and '"text": "/' in line:
-                        m = re.search(r'"text": "/([\w:-]+)', line)
+                wanted = (ln for ln in fh if '"Skill"' in ln or '"mx_user"' in ln)      # (parsed only these)
+                for ev in journal.events(wanted, ("tool_use", "mx_user")):
+                    if ev.get("type") == "tool_use":
+                        skill = (ev.get("input") or {}).get("skill") if isinstance(ev.get("input"), dict) else None
+                        if ev.get("name") == "Skill" and isinstance(skill, str) and skill:
+                            used.add(skill)
+                    else:
+                        m = re.match(r"/([\w:-]+)", ev["text"]) if isinstance(ev.get("text"), str) else None
                         if m:
                             used.add(m.group(1))
         except OSError:
@@ -710,7 +721,8 @@ def _safely(what: str, fn) -> list[dict]:
 
 def _skills_review() -> list[dict]:
     new = _stale_skills()
-    _save(load() + new)
+    with _lock:                                                                # read, change, write: one step
+        _save(load() + new)
     for it in new:
         settle(it)
     return new
@@ -719,7 +731,8 @@ def _skills_review() -> list[dict]:
 def daily(force: bool = False) -> list[dict]:
     """Once a day: the skills and rules the recent sessions of each busy topic repeat, what the owner's sessions of
     the day should leave in memory, and the skills nobody uses -> the proposals announced."""
-    if not enabled() or (not force and time.time() - float(_data().get("learned_at") or 0) < LEARN_EVERY_S):
+    last = _data().get("learned_at")
+    if not enabled() or (not force and time.time() - (last if _num(last) else 0) < LEARN_EVERY_S):
         return []
     with _lock:
         d = _data()
@@ -745,8 +758,8 @@ def daily(force: bool = False) -> list[dict]:
             new = [x for x in new if x["text"] not in have]
         with _lock:
             d = _data()
-            d["proposals"] = (d.get("proposals") or []) + new
-            d.setdefault("learned", {})[path] = newest
+            d["proposals"] = load() + new
+            d["learned"] = {**_seen(d, "learned"), path: newest}
             _write(d)
         for it in new:
             settle(it)

@@ -19,6 +19,13 @@ export const GROUPS = {
   browser: ['browser'],
   // Devices (Settings -> Devices, the session line, the live view window, an agent's devices)
   devices: ['devices'],
+  // Engines (Settings -> Engine, its switch in Features, the engine of a new session)
+  engines: ['engines', 'providers'],
+  // what the active engine cannot do, as the chat says it (greyed buttons, a favourite without its key): with the
+  // sessions page, a few lines
+  engoff: ['engoff'],
+  // the Local models page (/local-models)
+  local: ['local'],
   // Jarvis's page (Settings -> Features -> Jarvis)
   jarvis: ['jarvis'],
   // Settings -> Webhooks and Events (features/webhooks), the link of Settings -> Notifications
@@ -54,10 +61,14 @@ export const GROUPS = {
   // "Copy the text" of a file (features/files/copyText.tsx): with the Files page, else on the first file shown in the viewer
   ctext: ['ctext'],
   sel: ['sel'],
-  // the `sandbox` permission mode (Settings -> Claude, a topic's Permissions, a job): on its first text asked
+  // the `sandbox` permission mode (Settings -> Engine, a topic's Permissions, a job): on its first text asked
   pbox: ['pbox'],
+  // project colors: the ⋯ menu entry and dialog of a project, the rows of Settings -> Appearance (features/pcolor)
+  pcolor: ['pcolor'],
   // "Mark as read / unread" of a session's menu (pages/sessions/Tree.tsx): on its first text asked
   rmark: ['rmark'],
+  // the quotes card above the message box (pages/sessions/Composer.tsx): on its first text asked
+  qcard: ['qcard'],
   // Office documents and the page-by-page PDF reader (features/files/docs.tsx, pdfPages.tsx): on the first one opened
   docs: ['doc'],
   // the sentences of the status line (components/shell/mood.ts): fetched once the shell shows, not before it
@@ -66,10 +77,18 @@ export const GROUPS = {
   cpuwho: ['cpuwho'],
   // the hands-free voice mode of a session (features/voice/VoiceCall.tsx, its card in Settings -> Voice): on its first text asked
   vmode: ['vmode'],
+  // "Listen" (the voice reading an answer, Settings -> Voice -> Spoken answers): on its first text asked
+  listen: ['listen'],
   // "Turn details" of the line under an answer (pages/sessions/TurnDetails.tsx): when that menu is reached
   trace: ['trace'],
   // the plain-language titles of tool calls in a thread (pages/sessions/toolLabel.ts): on the first title shown
   tlabel: ['tl'],
+  // rarely shown, on their first text asked: the install dialog of the app (pwa/), the donation links, a diagram's
+  // and a presentation's controls, the side question panel of a session
+  pwa: ['pwa'],
+  donation: ['donation'],
+  diagram: ['diagram', 'presentation'],
+  aside: ['aside'],
 } as const satisfies Record<string, readonly string[]>
 
 export type Group = keyof typeof GROUPS

@@ -6,12 +6,18 @@ those tokens. Measured on this product's own agents: an hourly agent that waited
 (`sleep 598`, polling loops) until its 55 min timeout spent ~125 $ of tokens in 34 such turns, all counted 0 $,
 and its 100 $ budget never stopped it.
 
-`charge_unbilled(sid)` reads the assistant messages of the ended turn in the raw log (sub-agents included, each
+`charge_unbilled(sid)` reads the calls to the model of the ended turn in the journal (sub-agents included, each
 message once), prices their usage (`PRICES`, list prices per million tokens) and adds it to the session meta like a
 `result` would (cost_usd, tokens, days): the budget, the agent page and Stats then count it. `estimated_usd` in
 the meta keeps what was estimated. Done once per turn (the `mx_done` line is remembered). Claude Code still saves
 the cost of a turn stopped by SIGTERM in its thread: the next `--resume` reports it in its total, so the estimate
-is kept in `thread_cost.estimated` and taken off that next turn (store.turn_cost). STDLIB ONLY.
+is kept in `thread_cost.estimated` and taken off that next turn (store.turn_cost).
+
+Output tokens: the `output` of a `usage` event can be a PARTIAL snapshot taken while the call was still being written
+(Claude Code: 412 tokens where its `result` says 6 953), so a turn that never reached its `result` would be charged a
+fraction of its real output. Each call's output is therefore also ESTIMATED from what the call wrote (the text,
+reasoning and tool calls that follow its `usage` event in the journal) by its engine (`Engine.estimate_output`),
+and the larger is kept.
 """
 from __future__ import annotations
 
@@ -19,98 +25,79 @@ import json
 import logging
 import time
 
+from .sessions import journal
+
 log = logging.getLogger("maxxing.agent_cost")
 
-# $ per million tokens: (input, output, cache read, cache write 5 min). First match on the model id wins; an
-# unknown model gets the last row (Opus list price: rather too much than a budget that never stops).
-PRICES: tuple[tuple[str, tuple[float, float, float, float]], ...] = (
-    ("opus-5-5", (4.0, 20.0, 0.2, 5.0)),
-    ("sonnet-5-5", (2.0, 10.0, 0.1, 2.5)),
-    ("sonnet-5", (2.0, 10.0, 0.2, 2.5)),
-    ("haiku-5", (0.1, 0.5, 0.01, 0.125)),
-    ("fable-5-2", (8.0, 40.0, 0.2, 10.0)),
-    ("mythos-5-2", (8.0, 40.0, 0.2, 10.0)),
-    ("fable-5-1", (10.0, 50.0, 0.25, 12.5)),
-    ("mythos-5-1", (10.0, 50.0, 0.25, 12.5)),
-    ("fable", (10.0, 50.0, 1.0, 12.5)),
-    ("mythos", (10.0, 50.0, 1.0, 12.5)),
-    ("haiku", (1.0, 5.0, 0.1, 1.25)),
-    ("sonnet", (3.0, 15.0, 0.3, 3.75)),
-    ("", (5.0, 25.0, 0.5, 6.25)),
-)
-USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+USAGE_KEYS = ("input", "output", "cache_read", "cache_write")      # the contract's (engines/contract.py)
 
 
-def price(model: str) -> tuple[float, float, float, float]:
-    m = (model or "").lower()
-    return next(p for k, p in PRICES if k in m)
+def cost_of(usage: dict, model: str, engine: str = "") -> float:
+    """The price of one call's tokens that its engine never reported, by that engine's driver (its own price list:
+    `Engine.estimate_cost`; 0 when it has none). `engine` "" = the default engine (a journal from before engines)."""
+    from . import engines
+    return float(engines.driver(engine or engines.DEFAULT).estimate_cost(model, usage) or 0.0)
 
 
-def cost_of(usage: dict, model: str) -> float:
-    p = price(model)
-    return sum(int(usage.get(k) or 0) * p[i] for i, k in enumerate(USAGE_KEYS)) / 1e6
+def _written(ev: dict) -> int:
+    """Characters of an event of the model's own output (a text, a thought, the name and input of a tool call)."""
+    t = ev.get("type")
+    if t in ("assistant", "thinking"):
+        return len(str(ev.get("text") or ""))
+    if t == "tool_use":
+        return len(str(ev.get("name") or "")) + len(json.dumps(ev.get("input") or {}, ensure_ascii=False))
+    return 0
 
 
-def _field(raw: str, key: str):
-    try:
-        return json.loads(raw).get(key)
-    except (ValueError, RecursionError, AttributeError):
-        return None
-
-
-def last_turn(lines, at: float | None = None) -> tuple[dict | None, dict, float]:
-    """The ended turn of a raw log (its lines after the last `mx_user`, or after the one sent at `at` - meta
+def last_turn(lines, at: float | None = None, engine: str = "") -> tuple[dict | None, dict, float]:
+    """The ended turn of a journal (its lines after the last `mx_user`, or after the one sent at `at` - meta
     last_turn.at - when a message queued meanwhile already started) -> (its `mx_done` line, None unless the turn
-    ended without a `result` - its timeout, a crash - and was not stopped by the owner; its usage summed over every
-    assistant message; its estimated cost)."""
-    msgs: dict[str, tuple[dict, str]] = {}
-    done, result, n, mine = None, False, 0, False
-    for raw in lines:
-        if '"mx_user"' in raw[:40]:
-            if '"injected"' in raw and _field(raw, "injected") is True:
+    ended without a `result` - its timeout, a crash - and was not stopped by the owner; its usage {input, output,
+    cache_read, cache_write} summed over every call to the model; its estimated cost). Old (raw) and current
+    journals alike: `journal.events` gives one `usage` event per call, sub-agents included (an old journal only: the
+    runner stores none)."""
+    from . import engines
+    calls: list[list] = []                              # [usage event, model, characters written by the call]
+    now: dict[bool, list | None] = {False: None, True: None}    # the call being written: the model's, a sub-agent's
+    done, result, mine = None, False, False
+    for ev in journal.events(lines, ("mx_user", "mx_done", "usage", "result", "assistant", "thinking", "tool_use"),
+                             sub=True):
+        t = ev.get("type")
+        if t == "mx_user":
+            if ev.get("injected") is True:
                 continue                                # added to the running turn (Add to plan): the same turn goes on
             if mine:
                 break                                   # the next message's turn: the one at `at` is over
-            msgs, done, result = {}, None, False
-            v = _field(raw, "at") if at else None
+            calls, done, result = [], None, False
+            now = {False: None, True: None}
+            v = ev.get("at") if at else None
             mine = bool(at) and abs((float(v) if isinstance(v, (int, float)) else 0.0) - float(at)) < 1e-3
-            continue
-        if '"type": "result"' not in raw and '"type": "assistant"' not in raw and '"mx_done"' not in raw[:40]:
-            continue
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
-        t = ev.get("type")
-        if t == "result":
+        elif t == "result":
             result = True
         elif t == "mx_done":
             done = ev
-        elif t == "assistant":
-            msg = ev.get("message") or {}
-            u = msg.get("usage")
-            if isinstance(u, dict):
-                n += 1
-                msgs[str(msg.get("id") or f"_{n}")] = (u, str(msg.get("model") or ""))   # one message, many lines
+        elif t == "usage":
+            now[bool(ev.get("sub"))] = [ev, str(ev.get("model") or ""), 0]
+            calls.append(now[bool(ev.get("sub"))])
+        elif now[bool(ev.get("sub"))] is not None:      # what follows a `usage` event up to the next is that call's
+            now[bool(ev.get("sub"))][2] += _written(ev)
     if done is None or result or done.get("stopped"):
         return None, {}, 0.0                            # a stop or a steer by the owner: not a lost turn
-    usage = {k: sum(int(u.get(k) or 0) for u, _ in msgs.values()) for k in USAGE_KEYS}
-    return done, usage, round(sum((cost_of(u, model) for u, model in msgs.values()), 0.0), 6)
-
-
-def saved_by_claude(done: dict) -> bool:
-    """The lost turn's cost is in the thread's next reported total: Claude ended by itself on the runner's SIGTERM.
-    Not after a SIGKILL (no answer within 5 s, out of memory) or a crash: nothing saved, nothing to take off."""
-    return done.get("code") == 143                      # Claude Code's own exit after a SIGTERM (cost saved first)
+    drv = engines.driver(engine or engines.DEFAULT)
+    calls = [({**u, "output": drv.estimate_output(chars, int(u.get("output") or 0))}, model) for u, model, chars in calls]
+    usage = {k: sum(int(u.get(k) or 0) for u, _ in calls) for k in USAGE_KEYS}
+    return done, usage, round(sum((cost_of(u, model, engine) for u, model in calls), 0.0), 6)
 
 
 def charge_unbilled(sid: str, at: float | None = None) -> float:
-    """Adds the estimated cost of the session's ended turn (the one sent at `at` when given) when Claude never
+    """Adds the estimated cost of the session's ended turn (the one sent at `at` when given) when its engine never
     reported it -> the $ added (0: nothing to add, already added, or the turn reported its cost)."""
+    from . import engines
     from .sessions import store
+    eng = engines.thread_engine(store.read(sid) or {})   # the engine whose turn was lost: its prices, its counters
     try:
         with open(store.log_path(sid), errors="replace") as f:
-            done, usage, usd = last_turn(f, at)
+            done, usage, usd = last_turn(f, at, eng)
     except OSError:
         return 0.0
     if done is None or not any(usage.values()):
@@ -122,8 +109,9 @@ def charge_unbilled(sid: str, at: float | None = None) -> float:
         m["estimated_at"] = at
         m["estimated_usd"] = round(float(m.get("estimated_usd") or 0) + usd, 6)
         m["cost_usd"] = round(float(m.get("cost_usd") or 0) + usd, 6)
-        store.add_usage(m, usage, usd, at or time.time())
-        if saved_by_claude(done):                       # Claude keeps this turn in the thread's total: the next
+        store.add_usage(m, usage, usd, at or time.time(), engine=eng)
+        # an engine that saves the cost of a turn it was told to stop keeps it in the thread's total: the next
+        if engines.driver(eng).stopped_cost_saved(int(done.get("code") or 0)):
             csid = str(m.get("csid") or sid)            # turn takes this estimate off (turn_cost)
             tc = {"csid": csid, "total": store.thread_prev_cost(m, csid)}
             tc["estimated"] = round(store.thread_estimated(m, csid) + usd, 6)

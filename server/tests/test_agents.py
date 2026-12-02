@@ -222,6 +222,7 @@ def test_the_end_of_a_turn_keeps_the_hold_of_the_next_queued_turn(client, topic,
 
 
 def test_an_agent_turn_has_one_system_note_with_the_owner_note_and_the_subagents_rule(client, topic):
+    from maxxing.engines import claude_code
     from maxxing.sessions import spawn
     _on(client)
     _create(client)
@@ -230,7 +231,7 @@ def test_an_agent_turn_has_one_system_note_with_the_owner_note_and_the_subagents
     argv = _calls()[-1]["argv"]
     assert argv.count("--append-system-prompt") == 1        # Claude Code keeps only the last of several
     note = argv[argv.index("--append-system-prompt") + 1]
-    assert spawn.FOREGROUND_AGENTS in note and agents.OWNER_NOTE in note
+    assert claude_code.FOREGROUND_AGENTS in note and agents.OWNER_NOTE in note
 
 
 def test_a_failed_turn_never_reports_the_answer_of_the_turn_before(client, topic):
@@ -569,7 +570,7 @@ def test_feed_events_while_agents_is_off_are_skipped(client, topic, monkeypatch)
 def test_webhook_trigger_makes_a_feed_hook(client, topic):
     _on(client)
     _create(client)
-    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "prompt": "New lead"})
+    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True, "prompt": "New lead"})
     assert r.status_code == 200, r.text
     hook, a = r.json()["hook"], r.json()["agent"]
     assert hook["name"] == "blog-writer" and "/api/hooks/" in hook["url"]
@@ -708,7 +709,7 @@ def test_webhook_details_trigger_test_and_stats(client, topic):
     _on(client)
     _create(client)
     client.patch("/api/agents/acme/blog/writer", json={"enabled": False})     # the test event must not start a turn
-    hook = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic"}).json()["hook"]
+    hook = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True}).json()["hook"]
     a = client.get("/api/agents/acme/blog/writer").json()
     assert a["webhooks"] == [{"id": hook["id"], "name": "blog-writer", "kind": "generic", "url": hook["url"],
                               "has_secret": False}]
@@ -745,7 +746,7 @@ def test_feed_post_from_an_agent_turn_cannot_start_itself(client, topic, monkeyp
     assert cli.main(["feed", "post", "fine", "--source", "blog-report"]) == 0
     from maxxing import feed, feedhooks
     assert feed.list_events("blog-report", False, None, 1)["events"][0]["hops"] == 1
-    feedhooks.create("stripe-b", "generic")
+    feedhooks.create("stripe-b", "generic", unsigned=True)
     for src in ("stripe-b", "security", "agents", "mail", "infra"):   # a webhook's, built-in or product source
         assert cli.main(["feed", "post", "Payment succeeded", "--source", src]) == 2
         assert "only its own deliveries" in capsys.readouterr().err
@@ -889,7 +890,7 @@ def test_an_unreadable_agent_json_switches_the_agent_off_and_is_never_saved_over
     assert agents.fire(A, trigger="manual", prompt="NOTOOL hi") == {"started": False, "reason": "disabled"}
     r = client.patch("/api/agents/acme/blog/writer", json={"display_name": "W2"})
     assert r.status_code == 409 and "cannot be read" in r.text
-    assert client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic"}).status_code == 409
+    assert client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True}).status_code == 409
     assert f.read_text() == bad                                # the owner's settings are still there to fix
     agents.check_alerts()
     ev = feed.find(agents._ref(A, "broken"))
@@ -905,7 +906,7 @@ def test_a_deleted_webhook_trigger_never_fires_and_making_it_again_reuses_the_tr
     _on(client)
     _create(client)
     client.patch("/api/agents/acme/blog/writer", json={"limits": {"debounce_s": 0}})
-    hook = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic"}).json()["hook"]
+    hook = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True}).json()["hook"]
     fired: list = []
     monkeypatch.setattr(agents, "fire", lambda path, **k: fired.append((path, k)) or {"started": True})
     agents.scan_feed()
@@ -918,7 +919,7 @@ def test_a_deleted_webhook_trigger_never_fires_and_making_it_again_reuses_the_tr
     assert agents.scan_feed() == 0 and agents.flush_due() == 0 and fired == []
     assert agents.check_alerts() == 1
     tid = agents.load(A)["triggers"][0]["id"]
-    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic"})
+    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True})
     assert r.status_code == 200, r.text
     ts = r.json()["agent"]["triggers"]
     assert len(ts) == 1 and ts[0]["id"] == tid and ts[0]["hook_id"] == r.json()["hook"]["id"]
@@ -934,7 +935,7 @@ def test_a_webhook_past_the_trigger_limit_is_refused_before_its_hook_is_made(cli
     _create(client)
     ts = [{"kind": "feed", "source": f"s{i}"} for i in range(agents.MAX_TRIGGERS)]
     assert client.patch("/api/agents/acme/blog/writer", json={"triggers": ts}).status_code == 200
-    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic"})
+    r = client.post("/api/agents/acme/blog/writer/webhook", json={"kind": "generic", "unsigned": True})
     assert r.status_code == 409 and "At most" in r.text
     assert feedhooks.list_hooks() == [] and len(agents.load(A)["triggers"]) == agents.MAX_TRIGGERS
 
@@ -948,7 +949,7 @@ def test_webhook_names_of_long_agents_stay_unique(client, topic):
         assert client.post("/api/agents", json={"topic_path": tp, "name": n}).status_code == 200
     names = []
     for n in ("refund-handler-2026", "refund-handler-2026", "refund-handler-2027"):
-        r = client.post(f"/api/agents/acme/customer-support-france/{n}/webhook", json={"kind": "generic"})
+        r = client.post(f"/api/agents/acme/customer-support-france/{n}/webhook", json={"kind": "generic", "unsigned": True})
         assert r.status_code == 200, r.text
         names.append(r.json()["hook"]["name"])
     assert len(set(names)) == 3 and all(len(x) <= 40 for x in names)
@@ -1214,6 +1215,35 @@ def test_an_imported_name_loses_invisible_and_control_characters():
     assert agents.clean({"name": evil})["name"] == "Paygnp.exe bot"
     assert agents.clean({"name": "Team \U0001f469\u200d\U0001f4bb"})["name"] == "Team \U0001f469\u200d\U0001f4bb"   # ZWJ emoji kept
     assert agent_rooms._line("Room\u2066\x1b[31m", 60) == "Room[31m"
+
+
+def test_a_failed_run_is_marked_as_read_only_on_purpose(client, topic):
+    from maxxing import agents
+    _on(client)
+    _create(client)
+    agents.post(A, "result", "It broke.", ok=False)
+    url = "/api/agents/acme/blog/writer"
+    assert client.get(url).json()["failed_seen"] is False
+    client.post(url + "/seen")                                  # opening it: read, still shown as failed
+    a = client.get(url).json()
+    assert a["thread_unread"] == 0 and a["failed_seen"] is False
+    client.post(url + "/seen", json={"errors": True})           # its menu / Mark all as read
+    assert client.get(url).json()["failed_seen"] is True
+    agents.post(A, "result", "Broke again.", ok=False)          # a newer failure shows again
+    assert client.get(url).json()["failed_seen"] is False
+
+
+def test_a_failure_marked_as_read_before_its_alert_opens_none(client, topic):
+    from maxxing import agents
+    _on(client)
+    _create(client)
+    msg = agents.post(A, "result", "It broke.", ok=False)       # on_turn_end: the result first...
+    agents.mark_seen(A, errors=True)                            # ...read while the agents after it run...
+    agents._turn_alert(A, {"id": "s1"}, False, "It broke.", msg["at"])   # ...then the alert
+    assert agents.status(A)["failed_seen"] is True and agents._alert_count(A) == 0
+    msg = agents.post(A, "result", "Broke again.", ok=False)    # a newer failure, not read: its alert opens
+    agents._turn_alert(A, {"id": "s2"}, False, "Broke again.", msg["at"])
+    assert agents._alert_count(A) == 1
 
 
 def test_concurrent_creations_never_pass_the_per_topic_cap(client, topic, monkeypatch):

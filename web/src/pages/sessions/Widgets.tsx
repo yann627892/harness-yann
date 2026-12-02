@@ -2,10 +2,15 @@
 import { Check, ChevronDown, Cpu } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
-import { useClaudeStatus } from '@/lib/queries'
+import { useActiveEngine, useChatModels, useClaudeStatus } from '@/lib/queries'
 import { Badge, confirm, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, StatusDot, Tooltip } from '@/components/ui'
-import { EFFORTS, type Effort, type ClaudeModel, type ClaudeProvider, type Session } from '@/lib/types'
-import { contextWindow, fmtTokens, modelLabel } from './util'
+import { EFFORTS, type Effort, type ClaudeProvider, type Session } from '@/lib/types'
+import { windowOf, fmtTokens, modelLabel } from './util'
+
+/** `openrouter/z-ai/glm-4.6` -> `glm-4.6`; a Claude id stays (modelLabel names it). */
+function shortModel(id: string): string {
+  return id.includes('/') ? id.split('/').pop() || id : id
+}
 
 /** Family aliases follow resolved versions; pinned model ids still compare exactly. */
 function matchesModel(real: string, chosen: string): boolean {
@@ -68,7 +73,6 @@ export function ModelPicker({
   real?: string | null
   /** Context of the last turn: a switch above SWITCH_WARN_TOKENS asks first. */
   contextTokens?: number | null
-  /** provider: the credential the chosen model's turns run on; "" (the default row) follows the default provider. */
   onChange: (model: string, provider?: '' | ClaudeProvider) => void
   disabled?: boolean
   compact?: boolean
@@ -79,40 +83,23 @@ export function ModelPicker({
   defaultModel?: string
 }) {
   const t = useT()
-  const { data } = useClaudeStatus()
-  const models = data?.models || []
-  const dual = new Set(models.map((m) => m.provider)).size > 1      // more than one credential connected
-  const gwName = (p?: ClaudeProvider | null): string | undefined => {
-    if (!p || p === 'anthropic') return undefined
-    const id = p.startsWith('gateway:') ? p.slice('gateway:'.length) : ''
-    const all = data?.gateways || []
-    const gw = id ? all.find((g) => g.id === id) : all.find((g) => g.default) || data?.gateway
-    return gw?.name
-  }
-  const sameProvider = (a?: ClaudeProvider | null, b?: ClaudeProvider | null) =>
-    !a || !b || a === b ||
-    (a === 'gateway' && b.startsWith('gateway:')) || (b === 'gateway' && a.startsWith('gateway:'))
-  const def = defaultModel || data?.default_model || ''
+  // the active engine's list (one engine for all Harness): its own models, then the favourites of Settings -> Engine
+  const { data } = useChatModels()
+  const { caps } = useActiveEngine()
+  const all = data?.models || []
+  // the gateway ids of the fork arrive with `provider: "gateway:<id>"`; ChatModel keeps them as plain strings
+  const models = all.map((m) => ({ ...m, provider: (m.provider || undefined) as ClaudeProvider | undefined, label: m.label || shortModel(m.id) }))
+  const def = defaultModel || data?.default || ''
   const next = chosen || def
   const shown = real || next
   const differs = !!real && !!next && !matchesModel(real, next)
   const label = shown ? modelLabel(shown, models) : t('sessions.model.default')
-  // Which credential the model on screen runs on: the stored choice, else the model's own tag, else the default.
-  const sideOf = (id?: string | null, p?: ClaudeProvider | null) =>
-    p || (id ? models.find((m) => m.id === id)?.provider : undefined) || data?.default_provider
-  const side = differs ? sideOf(real) : sideOf(shown, chosenProvider)
-  const gw = gwName(side)
-  const sideTag = (p?: ClaudeProvider | null) => {
-    const s = p || data?.default_provider
-    return s === 'anthropic' ? t('sessions.model.viaAnthropic') : gwName(s) || t('sessions.model.viaGateway')
-  }
-  const tip = `${
-    differs
-      ? t('sessions.model.differs', { real: modelLabel(real, models), next: modelLabel(next, models) })
-      : real
-        ? t('sessions.model.answered', { model: modelLabel(real, models) })
-        : t('sessions.model.next', { model: next ? modelLabel(next, models) : t('sessions.model.default') })
-  }${gw ? ` · ${gw}` : ''}${effort ? ` · ${t(`effort.long.${effort}`)}` : ''}`
+  const canEffort = !!onEffort && !!caps?.effort.length
+  const tip = differs
+    ? t('sessions.model.differs', { real: modelLabel(real, models), next: modelLabel(next, models) })
+    : real
+      ? t('sessions.model.answered', { model: modelLabel(real, models) })
+      : t('sessions.model.next', { model: next ? modelLabel(next, models) : t('sessions.model.default') })
   const pick = async (model: string, provider?: '' | ClaudeProvider) => {
     const target = model || def
     const ctx = contextTokens ?? 0
@@ -126,10 +113,28 @@ export function ModelPicker({
     }
     onChange(model, provider)
   }
-  const isChosen = (m: ClaudeModel) => chosen === m.id && (!dual || sameProvider(chosenProvider, m.provider))
-  const options = models.some((m) => m.id === chosen) || !chosen
-    ? models
-    : [...models, { id: chosen, label: modelLabel(chosen), provider: chosenProvider ?? undefined }]
+  const known = models.some((m) => m.id === chosen) || !chosen
+  const own = known ? models.filter((m) => m.base) : [...models.filter((m) => m.base), { id: chosen, label: shortModel(chosen), provider: undefined, base: true, missing: '', free: false }]
+  const favs = models.filter((m) => !m.base)
+  const item = (m: (typeof models)[number]) => (
+    <DropdownMenuItem key={m.id} disabled={!!m.missing} onSelect={() => void pick(m.id, (m.provider || undefined) as '' | ClaudeProvider | undefined)}>
+      <span className="flex size-4 items-center justify-center">{chosen === m.id && (!chosenProvider || !m.provider || chosenProvider === m.provider) && <Check className="!text-foreground" />}</span>
+      <span className="min-w-0 flex-1 truncate" title={m.id}>{m.label || modelLabel(m.id)}</span>
+      {real === m.id && <span className="text-[10px] text-muted-foreground">{t('sessions.model.lastUsed')}</span>}
+      {m.free && <span className="text-[10px] text-success">free</span>}
+      {m.provider && m.provider !== 'anthropic' && (
+        <span className="shrink-0 text-[10px] text-muted-foreground" title={m.provider}>
+          {m.provider.startsWith('gateway:') ? 'gateway' : m.provider}
+        </span>
+      )}
+      {/* a favourite whose provider has no key: greyed, the reason written (no tooltip on a touch screen) */}
+      {m.missing ? (
+        <span className="shrink-0 text-[10px] text-warning">{t('engoff.noKey', { provider: m.provider || '?' })}</span>
+      ) : (
+        m.provider && <span className="shrink-0 text-[10px] text-muted-foreground">{m.provider}</span>
+      )}
+    </DropdownMenuItem>
+  )
   return (
     <DropdownMenu>
       <Tooltip content={tip}>
@@ -143,14 +148,9 @@ export function ModelPicker({
             )}
           >
             <Cpu className="size-3.5 shrink-0" />
-            {/* narrow composer (the gauge's ring look): the icon only, the tooltip names the model and the gateway */}
-            <span className={cn('truncate @max-md:hidden', differs && '@max-sm:hidden')}>{label}</span>
-            {gw && (
-              <span className="shrink-0 rounded bg-muted px-1 text-[10px] font-normal whitespace-nowrap text-muted-foreground max-sm:hidden">
-                {gw}
-              </span>
-            )}
-            {onEffort && effort && <span className="shrink-0 text-[10px] text-muted-foreground/80 @max-md:hidden">· {t(`effort.${effort}`)}</span>}
+            {/* narrow composer (the gauge's ring look): the icon only, the tooltip and the menu name the model */}
+            <span className="truncate @max-md:hidden">{label}</span>
+            {canEffort && effort && <span className="shrink-0 text-[10px] text-muted-foreground/80 @max-md:hidden">· {t(`effort.${effort}`)}</span>}
             {differs && (
               <span className="shrink-0 rounded bg-warning/15 px-1 text-[10px] whitespace-nowrap text-warning">
                 → {modelLabel(next, models)}
@@ -160,28 +160,21 @@ export function ModelPicker({
           </button>
         </DropdownMenuTrigger>
       </Tooltip>
-      <DropdownMenuContent align="start" className="w-64">
+      <DropdownMenuContent align="start" className="w-72">
         <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+          {data?.label && <span className="block font-medium text-foreground" data-testid="model-engine">{data.label}</span>}
           {real ? t('sessions.model.answered', { model: modelLabel(real, models) }) : t('sessions.model.nextTurn')}
-          {gw && ` · ${gw}`}
         </DropdownMenuLabel>
-        {onEffort && <EffortRow effort={effort || ''} onEffort={onEffort} />}
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => void pick('', '')}>
           <span className="flex size-4 items-center justify-center">{!chosen && <Check className="!text-foreground" />}</span>
           <span className="flex-1">{t('sessions.model.default')}</span>
           {def && <span className="text-xs text-muted-foreground">{modelLabel(def, models)}</span>}
         </DropdownMenuItem>
-        {options.map((m) => (
-          <DropdownMenuItem key={`${m.id}|${m.provider ?? ''}`} onSelect={() => void pick(m.id, m.provider)}>
-            <span className="flex size-4 items-center justify-center">{isChosen(m) && <Check className="!text-foreground" />}</span>
-            <span className="flex-1">{m.label || modelLabel(m.id)}</span>
-            {(m.provider && m.provider !== 'anthropic' ? true : dual) && (
-              <span className="text-[10px] text-muted-foreground">{sideTag(m.provider)}</span>
-            )}
-            {real === m.id && <span className="text-[10px] text-muted-foreground">{t('sessions.model.lastUsed')}</span>}
-          </DropdownMenuItem>
-        ))}
+        {own.map(item)}
+        {favs.length > 0 && <DropdownMenuSeparator />}
+        {favs.map(item)}
+        {canEffort && <EffortRow effort={effort || ''} onEffort={onEffort!} />}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -198,7 +191,7 @@ export function CompactGauge({ tokens, window: reported, model, realModel, setti
   const { data: claude } = useClaudeStatus()
   if (!tokens) return null
   const windows = Object.fromEntries((claude?.models || []).map((m) => [m.id, m.context_window]))
-  const win = contextWindow(tokens, reported, { chosen: model || claude?.default_model || null, real: realModel, windows })
+  const win = windowOf(tokens, reported, { chosen: model || claude?.default_model || null, real: realModel, windows })
   const at = compactAt(setting ?? claude?.auto_compact_tokens, win) // `setting`: the session's own threshold (Jarvis)
   const max = at ?? win
   const pct = Math.round(Math.min(1, tokens / max) * 100)

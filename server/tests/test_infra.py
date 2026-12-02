@@ -391,6 +391,24 @@ def test_pg_create_undoes_the_database_when_it_cannot_be_recorded(org, monkeypat
     assert any('drop role if exists "shop"' in q for q in after)
     assert vault.get("DB_SHOP_URL") is None
 
+def test_pg_initdb_asks_for_a_password_over_tcp(monkeypatch):
+    """Arch's initdb trusts everyone by default, Fedora's postgresql-setup uses ident: both refuse or skip the
+    password of the vault URL (postgresql://name:pw@127.0.0.1). peer on the socket, scram-sha-256 over TCP."""
+    calls = []
+    monkeypatch.setattr(actions.os.path, "exists", lambda p: False)
+    monkeypatch.setattr(actions, "_run", lambda cmd, **k: calls.append((cmd, k.get("env") or {})) or (0, "", ""))
+    monkeypatch.setattr(actions.shutil, "which", lambda b: None)
+    monkeypatch.setattr(actions.pkg, "manager", lambda: "pacman")
+    actions.pg_initdb()                                                     # Arch
+    cmd, _ = calls[-1]
+    assert cmd[4] == "initdb" and "--auth-local=peer" in cmd and "--auth-host=scram-sha-256" in cmd
+    monkeypatch.setattr(actions.shutil, "which", lambda b: "/usr/bin/" + b)
+    actions.pg_initdb()                                                     # Fedora
+    cmd, env = calls[-1]
+    assert cmd == ["postgresql-setup", "--initdb"]
+    assert env.get("PGSETUP_INITDB_OPTIONS", "").split() == ["--auth-local=peer", "--auth-host=scram-sha-256"]
+
+
 def test_sqlite_declare_and_backup(org, monkeypatch, tmp_path):
     import sqlite3
     db = tmp_path / "app.db"
@@ -774,8 +792,9 @@ def test_infra_json_cannot_run_commands_through_ssh(org, tmp_path):
     assert cmd[cmd.index("--") + 1].startswith("-oProxyCommand")
     infra.probe_remote(evil[0], {})                               # ssh refuses the odd host name, runs nothing
     assert not flag.exists()
+    from maxxing.engines import claude_code
     from maxxing.sessions import spawn
-    assert f"Edit(/{config.workspace()}/infra.json)" in spawn.deny_rules({})
+    assert f"Edit(/{config.workspace()}/infra.json)" in claude_code.policy_settings(spawn.base_policy({}))["permissions"]["deny"]
 
 
 def test_path_sites_never_see_the_session(fake_caddy, tmp_path):
@@ -1440,7 +1459,8 @@ def test_declaring_a_sqlite_path_with_a_nul_byte_or_unknown_user_is_an_action_er
 def test_the_harness_ssh_key_is_a_protected_path(mx):
     """protect_secrets denies the key that opens the user's other servers, like ~/.ssh."""
     from maxxing.infra import connect
+    from maxxing.engines import claude_code
     from maxxing.sessions import spawn
     assert str(connect.key_path().parent) + "/**" in spawn.protected_paths()
-    rules = spawn.deny_rules({})
+    rules = claude_code.policy_settings(spawn.base_policy({}))["permissions"]["deny"]
     assert f"Read(/{connect.key_path().parent}/**)" in rules and f"Edit(/{connect.key_path().parent}/**)" in rules

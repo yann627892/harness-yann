@@ -70,7 +70,8 @@ The command and the QR code contain a **code** that works once, for 15 minutes. 
 click away.
 
 When a device uses a code, a **New device** card appears at the top of Settings -> Devices, with its name, its system
-and the address it came from. Claude cannot use it until you press **Accept**. If you do not recognise it, press
+and the address it came from (a name another device already has gets a number: "Android phone 2"). Claude cannot use it
+until you press **Accept**. If you do not recognise it, press
 **Refuse**: it is disconnected and forgets your server. A card that gets no answer goes away after 15 minutes.
 
 ## What Claude may do
@@ -113,7 +114,7 @@ device yourself, just tell Claude ("let me do it"): it hands it over with a card
 
 - Touch the picture to **take over**: a click or a tap, a long press, a drag (a swipe on a phone), the wheel, the keyboard
   on a computer, Back, Home and Recent apps on a phone. While you have the device, Claude waits.
-- **Hand back** gives it back to Claude, with a word if you want ("I signed in, carry on").
+- **Hand back** gives it back to Harness, with a word if you want ("I signed in, carry on").
 
 When Claude needs you, for a password, a code, a captcha or a choice, it asks: you get a notification (and a Telegram
 message if Telegram is on), and the session shows a card. Open the device, do the step, then press **Done, hand back**

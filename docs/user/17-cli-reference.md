@@ -73,15 +73,15 @@ lists the **workspace upgrade notes** of the versions installed (`<code>/docs/up
 instructions for Claude to adapt your workspace. The easiest path is the topic `system/harness` (`system/update` on older servers):
 say "update" and Claude checks, explains, updates after your yes, then applies these notes.
 
-**Signed versions (optional for now).** A published version can carry the signature of its publishers. With
-`"update_verify_signature": "stable"` in `/var/lib/claude-maxxing/config.json`, a server that follows the published
+**Signed versions.** Every published version carries the signature of one of its publishers. By default
+(`"update_verify_signature": "stable"` in `/var/lib/claude-maxxing/config.json`), a server that follows the published
 versions (branch `stable`) installs a new version only when its tag is signed by one of the keys shipped with the
 version already installed (`server/maxxing/release-signers`), checked before anything changes. Otherwise the update
 stops (exit code `1`, a warning in the notifications feed and on Telegram) and the current version keeps running.
 `true` asks for a signature on every branch (also `beta` and `main`, whose commits are not signed: add your own
 keys with `gpg --import` or `gpg.ssh.allowedSignersFile`). In the mode `"stable"`, a server without `ssh-keygen` or
-with a git older than 2.34 cannot check: it says so and updates. Off by default until every published version is
-signed; `maxxing doctor` and Settings -> Security tell whether the check is on.
+with a git older than 2.34 cannot check: it says so and updates. `false` turns the check off;
+`maxxing doctor` and Settings -> Security tell whether the check is on.
 
 ## maxxing license
 
@@ -241,7 +241,7 @@ OAuth sign-ins (state "To connect") are done in Settings -> MCP -> **Connect**. 
 | `maxxing agents set AGENT FIELD=VALUE... [--json FIELDS]` | change its settings (JSON values: `approvals=true`, `domains='["example.com"]'`, `limits.usd_per_day=3`, `model=sonnet`); `--json`: the fields as one JSON object. From the agent's own runs, what makes it less safe waits for your OK (see [Agents](30-agents.md)) |
 | `maxxing agents cron AGENT --schedule CRON [--prompt T] [--name N] [--json]` | add a schedule (a Claude job in the agent folder) |
 | `maxxing agents cron AGENT --job ID [--schedule CRON] [--prompt T] [--name N] [--on \| --off] [--remove]` | change one of its schedules (its id: `agents show`), switch it on or off, or remove it |
-| `maxxing agents webhook AGENT [--kind generic\|stripe\|shopify\|github] [--prompt T] [--levels L] [--match W] [--json]` | add a webhook and print its URL |
+| `maxxing agents webhook AGENT [--kind generic\|stripe\|shopify\|github] [--prompt T] [--levels L] [--match W] [--unsigned] [--json]` | add a webhook and print its URL (a generic one: also its signing secret, once; `--unsigned` for a service that cannot sign) |
 | `maxxing agents watch AGENT --source S [--levels L] [--match W] [--prompt T] [--json]` | start it on new feed events of a source |
 | `maxxing agents after AGENT OTHER [--on ok\|error\|any] [--match W] [--prompt T] [--json]` | start AGENT on the result of each automatic run of OTHER |
 | `maxxing agents export AGENT [-o FILE]` | the agent as a Claude Code agent file (`.claude/agents/<name>.md`) |
@@ -291,7 +291,7 @@ one action). Harness creates them from a session; the definition is JSON (see th
 |---|---|
 | `maxxing webhooks list [--json]` | every webhook and event: id, on/off, sentence, last call (`[needs its signing secret]` when a Stripe / Shopify / GitHub one has none) |
 | `maxxing webhooks show ID [--json] [--sign-secret]` | one of them, with its URL; `--sign-secret` prints the key that signs its calls (`X-Harness-Signature`) |
-| `maxxing webhooks add [--spec JSON]` | create one from its JSON definition (`--spec`, or JSON on stdin); prints its id and URL |
+| `maxxing webhooks add [--spec JSON]` | create one from its JSON definition (`--spec`, or JSON on stdin); prints its id and URL (a new generic webhook: also its signing secret, once; `"unsigned": true` in its trigger for a caller that cannot sign) |
 | `maxxing webhooks edit ID [--spec JSON]` | change it: the top-level keys given (`name`, `description`, `trigger`, `action`, `queue`, `report`, `enabled`) are replaced |
 | `maxxing webhooks describe ID "SENTENCE"` | the sentence shown on the page |
 | `maxxing webhooks on ID` / `off ID` / `remove ID` | switch on / off, delete (its calls and data too) |
@@ -362,6 +362,35 @@ See [Harness Browser](33-browser.md).
 
 `ID` = the device's id (`dev_…`) or its name. An agent also needs the device in its own settings. See [Devices](34-devices.md).
 
+## Local models
+
+| Command | Purpose |
+|---|---|
+| `maxxing local-models enable` / `disable` | switch the feature on or off (as Settings -> Features) |
+| `maxxing local-models status [--json]` | every model found with what it does (text, image, embeddings, voice), the servers, the address and the keys |
+| `maxxing local-models url` | the address for OpenAI / Anthropic clients, and the one for this server |
+| `maxxing local-models key` | the default API key (also `$LOCAL_MODELS_API_KEY`) |
+| `maxxing local-models key new NAME` / `key revoke ID` | another key (shown once) / stop a key |
+| `maxxing local-models server add URL` / `server rm URL` | serve an OpenAI-compatible engine the scan does not find (another port or machine) |
+
+See [Local models](52-local-models.md).
+
+## Engines
+
+| Command | Purpose |
+|---|---|
+| `maxxing engines list [--json]` | the active engine, and what each engine can do and is missing (not installed, no key, not signed in) |
+| `maxxing engines use ENGINE` | switch the whole of Harness to an engine (as **Switch all of Harness to …** in Settings -> Engine); refused with the reason when something is missing |
+| `maxxing engines install ENGINE` | install the pinned version of an engine |
+| `maxxing engines model ENGINE MODEL [--small]` | an engine's default model; `--small`: its small model (titles, summaries) |
+| `maxxing engines favorite ENGINE MODEL [--remove]` | a model offered in the chat's model menu |
+| `maxxing engines provider PROVIDER KEY` | the entry of Settings -> Keys used for a key provider (`maxxing engines provider openrouter OPENROUTER_API_KEY`) |
+| `maxxing engines accounts [ENGINE] [--json]` / `accounts use ENGINE ID` | the subscription accounts of an engine (never a credential) / make one the active account |
+| `maxxing engines test ENGINE [--only WORD] [--json]` | run the conformance scenarios against an engine of your own (its folder, or its id in `<workspace>/engines`) |
+
+`ENGINE` = `claude-code`, `codex`, `opencode`, `kimi`, `deepseek-harness`, `qwen`, `copilot`, `vibe`, `grok` or
+`antigravity`. See [Engines](40-engines.md) and [Several accounts per engine](44-engine-accounts.md).
+
 ## Memory and sessions
 
 | Command | Purpose |
@@ -417,6 +446,9 @@ See [Jarvis](36-jarvis.md).
 | `maxxing voice status [--json]` | voice messages: engine, model, readiness |
 | `maxxing voice set [--engine] [--model] [--language]` | change the voice settings |
 | `maxxing voice download [model]` | download a local speech model |
+| `maxxing voice install [model]` | local dictation: install faster-whisper if needed, then download the model |
+| `maxxing voice remove <model>` | delete a downloaded speech model |
+| `maxxing voice tts-install [voice…]` | reading aloud: install Piper if needed, then the voices (default: French and English) |
 | `maxxing voice transcribe <file>` | transcribe an audio file with the configured engine |
 
 ## Installer

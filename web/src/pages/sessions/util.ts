@@ -8,7 +8,9 @@ import {
   FileText,
   FolderSearch,
   Globe,
+  ListChecks,
   ListTodo,
+  MessageCircleQuestion,
   type LucideIcon,
   Plug,
   Search,
@@ -16,7 +18,8 @@ import {
   SquareTerminal,
   Wrench,
 } from 'lucide-react'
-import type { Agent, ClaudeModel, Session, Topic, WorkspaceTree } from '@/lib/types'
+import type { Agent, ClaudeModel, Session, ToolKind, Topic, WorkspaceTree } from '@/lib/types'
+import { legacyKind } from '@/engines'
 import { AGENT_PATH_RE, agentRunRoute } from '@/lib/queries/agents'
 
 /** Fallback context window when the server does not know it yet (no turn reported it). */
@@ -29,7 +32,7 @@ const CONTEXT_MAX = 200_000
  * 3. the window known for the last turn's model;
  * 4. a fallback: 200k, or 1M once the tokens already exceed 200k.
  */
-export function contextWindow(
+export function windowOf(
   tokens: number,
   reported: number | null | undefined,
   opts: { chosen?: string | null; real?: string | null; windows?: Record<string, number | null | undefined> } = {},
@@ -52,21 +55,38 @@ export function modelLabel(id: string | null | undefined, models?: ClaudeModel[]
   return id
 }
 
-export function toolIcon(name: string): LucideIcon {
-  if (name === 'Bash' || name === 'BashOutput' || name === 'KillShell') return SquareTerminal
-  if (name === 'Read' || name === 'NotebookRead') return FileText
-  if (name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit') return FilePen
-  if (name === 'Write') return FilePlus2
-  if (name === 'Grep') return Search
-  if (name === 'Glob' || name === 'LS') return FolderSearch
-  if (name === 'WebFetch' || name === 'WebSearch') return Globe
-  if (name === 'Task' || name === 'Agent') return Bot
-  if (name === 'TodoWrite') return ListTodo
-  if (name === 'Skill') return Sparkles
-  if (name.startsWith('mcp__')) return Plug
-  if (/code|notebook/i.test(name)) return FileCode2
+/** The kind of a tool call, 'other' when the event has none. */
+export const kindOf = (use: { kind?: ToolKind }): ToolKind => use.kind ?? 'other'
+
+/** The icon of a tool: by its kind (the name only tells a search from a listing, or says more for an unknown tool). */
+export function toolIcon(name: string, kind: ToolKind = legacyKind(name)): LucideIcon {
+  switch (kind) {
+    case 'shell': return SquareTerminal
+    case 'read': return FileText
+    case 'edit': return FilePen
+    case 'write': return FilePlus2
+    case 'search': return /^(glob|ls|list|find)$/i.test(name) ? FolderSearch : Search
+    case 'fetch':
+    case 'web_search': return Globe
+    case 'subagent': return Bot
+    case 'todo': return ListTodo
+    case 'skill': return Sparkles
+    case 'mcp': return Plug
+    case 'plan': return ListChecks
+    case 'ask_user': return MessageCircleQuestion
+    case 'other': return /code|notebook/i.test(name) ? FileCode2 : Wrench
+  }
   return Wrench
 }
+
+/** The tool part of an MCP tool's name: `mcp__acme__list`, `acme__list`, `acme_list` or `acme.list` -> `list`. */
+export function mcpToolName(name: string, server?: string): string {
+  if (server) for (const p of [`mcp__${server}__`, `${server}__`, `${server}_`, `${server}.`]) if (name.startsWith(p) && name.length > p.length) return name.slice(p.length)
+  return name.startsWith('mcp__') ? name.split('__').slice(2).join('__') || name : name
+}
+
+/** The label of a tool: the engine's own name, an MCP tool without its server. */
+export const toolName = (name: string, kind: ToolKind, server?: string): string => (kind === 'mcp' ? mcpToolName(name, server) : name)
 
 /** An agent path (projects/<p>/topics/<t>/agents/<a>) -> [project, topic, agent], else null. */
 export function parseAgentPath(path: string | null | undefined): [string, string, string] | null {
@@ -257,28 +277,55 @@ export const fileQuote = (path: string) => FILE_QUOTE + path
 export const quotedFile = (q: string): string | null => (q.startsWith(FILE_QUOTE) && !q.includes('\n') && q.slice(FILE_QUOTE.length).startsWith('/') ? q.slice(FILE_QUOTE.length).trim() : null)
 
 /** Quotes → Markdown blockquotes (`> ` on every line, blank lines kept as `>`), one block per quote. */
-export function quotesMarkdown(quotes: string[]): string {
-  return quotes.map((q) => q.split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n')).join('\n\n')
+/** Quote notes: what the user wrote about one quote, sent on its own paragraph right under it, after NOTE_MARK. */
+export type QuoteNotes = Record<string, string>
+export const NOTE_MARK = '↳ '
+/** The note of a quote, '' when none: own keys only (a quote "constructor" must not read Object.prototype). */
+export const noteOf = (notes: QuoteNotes, q: string): string => (Object.hasOwn(notes, q) && typeof notes[q] === 'string' ? notes[q] : '')
+
+export function quotesMarkdown(quotes: string[], notes: QuoteNotes = {}): string {
+  return quotes
+    .map((q) => {
+      const block = q.split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n')
+      const note = noteOf(notes, q).trim()
+      // each line of the note after the mark (an empty line would end it)
+      const lines = note.split('\n').map((l) => l.trim()).filter(Boolean)
+      return note ? `${block}\n\n${lines.map((l) => NOTE_MARK + l).join('\n')}` : block
+    })
+    .join('\n\n')
 }
 
-/** Leading blockquotes of a user message (as sent by the composer) → quote texts + the rest of the message. */
-export function splitQuotes(text: string): { quotes: string[]; rest: string } {
-  if (!text.startsWith('>')) return { quotes: [], rest: text }
+/** The user's own text after quotes, as sent: one that starts with the note mark would be read back as the note of the
+ *  last quote (splitQuotes), so it starts with an invisible zero-width space instead. */
+export const ownText = (body: string): string => (body.startsWith(NOTE_MARK.trim()) ? `\u200b${body}` : body)
+
+/** Leading blockquotes of a user message (as sent by the composer) → quote texts, the note under each one (a paragraph
+ *  starting with NOTE_MARK right after it) + the rest of the message. */
+export function splitQuotes(text: string): { quotes: string[]; notes: QuoteNotes; rest: string } {
+  const notes: QuoteNotes = Object.create(null) // a quote "__proto__" is a key like any other, not the prototype
+  if (!text.startsWith('>')) return { quotes: [], notes, rest: text }
   const lines = text.split('\n')
   const quotes: string[] = []
   let cur: string[] | null = null
   let i = 0
+  let inNote = false // the line before was a line of the note of the last quote
   for (; i < lines.length; i++) {
     const l = lines[i]
+    const last = quotes[quotes.length - 1]
+    const isNote: boolean = !cur && quotes.length > 0 && l.startsWith(NOTE_MARK.trim()) && (inNote || !Object.hasOwn(notes, last))
+    inNote = isNote
     if (l.startsWith('>')) (cur ??= []).push(l.replace(/^> ?/, ''))
-    else if (l.trim()) break
+    else if (isNote) {
+      const n = l.slice(NOTE_MARK.trim().length).trim()
+      notes[last] = Object.hasOwn(notes, last) ? `${notes[last]}\n${n}` : n
+    } else if (l.trim()) break
     else if (cur) {
       quotes.push(cur.join('\n').trim())
       cur = null
     }
   }
   if (cur) quotes.push(cur.join('\n').trim())
-  return { quotes: quotes.filter(Boolean), rest: lines.slice(i).join('\n').trim() }
+  return { quotes: quotes.filter(Boolean), notes, rest: lines.slice(i).join('\n').trim() }
 }
 
 /* ---------------------------------------------------------------- Line diff (LCS) */

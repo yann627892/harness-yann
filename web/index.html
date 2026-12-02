@@ -241,18 +241,18 @@
             ox = z ? z.left + z.width / 2 : 0, oy = z ? z.top + z.height / 2 : 0, els = d.querySelectorAll('.mx-boot-item,.mx-card-in,[data-boot-rv],.mx-rise,.mx-unfold,.mx-fade'), bd = [],
             M, F, i;
           cells.forEach(function (c) { left = Math.max(left, c.t - now()); });
-          M = rm ? 0 : Math.max(left + LAND - 200, 0); F = rm ? 0 : M + 60;
+          M = rm ? 0 : Math.max(left + LAND - 200, 0); F = rm ? 0 : M + 420; // the flight waits for the whole logo
           for (i = 0; i < els.length; i++) {
             var b = els[i].getBoundingClientRect();
             // top to bottom (a row, then the one below it, sidebar and page alike), left to right only a little
             bd.push(b.top > innerHeight ? 240 : Math.min(240, Math.round(20 + Math.max(b.top - oy, 0) / 4 + Math.max(b.left - ox, 0) / 40)));
           }
-          // The glow and the sweep fade, the pixels merge, the face appears.
+          // The glow and the sweep fade, the pixels merge, the face and the mouth appear: all done (M + 410) before the flight (F).
           anim(hw, [{ opacity: 1 }, { opacity: 0 }], { duration: Math.max(M + 100, 250) });
           anim(sw, [{ opacity: 1 }, { opacity: 0 }], { duration: 200, delay: Math.max(M - 200, 0) });
           anim(sol, [{ opacity: 0 }, { opacity: 1 }], { duration: rm ? 1 : 180, delay: M + 40 });
           anim(fx, [{ opacity: 0, transform: 'scale(.9)' }, { opacity: 1, transform: 'none' }], { duration: rm ? 1 : 260, delay: M + 60, easing: ease });
-          var wipe = { duration: rm ? 1 : 460, delay: M + 90, easing: 'cubic-bezier(.3,0,.2,1)' };
+          var wipe = { duration: rm ? 1 : 320, delay: M + 90, easing: 'cubic-bezier(.3,0,.2,1)' };
           anim(mw, [{ transform: 'translateX(-100%)' }, { transform: 'none' }], wipe);
           anim(mw.firstChild, [{ transform: 'translateX(100%)' }, { transform: 'none' }], wipe);
           // The interface opens around the logo once the flight starts: every block waits for it plus its distance.

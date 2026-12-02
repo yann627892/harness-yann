@@ -13,7 +13,7 @@ Branches: `stable` and `gateway-providers` are the same commit (the server updat
 
 | Feature | Entry points | Code |
 |---|---|---|
-| Several LLM gateways at once (OpenCode Zen, OpenCode Go, OpenRouter, custom) beside a token or an API key; each session picks its credential with its model | Settings -> Claude -> Gateway; model picker tags; `provider` on sessions; `POST /api/claude/auth` | `server/maxxing/gateway.py`, `api/claude.py`, `claude_auth.py`, `sessions/spawn.py` (`claude_env`), `sessions/runner.py`, `sessions/service.py` (`_check_provider`, `public`), `web/src/features/claude/ClaudeConnect.tsx`, `web/src/pages/sessions/Widgets.tsx` |
+| Several LLM gateways at once (OpenCode Zen, OpenCode Go, OpenRouter, custom) beside a token or an API key; each session picks its credential with its model | Settings -> Engine -> Claude Code; model picker tags; `provider` on sessions; `POST /api/claude/auth` | `server/maxxing/gateway.py`, `api/claude.py`, `claude_auth.py`, `sessions/spawn.py` (`auth_env`, `_drop_env_gateway`), `engines/claude_code.py` (`claude_env`, `credentials_env`, `_env`), `sessions/runner.py`, `sessions/service.py` (`_check_provider`, `public`), `web/src/features/claude/ClaudeConnect.tsx`, `web/src/pages/sessions/Widgets.tsx` |
 | Follow-up suggestions above the composer (small model, one call per idle turn, cache + per-session lock) | `GET /api/sessions/{id}/suggestions`; Settings -> Claude -> Follow-up suggestions (`config.suggestions`, default `true`) | `server/maxxing/sessions/suggest.py`, `api/sessions.py`, `web/src/pages/sessions/Composer.tsx`, `Column.tsx` |
 | Run a command on a server from the Infra page | `POST /api/infra/exec`; **Run a command** | `server/maxxing/api/infra.py`, `web/src/features/infra/RunCommand.tsx`, `InfraPage.tsx` |
 | OVHcloud as an Infra source: domains with expiry/auto-renew and DNS zone records | Settings -> Keys -> OVHcloud (`OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY`, optional `OVH_ENDPOINT`); Infra page | `server/maxxing/infra/platforms.py` (`ovh`), `web/src/features/infra/{shared,places}.tsx` |
@@ -26,8 +26,9 @@ connection — that migration must keep working.
 
 ## Invariants a merge can break silently
 
-- **`provider` travels with the session**: accepted by create/patch, returned by `public()`, carried into
-  `runner.argv` / `spawn.claude_env`. `"gateway"` (no id) is the historical alias for the default gateway.
+- **`provider` travels with the session**: accepted by create/patch, returned by `public()`, carried into the
+  turn's `env` as `MAXXING_PROVIDER` and read by `engines/claude_code.py` (`claude_env`, `_env`). `"gateway"` (no
+  id) is the historical alias for the default gateway; a gateway turn reads the model id as the gateway's own.
 - **Gateway turns get `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` + the `ANTHROPIC_DEFAULT_*_MODEL` pins;
   Anthropic turns must never see them** (`spawn._drop_env_gateway`). `ANTHROPIC_BASE_URL` and
   `ANTHROPIC_AUTH_TOKEN` are reserved names in `spawn`'s env allow-list.

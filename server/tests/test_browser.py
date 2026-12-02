@@ -514,28 +514,31 @@ def test_the_tools_offered_never_name_a_server_file():
 
 
 def test_a_turn_gets_the_browser_only_when_it_is_on(client, topic, mx):
+    from maxxing.engines import claude_code
     from maxxing.sessions import runner
     _agent(client)
-    agent: dict = {"args": ["--allowedTools", "Read"]}
-    assert runner.browser_args("sess01", A, agent) == []
+    agent: dict = {}
+    free = ["Read"]
+    assert runner.browser_config("sess01", A, agent, free) == ""
     client.put("/api/settings", json={"browser_feature": True})
     client.put("/api/browser/owner", json={"path": A, "enabled": True})
-    args = runner.browser_args("sess01", A, agent)
-    assert args[0] == "--mcp-config" and agent["args"] == ["--allowedTools", "Read,mcp__maxxing-browser"]
-    spec = json.loads(Path(args[1]).read_text())["mcpServers"]["maxxing-browser"]
-    assert oct(Path(args[1]).stat().st_mode & 0o777) == "0o600"
+    f = runner.browser_config("sess01", A, agent, free)
+    assert f and claude_code._native_all(free) == ["Read", "mcp__maxxing-browser"]
+    spec = json.loads(Path(f).read_text())["mcpServers"]["maxxing-browser"]
+    assert oct(Path(f).stat().st_mode & 0o777) == "0o600"
     assert spec["env"]["MAXXING_BROWSER_OWNER"] == f"agent:{A}" and spec["env"]["MAXXING_BROWSER_URL"].endswith(
         "/api/browser/mcp/sess01")
     assert spec["env"]["MAXXING_BROWSER_PROFILE"] == "acme"            # its project's profile
-    forced = {"args": [], "approvals_forced": True}
-    assert "--allowedTools" not in runner.browser_args("sess02", A, forced)
-    assert runner.browser_args("sess03", T, {})[0] == "--mcp-config"   # its topic says nothing: on
+    forced = {"approvals_forced": True}
+    forced_free: list[str] = []
+    assert runner.browser_config("sess02", A, forced, forced_free) and forced_free == []
+    assert runner.browser_config("sess03", T, {}, [])                  # its topic says nothing: on
     client.put("/api/browser/owner", json={"path": T, "enabled": False})
-    assert runner.browser_args("sess04", T, {}) == []                    # turned off
+    assert runner.browser_config("sess04", T, {}, []) == ""              # turned off
     client.put("/api/browser/owner", json={"path": A, "inherit": ["enabled"]})
-    assert runner.browser_args("sess05", A, {}) == []                    # an agent that says nothing: off
+    assert runner.browser_config("sess05", A, {}, []) == ""              # an agent that says nothing: off
     runner.browser_done("sess01")
-    assert not Path(args[1]).exists()
+    assert not Path(f).exists()
 
 
 def test_a_session_turn_lists_the_browser_tools(client, topic, mx):
@@ -749,6 +752,42 @@ def test_adding_a_domain_from_the_live_view_keeps_the_stored_list(client, topic,
     assert client.post("/api/browser/owner/domains", json={"path": T, "host": "new.org"}).status_code == 400
 
 
+def test_two_domain_adds_at_once_keep_both(client, topic, mx):
+    """Add this domain clicked from the live view and from a notification at the same time: no add is lost."""
+    import threading
+    from maxxing import agents
+    from maxxing.browser import domains
+    _agent(client)
+    agents._save(A, {**agents.load(A), "sandbox": True, "domains": []})
+    hosts = [f"h{i}.example.net" for i in range(20)]
+    errors: list[BaseException] = []
+
+    def one(h: str) -> None:
+        try:
+            domains.add(A, h)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+    threads = [threading.Thread(target=one, args=(h,)) for h in hosts]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert sorted(agents.load(A)["domains"]) == sorted(hosts)
+
+
+def test_a_domain_past_the_cap_is_refused_not_dropped(client, topic, mx):
+    """At MAX_DOMAINS, one more add answers an error instead of 200 with the new site silently left out."""
+    from maxxing import agents
+    _agent(client)
+    full = [f"h{i}.example.net" for i in range(agents.MAX_DOMAINS)]
+    agents._save(A, {**agents.load(A), "sandbox": True, "domains": full})
+    r = client.post("/api/browser/owner/domains", json={"path": A, "host": "new.org"})
+    assert r.status_code == 400, r.text
+    assert agents.load(A)["domains"] == full
+    assert client.post("/api/browser/owner/domains", json={"path": A, "host": full[0]}).status_code == 200
+
+
 def test_the_sites_of_a_turn_are_fixed_when_it_starts(client, topic, mx):
     """A sandboxed run: its domains, written in its turn file (no agent read per page); the owner's conversation
     (not sandboxed) and sessions: any public site."""
@@ -759,8 +798,8 @@ def test_the_sites_of_a_turn_are_fixed_when_it_starts(client, topic, mx):
     client.put("/api/settings", json={"browser_feature": True})
     client.put("/api/browser/owner", json={"path": A, "enabled": True})
     agents._save(A, {**agents.load(A), "sandbox": True, "domains": ["example.com"]})
-    runner.browser_args("run0001", A, {"args": [], "sandbox": True})
-    runner.browser_args("chat0001", A, {"args": [], "sandbox": False, "manager": True})
+    runner.browser_config("run0001", A, {"sandbox": True}, [])
+    runner.browser_config("chat0001", A, {"sandbox": False, "manager": True}, [])
     assert turns.sites_of(turns.read_turn("run0001")) == ["example.com"]
     assert turns.sites_of(turns.read_turn("chat0001")) is None
     agents._save(A, {**agents.load(A), "domains": ["example.com", "example.org"]})

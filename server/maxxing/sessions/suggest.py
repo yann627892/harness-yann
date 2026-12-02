@@ -12,12 +12,11 @@ import json
 import logging
 import os
 import re
-import subprocess
 import threading
 import time
 
 from .. import config
-from . import spawn, store
+from . import store
 
 log = logging.getLogger("maxxing.suggest")
 
@@ -110,28 +109,17 @@ def parse(answer: str) -> list[str]:
 
 
 def ask(meta: dict, prompt: str) -> list[str]:
-    """One small `claude -p` call (no tools, no saved thread) -> the suggestions it wrote."""
-    from .. import gateway                     # the call runs on the session's own side
+    """One small call on the session's engine (no tools, no saved thread) -> the suggestions it wrote."""
+    from .. import engines, gateway           # the call runs on the session's own side
     provider = gateway.provider_of(meta)
-    cmd = [spawn.claude_bin(), "-p", "--output-format", "json", "--model", gateway.small_model("haiku", provider),
-           "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
-           "--system-prompt", SYSTEM_PROMPT]
-    env = spawn.claude_env(meta.get("env") or {}, "default", provider=provider)
-    text = prompt.encode("utf-8", "replace").decode("utf-8")      # a lone surrogate cannot be written to the pipe
-    try:
-        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=TIMEOUT_S,
-                           cwd=config.state_dir("claude-suggest"), env=env)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        log.info("suggestion call failed: %s", e)
+    text = prompt.encode("utf-8", "replace").decode("utf-8")      # a lone surrogate cannot be sent
+    r = engines.quick(text, system=SYSTEM_PROMPT, model=gateway.small_model("haiku", provider),
+                      timeout=TIMEOUT_S, cwd=str(config.state_dir("claude-suggest")),
+                      env_extra={**(meta.get("env") or {}), "MAXXING_PROVIDER": provider})
+    if not r.get("ok"):
+        log.info("suggestion call failed: %s", r.get("error"))
         return []
-    try:
-        data = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    except ValueError:
-        data = {}
-    if r.returncode != 0 or not isinstance(data, dict) or data.get("is_error"):
-        log.info("suggestion call failed: exit %s", r.returncode)
-        return []
-    return parse(str(data.get("result") or ""))
+    return parse(str(r.get("text") or ""))
 
 
 def _lock_for(sid: str) -> threading.Lock:

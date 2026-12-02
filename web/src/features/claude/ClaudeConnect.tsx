@@ -179,10 +179,11 @@ export function ClaudeStatusCard({ onReplace, onAdd }: { onReplace?: () => void;
 }
 
 /** Paste a `claude setup-token` OAuth token, an Anthropic API key, or a gateway key (OpenCode Zen /
- *  Go, OpenRouter, custom Anthropic-compatible endpoint), then the server tests it. */
-export function ClaudeAuthForm({ onDone, initialKind }: { onDone?: () => void; initialKind?: 'oauth_token' | 'api_key' | 'gateway' }) {
+ *  Go, OpenRouter, custom Anthropic-compatible endpoint), then the server tests it.
+ *  `subscriptionOnly`: "Add an account" (Settings -> Providers) offers the token only. */
+export function ClaudeAuthForm({ onDone, initialKind, subscriptionOnly }: { onDone?: () => void; initialKind?: 'oauth_token' | 'api_key' | 'gateway'; subscriptionOnly?: boolean }) {
   const t = useT()
-  const [kind, setKind] = React.useState<'oauth_token' | 'api_key' | 'gateway'>(initialKind || 'oauth_token')
+  const [kind, setKind] = React.useState<'oauth_token' | 'api_key' | 'gateway'>(subscriptionOnly ? 'oauth_token' : initialKind || 'oauth_token')
   const [provider, setProvider] = React.useState<ClaudeGatewayProvider>('zen')
   const [baseUrl, setBaseUrl] = React.useState('')
   const [value, setValue] = React.useState('')
@@ -214,16 +215,18 @@ export function ClaudeAuthForm({ onDone, initialKind }: { onDone?: () => void; i
         setKind(v as typeof kind)
         setError(null)
       }}>
-      <TabsList className="w-full sm:w-auto">
+      <TabsList className={subscriptionOnly ? 'hidden' : 'w-full sm:w-auto'}>
         <TabsTrigger value="oauth_token" className="flex-1">
           <Terminal /> {t('claude.tabSubscription')}
         </TabsTrigger>
         <TabsTrigger value="api_key" className="flex-1">
           <KeyRound /> {t('claude.tabApiKey')}
         </TabsTrigger>
-        <TabsTrigger value="gateway" className="flex-1">
-          <Globe /> {t('claude.tabGateway')}
-        </TabsTrigger>
+        {!subscriptionOnly && (
+          <TabsTrigger value="gateway" className="flex-1">
+            <Globe /> {t('claude.tabGateway')}
+          </TabsTrigger>
+        )}
       </TabsList>
       <form onSubmit={submit} className="mt-4 grid gap-5" noValidate>
         <TabsContent value="oauth_token" className="mt-0 grid gap-4">

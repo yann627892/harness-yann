@@ -74,7 +74,6 @@ MAX_RETRIES = 3                          # automatic retries of a Claude job aft
 MAX_SHELL_RETRIES = 5                    # `retries` of a shell job (0 = none, the default)
 LIMIT_RETRY_S = 1800                     # usage limit with no known reset time: try again after this
 LIMIT_RETRY_DELAY_S = 60                 # usage limit: try again this long after the reset (config limit_retry_delay_s)
-LIMIT_RESET_GRACE_S = 900                # "resets 4pm" read at 4:05pm: that reset, not tomorrow's
 TICK_ALIVE_S = 900                       # retries are planned only while the server's tick ran this recently
 RETRY_OVERDUE_S = 3600                   # a retry this late (server down, tick off) is given up: final failure
 ONCE_PAST_S = 60                         # a one-time job may be set at most this long in the past
@@ -525,7 +524,7 @@ def restore_job(cid: str, topic_path: str | None = None) -> dict:
 DEFAULTS: dict[str, Any] = {
     "name": "", "schedule": "0 5 * * *", "kind": "shell", "command": "", "topic_path": "",
     "prompt": "", "model": "", "reuse_session": False, "enabled": True, "notify": "failure",
-    "timeout_s": DEFAULT_TIMEOUT, "permission_mode": "",     # "" = the topic's / global permission mode
+    "timeout_s": DEFAULT_TIMEOUT, "permission_mode": "", "budget_usd": 0.0,   # budget_usd: cap per run, 0 = none     # "" = the topic's / global permission mode
     "once_at": "", "delete_after": False,     # one-time job: its date (then `schedule` is ""), removed once it ran
     "catch_up": True, "retries": 0,           # make up for a missed run; automatic retries of a shell job
 }
@@ -557,6 +556,12 @@ def _clean(job: dict) -> dict:
         raise CronError("timeout_s must be between 10 s and 7 days", "invalid_timeout")
     for b in ("enabled", "reuse_session", "delete_after", "catch_up"):
         j[b] = bool(j[b])
+    try:
+        j["budget_usd"] = round(float(j["budget_usd"] or 0), 4)
+        if not (j["budget_usd"] == 0 or 0.001 <= j["budget_usd"] <= 10000):     # a cap that rounds to 0 is no cap
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise CronError("budget_usd must be a number of dollars between 0.001 and 10000, or 0 for no cap", "invalid_budget") from None
     try:
         j["retries"] = int(j["retries"])
     except (TypeError, ValueError, OverflowError):
@@ -1183,9 +1188,11 @@ def _job_env(job: dict) -> dict[str, str]:
     vault keys flagged `expose` (a key limited to topics: only when the job's `topic_path` is one of them)."""
     topic = str(job.get("topic_path") or "")
     try:
+        from .engines import claude_code
         from .sessions import spawn
         env = spawn.base_env()
-        env.update(spawn.auth_env(path=topic))
+        env.update(spawn.vault_env(path=topic))
+        env.update(claude_code.account_env())
     except Exception:
         env = dict(os.environ)
         try:
@@ -1287,6 +1294,12 @@ def store_mode(sid: str, mode: str) -> None:
     store.update(sid, permission_mode=mode)
 
 
+def budget_stopped(error: str) -> bool:
+    """The turn was stopped by the job's own cap per run (`budget_usd`): not a failure to try again."""
+    from .sessions import runner
+    return bool(error) and str(error).startswith(runner.CRON_BUDGET_ERROR.partition("{")[0])
+
+
 def _skipped(why: str) -> dict:
     return {"ok": True, "text": f"skipped: {why}", "session_id": None, "error": "", "timed_out": False, "skipped": True}
 
@@ -1295,10 +1308,12 @@ def _claude_turn(job: dict, auto: bool = False) -> dict:
     """Run the prompt as a Claude session turn -> {ok, text, session_id, error, timed_out}: `error` is the turn's
     own error (the session's), `text` the whole answer (run_job keeps its start). auto: the run started by itself
     (schedule, catch-up, retry), not "Run now": skipped once the server's daily budget is reached."""
-    from .sessions import service                       # lazy: sessions are owned by core
+    from .sessions import service, store                # lazy: sessions are owned by core
     from . import agents, budget
     if auto and budget.reached():
         return _skipped(budget.SKIP_TEXT)
+    if not auto and (why := budget.hard_block()):               # "Run now" with the option "stops my messages" on
+        return _skipped(why)
     when = dt.datetime.now(tz()).strftime("%Y-%m-%d %H:%M")
     title = f"{job['name']} - {when}"
     timeout = _timeout(job)
@@ -1312,6 +1327,8 @@ def _claude_turn(job: dict, auto: bool = False) -> dict:
         prev = (config.read_json(smap_path, {}) or {}).get(job["id"])
         if prev and service.get_session(prev):
             store_mode(prev, job.get("permission_mode") or "")
+            with contextlib.suppress(Exception):
+                store.update(prev, budget_usd=float(job.get("budget_usd") or 0))     # follows the job's current cap
             service.send_message(prev, job["prompt"], source="cron", sender=_sender(job), **silent)
             sid = prev
     if sid is None and agents.is_agent_path(job["topic_path"]):
@@ -1326,7 +1343,7 @@ def _claude_turn(job: dict, auto: bool = False) -> dict:
                                    model=job.get("model") or None, source="cron", notify=False,
                                    cron=True, env=env, timeout_s=timeout,
                                    permission_mode=job.get("permission_mode") or "", sender=_sender(job),
-                                   **silent)
+                                   budget_usd=job.get("budget_usd") or None, **silent)
         sid = s["id"]
         if job.get("reuse_session"):
             with _lock:
@@ -1409,86 +1426,28 @@ def _interrupted(cid: str, job: dict, lockf) -> dict | None:
 # =============================================================================================
 # Retries after a transient failure
 # =============================================================================================
-# A Claude job that failed because the plan's usage limit was reached is tried again limit_retry_delay_s after the
-# reset time (read from the answer or from the last limits Claude Code reported, else LIMIT_RETRY_S), unless the
+# A prompt job that failed because the plan's usage limit was reached is tried again limit_retry_delay_s after the
+# reset time (read by the engine's driver from its answer or its last reported limits, else LIMIT_RETRY_S), unless the
 # config's limit_retry is off; one that failed on an API or
 # network error is tried again after RETRY_BACKOFF_S. A shell job is retried only when it has `retries`. A timeout
 # is never retried (the job would most likely time out again). The retry waits in retries.json until the tick
 # starts it: it survives a restart and needs no extra unit.
-# Claude Code's own usage-limit message, at the start of a line (an answer quoting another service's "rate limit" is
-# not one): "Claude AI usage limit reached|<epoch>", "You've hit your limit · resets 4pm", "5-hour limit reached ∙ …"
-_LIMIT_RE = re.compile(r"^\W*(?:claude ai usage limit reached|you(?:'|’)ve hit your (?:\w+ )?limit"
-                       r"|(?:5-hour|session|weekly|opus|sonnet|usage) limit reached)", re.I | re.M)
-# An answer that is Claude Code's API error: "API Error: 529 {…overloaded_error…}", "API Error: Connection error."
-_API_ERROR_RE = re.compile(
-    r"^\W*API Error:?\s*(?:5\d\d|429|overloaded|connection|request timed out|fetch failed|terminated)"
-    r"|overloaded_error|\"type\":\s*\"api_error\"|rate_limit_error", re.I | re.M)
-# The turn's own error (the session's, not free text): API or network trouble
-_ERROR_TRANSIENT_RE = re.compile(
-    r"overloaded|api error|internal server error|bad gateway|service unavailable|gateway time-?out|rate_limit_error"
-    r"|too many requests|connection (?:error|refused|reset|closed)|econnreset|econnrefused|etimedout|enotfound"
-    r"|eai_again|socket hang up|network (?:error|is unreachable)|fetch failed|request timed out"
-    r"|temporarily unavailable|spawn failed", re.I)
-_EPOCH_RE = re.compile(r"limit reached\|(\d{10})")
-# "You've hit your session limit · resets 4pm (UTC)", "resets 4:30pm", "resets 4am (Europe/Paris)"
-_RESETS_RE = re.compile(r"\bresets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?(?:\s*\(([^)\s]{1,40})\))?", re.I)
+def _driver():
+    from . import engines
+    return engines.driver(engines.active(config.load_config()))
 
 
 def classify_failure(text: str, error: str = "") -> str | None:
-    """Why a Claude turn failed, when it is worth trying again: "limit" (Claude Code's usage-limit message) or
-    "transient" (an API error: overloaded, 5xx, 429, network) or None. Read from the turn's own error and from an
-    answer shaped like those messages only: a real answer may mention a 503 or a "rate limit" of another service.
-    Only the end of a long answer is read (the error comes last)."""
-    text = text or ""
-    tail = text if len(text) <= 2000 else text[-1000:]
-    error = error or ""
-    if _LIMIT_RE.search(error) or _LIMIT_RE.search(tail):
-        return "limit"
-    if _ERROR_TRANSIENT_RE.search(error) or _API_ERROR_RE.search(tail):
-        return "transient"
-    return None
+    """Why a turn failed, when it is worth trying again: "limit" (the plan's usage limit) or "transient" (an API
+    error: overloaded, 5xx, 429, network) or None - as the active engine's driver reads its own messages
+    (`Engine.failure_kind`; every engine at least tells network trouble in the turn's own error)."""
+    return _driver().failure_kind(text or "", error or "")
 
 
 def limit_reset(text: str, now: float) -> float | None:
-    """When the usage limit that stopped a turn resets: the time in an old-style answer ("…limit reached|<epoch>"),
-    else the reset of a full window among the limits Claude Code last reported, else the time in the message
-    ("resets 4pm (UTC)", text_reset). None = unknown."""
-    m = _EPOCH_RE.search(text or "")
-    if m and float(m.group(1)) > now:
-        return float(m.group(1))
-    try:
-        from . import claude_auth
-        lim = claude_auth.limits(now) or {}
-    except Exception:  # noqa: BLE001
-        lim = {}
-    full = [w["resets_at"] for w in (lim.get("five_hour"), lim.get("seven_day"))
-            if isinstance(w, dict) and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > now
-            and (w.get("pct") or 0) >= 99.5]
-    return max(full) if full else text_reset(text, now)
-
-
-def text_reset(text: str, now: float) -> float | None:
-    """The reset time said in Claude Code's message ("resets 4pm (UTC)", "resets 4:30pm", "resets 4am"): the next
-    time it is that hour in the zone given (UTC when none or unknown), or one that passed less than
-    LIMIT_RESET_GRACE_S ago (the message was read a moment after the reset). None = no such time."""
-    m = None
-    for m in _RESETS_RE.finditer((text or "")[-2000:]):
-        pass                                           # the last one: the error comes last
-    if m is None:
-        return None
-    hour, minute = int(m.group(1)), int(m.group(2) or 0)
-    if not 1 <= hour <= 12 or minute > 59:
-        return None
-    hour = hour % 12 + (12 if m.group(3).lower() == "p" else 0)
-    try:
-        zone = ZoneInfo(m.group(4)) if m.group(4) else ZoneInfo("UTC")
-    except Exception:  # noqa: BLE001 - "(PST)", a typo: read as UTC
-        zone = ZoneInfo("UTC")
-    local = dt.datetime.fromtimestamp(now - LIMIT_RESET_GRACE_S, zone)
-    at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if at <= local:
-        at = (at.replace(tzinfo=None) + dt.timedelta(days=1)).replace(tzinfo=zone)   # same wall time, next day
-    return at.timestamp()
+    """When the usage limit that stopped a turn resets, as the active engine's driver knows it (the time in its
+    message, the limits it last reported). None = unknown."""
+    return _driver().limit_reset(text or "", now)
 
 
 def limit_retry_on() -> bool:
@@ -1524,7 +1483,7 @@ def limit_retry_at(text: str, now: float) -> float | None:
 def retry_plan(job: dict, *, ok: bool, attempt: int, timed_out: bool, text: str, error: str = "",
                now: float | None = None) -> dict | None:
     """The retry to schedule after a run -> {at, attempt (of the retry), reason} or None (final outcome)."""
-    if ok or timed_out or not job.get("enabled", True):
+    if ok or timed_out or not job.get("enabled", True) or budget_stopped(error):
         return None                                    # a job switched off (Run now on it) is never retried later
     now = time.time() if now is None else now
     if job.get("kind") == "claude":
@@ -1884,6 +1843,10 @@ def run_job(cid: str, trigger: str = "manual", attempt: int = 1) -> dict | None:
             run["slot"] = slot
         if ok and job["kind"] == "claude" and is_silent(answer):
             run["silent"] = True
+        if not ok and job["kind"] == "claude" and budget_stopped(error):
+            run["budget_stop"] = True                    # said as such: the report, the feed (never tried again)
+            if error not in (answer or ""):
+                run["output_tail"] = _clip_head(f"{error}\n\n{answer or ''}".strip(), OUTPUT_TAIL)
         retry = retry_plan(job, ok=ok, attempt=attempt, timed_out=timed_out, text=answer or tail, error=error,
                            now=now) if tick_alive(now) else None
         if retry:
@@ -1947,7 +1910,8 @@ def _feed(job: dict, run: dict) -> None:
                         f"Attempt {run.get('attempt') or 1} failed, next attempt at {when}.\n\n{body}".strip(),
                         "warning", "crons", url)
         else:
-            feed.system(f"Cron failed: {job['name']}", (f"{more.strip(' ·')}\n\n" if more else "") + body,
+            what = "Cron stopped by its budget" if run.get("budget_stop") else "Cron failed"
+            feed.system(f"{what}: {job['name']}", (f"{more.strip(' ·')}\n\n" if more else "") + body,
                         "error", "crons", url)
 
 
@@ -1975,11 +1939,14 @@ def _notify(job: dict, run: dict, answer: str | None = None) -> None:
     in Telegram); a command's report is the end of its output (where errors are)."""
     _feed(job, run)
     policy = job.get("notify", "failure")
+    if policy == "never" and run.get("budget_stop"):
+        policy = "failure"                              # a cap that cut the run is always said, as a failure is
     if policy == "never" or (policy == "failure" and run["ok"]):
         return
     if run.get("silent") or run.get("retry_at"):
         return                                         # nothing to report / not the final outcome yet
-    status = "OK" if run["ok"] else f"FAILED (code {run['code']})"
+    status = "OK" if run["ok"] else "STOPPED (budget per run reached)" if run.get("budget_stop") \
+        else f"FAILED (code {run['code']})"
     header = f"{status} - {job['name']} ({fmt_duration(run['duration_s'])}){_run_note(run)}"
     claude = job.get("kind") == "claude"
     body = ""

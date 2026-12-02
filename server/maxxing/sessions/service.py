@@ -19,8 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import bus, claude_models, config, voice, workspace
-from . import clip, normalize, opened, spawn, store, titles, voicejobs, wake
+from .. import bus, claude_models, config, engines, voice, workspace
+from . import clip, journal, limitretry, normalize, opened, spawn, store, titles, voicejobs, wake
 from .runner import SUMMARY_PROMPT  # noqa: F401  (also used by the runner's automatic compaction)
 
 log = logging.getLogger("maxxing.sessions")
@@ -42,6 +42,12 @@ def _check_effort(effort: str | None) -> str:
     return effort
 
 
+def _thread_engine(m: dict) -> str:
+    """The engine that answered this session last (its current thread's): shown, never chosen (one engine for all)."""
+    from .. import engines
+    return engines.thread_engine(m)
+
+
 def _check_model(model: str | None) -> str:
     model = (model or "").strip()
     if model and not _MODEL_ID.fullmatch(model):
@@ -58,7 +64,11 @@ def _check_provider(provider: str | None) -> str:
         if not gateway.is_gateway(p) or not gateway.get(p):
             raise SessionError(400, "bad_provider", "Invalid provider (anthropic or gateway:<id>)")
     return p
-_WINDOW_RE = re.compile(rb'"(claude-[a-z0-9.-]+)"\s*:\s*\{[^{}]*?"contextWindow"\s*:\s*(\d+)')
+
+
+# a result of the contract (`"windows": {model: tokens}`); an old journal: engines.legacy().legacy_windows
+_WINDOWS_RE = re.compile(rb'"windows"\s*:\s*\{([^{}]*)\}')
+_WINDOWS_ITEM_RE = re.compile(rb'"(claude-[a-z0-9.-]+)"\s*:\s*(\d+)')
 
 
 class SessionError(Exception):
@@ -75,9 +85,17 @@ def _effective(meta: dict) -> dict:
     sid = meta["id"]
     if meta.get("state") != "running" or store.runner_alive(sid, meta):
         return meta
+    respawn = False
     try:
         with store.edit(sid) as m:
-            if m.get("state") == "running" and not store.runner_alive(sid, m):
+            if m.get("state") == "running" and not store.runner_alive(sid, m) and m.get("warm_until") \
+                    and not m.get("pid") and m.get("queue"):
+                # a message queued for a runner keeping its Claude (_enqueue), that died before taking it: the
+                # message was never sent, a new runner takes it (once: warm_until is gone)
+                m.pop("warm_until", None)
+                m.update(spawned_at=time.time(), updated=time.time(), error=None)
+                respawn = True
+            elif m.get("state") == "running" and not store.runner_alive(sid, m):
                 if spawn.unit_end_reason(m.get("unit")) == "oom":
                     error = "The turn was stopped: the server ran out of memory."
                     text = ("The turn was stopped: the server ran out of memory (a command used too much RAM; "
@@ -88,9 +106,13 @@ def _effective(meta: dict) -> dict:
                     text = "The turn process ended unexpectedly (server reboot or crash)."
                 m.update(state="error", pid=None, spawned_at=None, updated=time.time(), error=error)
                 store.append_log(sid, {"type": "mx_note", "level": "error", "at": time.time(), "text": text})
-            return dict(m)
+            out = dict(m)
     except KeyError:
         return meta
+    if respawn:
+        _spawn(sid)
+        out = store.read(sid) or out
+    return out
 
 
 def _waiting_items(m: dict) -> list:
@@ -184,7 +206,8 @@ def public(meta: dict, exits_waiting: dict[str, dict] | None = None) -> dict:
             "worktree": _worktree_public(m),
             "browser_asks": _browser_waiting(m["id"]),
             "browser_exit": _exit_waiting(m["id"]) if exits_waiting is None else exits_waiting.get(m["id"]),
-            "device_asks": _devices_waiting(m["id"]), "compact_tokens": _own_compact(m)}
+            "device_asks": _devices_waiting(m["id"]), "compact_tokens": _own_compact(m),
+            "engine": _thread_engine(m)}
 
 
 def _own_compact(m: dict) -> int | None:
@@ -230,31 +253,20 @@ def _approvals_waiting(sid: str) -> int:
     return approvals.waiting(sid)
 
 
-_no_window: set[str] = set()      # sessions whose log has no contextWindow (do not rescan on every list)
+_no_window: set[str] = set()      # sessions whose log names no window (do not rescan on every list)
 
 
 def _context_window(m: dict) -> int | None:
     """Window of the session's model. Sessions older than this field are filled once from the last
-    result of their log (Claude Code reports `modelUsage[..].contextWindow`, e.g. 1000000)."""
+    result of their log."""
     cw = m.get("context_window")
     if cw or not m.get("turns") or m["id"] in _no_window or m.get("state") == "running":
         return cw or None
+    ev = journal.last(m["id"], "result", tail=256 * 1024)
     found = None
-    try:
-        size = store.log_size(m["id"])
-        lines, _ = read_raw(m["id"], max(0, size - 256 * 1024), 256 * 1024 + 1)
-        for line in reversed(lines):
-            if '"result"' in line and '"modelUsage"' in line:
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(ev, dict) and ev.get("type") == "result":
-                    store.record_windows(ev)
-                    found = store.context_window_of(ev, m.get("real_model"))
-                    break
-    except OSError:
-        pass
+    if ev:
+        store.record_windows(ev.get("windows"))
+        found = store.context_window_of(ev, m.get("real_model"))
     if not found:
         _no_window.add(m["id"])
         return None
@@ -352,6 +364,7 @@ def _enqueue(sid: str, item: dict, *, reset_cron: bool = False) -> bool:
     with store.edit(sid) as m:
         m.setdefault("queue", []).append(item)
         m["updated"] = time.time()
+        limitretry.cancel(m, item)        # the owner wrote before the usage limit reset: no automatic restart
         if reset_cron:                    # a cron session you talk to becomes a normal one
             m["cron"], m["archived"] = False, False
             m.pop("jarvis_archived", None)    # archived by Jarvis once its work was done: followed up
@@ -391,8 +404,9 @@ def create_session(path: str, message: str | None = None, title: str | None = No
                    client_id: str | None = None, silent_ok: bool = False, ref: str | None = None,
                    provider: str | None = None, effort: str | None = None, worktree: dict | None = None,
                    call: str | None = None, sender: dict | None = None, shown: str | None = None,
-                   push: bool = True) -> dict:
-    """`push`: False = this session never rings the phones (Mobile notifications, api/push.py).
+                   push: bool = True, budget_usd: float | None = None) -> dict:
+    """Its turns run on the active engine of the moment (Settings -> Engine), like every session's.
+    `budget_usd`: a scheduled job's cap per run (runner.py); `push`: False = this session never rings the phones (Mobile notifications, api/push.py).
     `worktree` = {repo, base?, prepare?, copy_env?, pr?}: the session works on a separate copy (worktrees.py),
     made before its first turn.
     `sender`, `shown`: as send_message's, for the first message.
@@ -405,6 +419,8 @@ def create_session(path: str, message: str | None = None, title: str | None = No
         workspace.topic_dir(p)
     except ValueError as e:
         raise SessionError(400, "bad_path", str(e)) from None
+    if message and (message or "").strip():
+        _owner_budget(source)
     files = _check_attachments(attachments)
     audio = _check_voice(voice_path)
     given = (title or "").strip()[:120]
@@ -418,6 +434,8 @@ def create_session(path: str, message: str | None = None, title: str | None = No
         meta["provider"] = prov
     if not push:
         meta["push"] = False
+    if budget_usd:
+        meta["budget_usd"] = float(budget_usd)
     automatic, has_text = auto_title or not given, bool((message or "").strip())
     if effort:
         meta["effort"] = effort
@@ -515,6 +533,7 @@ def send_message(sid: str, text: str, attachments: list[str] | None = None, sour
     kind = cron | agent | feed | mail | group | manual | cli | github | system (shown as a card, runner._sender).
     `shown`: the part of the text for the owner, when the rest is instructions for Claude (the card shows it)."""
     _require(sid)
+    _owner_budget(source)
     files = _check_attachments(attachments)
     audio = _check_voice(voice_path)
     if not (text or "").strip() and not files and not audio:
@@ -538,6 +557,15 @@ def send_message(sid: str, text: str, attachments: list[str] | None = None, sour
 
 
 OWNER_SOURCES = ("web", "telegram")                  # a message typed by the owner (not a session, agent, cron)
+
+
+def _owner_budget(source: str) -> None:
+    """The owner's own message (web, Telegram, `maxxing sessions send` from a shell) is refused while the daily budget
+    is reached and `daily_budget_hard` is on (budget.hard_block): 429 `daily_budget_reached`, with how to lift it."""
+    if source in OWNER_SOURCES or source == "cli":
+        from .. import budget
+        if why := budget.hard_block():
+            raise SessionError(429, "daily_budget_reached", why)
 MAX_HOPS = 3                                           # session -> session -> ... (agents count too)
 
 
@@ -872,6 +900,10 @@ def update_session(sid: str, title: str | None = None, model: str | None = None,
             m["effort"] = effort
         if archived is not None:
             m["archived"] = bool(archived)
+            if archived:
+                m["archived_at"] = time.time()       # the age the nightly clean-up counts from (archive_keep_days)
+            else:
+                m.pop("archived_at", None)
         if notify is not None:
             m["notify"] = bool(notify)
         if push is not None:
@@ -915,6 +947,45 @@ def delete_session(sid: str) -> None:
     _models_seen.pop(sid, None)
     opened.forget(sid)
     bus.invalidate("sessions", "workspace")
+
+
+ARCHIVE_KEEP_MAX = 3650
+
+
+def archive_keep_days(cfg: dict | None = None) -> int:
+    """Config `archive_keep_days`: archived sessions older than this go to the trash; 0 = never (default 90)."""
+    v = (cfg if cfg is not None else config.load_config()).get("archive_keep_days", 90)
+    try:
+        return max(0, min(ARCHIVE_KEEP_MAX, int(v)))
+    except (TypeError, ValueError):
+        return 90
+
+
+def purge_archived(days: int | None = None, now: float | None = None) -> list[str]:
+    """Archived sessions untouched for `days` (since archived and since their last turn) -> the trash, where they stay
+    restorable for trash.KEEP_DAYS. Favorites, running or queued sessions and separate copies (worktree) stay."""
+    days = archive_keep_days() if days is None else days
+    if days <= 0:
+        return []
+    cutoff, gone = (now or time.time()) - days * 86400, []
+    for sid in store.list_ids():
+        m = store.read(sid) or {}
+        if not m.get("archived") or m.get("favorite") or m.get("worktree") or m.get("state") == "running" or m.get("queue"):
+            continue
+        try:
+            last = max(float(m.get("archived_at") or 0), float(m.get("updated") or 0), float(m.get("created") or 0))
+        except (TypeError, ValueError):
+            continue
+        if not last or last >= cutoff:
+            continue
+        try:
+            delete_session(sid)
+            gone.append(sid)
+        except KeyError:
+            pass
+        except Exception:                                   # one session never stops the others
+            log.exception("moving the archived session %s to the trash failed", sid)
+    return gone
 
 
 def mark_seen(sid: str, seen: bool = True) -> None:
@@ -1231,10 +1302,15 @@ def compact_log(sid: str, dry_run: bool = False) -> dict:
             marker.touch()
         after = 0
         consumed = 0                                   # bytes of the log read so far
+        marks = _log_marks(meta)                       # offsets kept in the session's meta: where they land after
+        moved = {m: m for m in marks}
         out = None if dry_run else open(tmp, "wb")
         try:
             with open(path, "rb") as src:
                 for raw in src:
+                    for m in marks:                    # (a mark is the start of a line: the size of the log then)
+                        if consumed <= m < consumed + len(raw):
+                            moved[m] = after
                     consumed += len(raw)
                     end = b"\n" if raw.endswith(b"\n") else b""
                     line = raw[:-1] if end else raw
@@ -1266,11 +1342,34 @@ def compact_log(sid: str, dry_run: bool = False) -> dict:
                 os.fsync(dst.fileno())
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, path)
+            shift = after - (consumed + len(tail))       # marks past what was read (the tail): moved as a block
+            _move_log_marks(sid, {m: (moved[m] if m < consumed else m + shift) for m in marks})
         return {"id": sid, "status": "compacted", "before": before, "after": after}
     finally:
         tmp.unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
         os.close(fd)
+
+
+def _log_marks(meta: dict) -> list[int]:
+    """The byte offsets of the journal a session's meta keeps (what each engine's thread has seen: the catch-up of an
+    engine that takes the session back starts there)."""
+    out = [int(meta.get("thread_log_at") or 0)]
+    out += [int((t or {}).get("log_at") or 0) for t in (meta.get("engine_threads") or {}).values()
+            if isinstance(t, dict)]
+    return sorted({m for m in out if m > 0})
+
+
+def _move_log_marks(sid: str, moved: dict[int, int]) -> None:
+    """After the journal was rewritten shorter: the same marks, at the same lines."""
+    if not any(k != v for k, v in moved.items()):
+        return
+    with store.edit(sid) as m:
+        if int(m.get("thread_log_at") or 0) in moved:
+            m["thread_log_at"] = moved[int(m["thread_log_at"])]
+        for t in (m.get("engine_threads") or {}).values():
+            if isinstance(t, dict) and int(t.get("log_at") or 0) in moved:
+                t["log_at"] = moved[int(t["log_at"])]
 
 
 def has_more(sid: str, offset: int) -> bool:
@@ -1480,14 +1579,16 @@ def models() -> list[dict]:
                     f.seek(max(done, st.st_size - 300_000))
                     tail = f.read()
                 ids = ids | {m.decode() for m in _MODEL_RE.findall(tail)}
-                windows.update({k.decode(): {"contextWindow": int(v)} for k, v in _WINDOW_RE.findall(tail)})
+                windows.update(engines.legacy().legacy_windows(tail))
+                for body in _WINDOWS_RE.findall(tail):
+                    windows.update({k.decode(): int(v) for k, v in _WINDOWS_ITEM_RE.findall(body)})
                 _models_seen[sid] = (st.st_ino, st.st_size, ids)
             for i in ids:                   # an id seen in a log joins the side it belongs to
                 entries.add((i, tag(i)))
         except OSError:
             pass
     if windows:
-        store.record_windows({"modelUsage": windows})     # windows of models seen before this field existed
+        store.record_windows(windows)     # windows of models seen before this field existed
     fam = {"opus": 0, "sonnet": 1, "haiku": 2, "fable": 3}
 
     def key(mid: str) -> tuple:
@@ -1502,23 +1603,23 @@ def models() -> list[dict]:
 
 
 # ---- workspace hooks -----------------------------------------------------------------------
-def _claude_slug(cwd: Path) -> str:
-    return re.sub(r"[^A-Za-z0-9-]", "-", str(cwd))
+def _threads_of(meta: dict, sid: str) -> list[tuple[str, str]]:
+    """[(engine id, thread id)] of a session: its current thread and the ones other engines keep for it."""
+    from .. import engines
+    out = [(engines.thread_engine(meta), str(meta.get("csid") or sid))]
+    for key, t in (meta.get("engine_threads") or {}).items():
+        if isinstance(t, dict) and t.get("csid"):
+            out.append((str(key).split("@", 1)[0], str(t["csid"])))
+    return out
 
 
-def _move_transcript(csid: str, old_cwd: Path, new_cwd: Path) -> None:
-    """Claude Code keeps a session under ~/.claude/projects/<slug of its cwd>/: follow the new cwd so
-    `--resume` keeps working (best effort; the runner falls back to a new thread)."""
-    projects = config.claude_dir() / "projects"
-    src = projects / _claude_slug(old_cwd) / f"{csid}.jsonl"
-    if not src.is_file():
-        return
-    dst = projects / _claude_slug(new_cwd) / f"{csid}.jsonl"
-    try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-    except OSError:
-        log.warning("could not move transcript %s", src)
+def _move_transcript(threads: list[tuple[str, str]], old_cwd: Path, new_cwd: Path) -> None:
+    """The threads of a session follow its new folder, each by its own engine's driver, so the engine can resume it
+    (best effort; the runner falls back to a new thread)."""
+    from .. import engines
+    for eng, csid in threads:
+        if engines.known(eng):
+            engines.driver(eng).move_thread(csid, str(old_cwd), str(new_cwd))
 
 
 def move_session(sid: str, path: str, meta: dict | None = None) -> None:
@@ -1548,14 +1649,14 @@ def move_session(sid: str, path: str, meta: dict | None = None) -> None:
         # its own mode (set by a cron or an agent) came from the old topic: the new topic's mode applies, so a
         # session moved into a sandboxed topic never keeps a bypass of its own
         mm.pop("permission_mode", None)
-        csid = mm.get("csid") or sid
-    _move_transcript(csid, root / old if old else root, root / new if new else root)
+        threads = _threads_of(mm, sid)
+    _move_transcript(threads, root / old if old else root, root / new if new else root)
     bus.invalidate("sessions", "workspace")
 
 
 def remap_paths(old: str, new: str, sessions: list[dict]) -> None:
-    """After a folder rename: rewrite session paths and move Claude transcripts so `--resume`
-    keeps working from the new cwd (best effort; the runner falls back to a new thread)."""
+    """After a folder rename: rewrite session paths and move the engine's threads so
+    they keep working from the new cwd (best effort; the runner falls back to a new thread)."""
     root = workspace.root()
     for s in sessions:
         sp = s["path"]
@@ -1563,10 +1664,10 @@ def remap_paths(old: str, new: str, sessions: list[dict]) -> None:
         try:
             with store.edit(s["id"]) as m:
                 m["path"] = np
-                csid = m.get("csid") or s["id"]
+                threads = _threads_of(m, s["id"])
         except KeyError:
             continue
-        _move_transcript(csid, root / sp, root / np)
+        _move_transcript(threads, root / sp, root / np)
     bus.invalidate("sessions")
 
 

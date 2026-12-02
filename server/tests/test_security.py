@@ -311,7 +311,7 @@ def test_webhook_unknown_token_rejected_before_reading(client, monkeypatch):
 
 
 def test_webhook_body_capped(client):
-    h = feedhooks.create("big", "generic")
+    h = feedhooks.create("big", "generic", unsigned=True)
     url = "/api/hooks/" + h["url"].rsplit("/", 1)[-1]
     client.cookies.clear()
     big = b"x" * (feedhooks.MAX_BODY + 1)
@@ -360,7 +360,7 @@ def test_names_that_redirect_git_python_node_or_tls_are_never_exported(mx):
     v = config.load_secrets()["vault"]
     config.set_secret("vault", {**v, **{n: {"value": "/x", "expose": True} for n in DANGEROUS_NAMES}})
     assert vault.exposed_env() == {"GITHUB_TOKEN": "x"}
-    assert spawn.auth_env(keys=["GITHUB_TOKEN", *DANGEROUS_NAMES]) == {"GITHUB_TOKEN": "x"}
+    assert spawn.vault_env(keys=["GITHUB_TOKEN", *DANGEROUS_NAMES]) == {"GITHUB_TOKEN": "x"}
 
 
 def test_import_skips_claude_settings():
