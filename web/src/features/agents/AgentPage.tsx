@@ -8,7 +8,7 @@
 //   opens it in place (RunView), never in Sessions;
 // - its profile on the right (a sheet on a phone): role edited in place, "When it works" (triggers as sentences,
 //   webhook address, what came in, test; one menu adds one), protection and budget, memory, settings (a sheet).
-// Opening the page marks its results as read (POST /seen).
+// Opening the page marks its results and its errors (failed run, open alerts) as read (POST /seen).
 import { AgentUsage } from './AgentUsage'
 import { legacyKind } from '@/engines'
 import * as React from 'react'
@@ -22,11 +22,11 @@ import {
 import { useLang, useT, type TFn } from '@/i18n'
 import { errorMessage } from '@/lib/api'
 import {
-  agentRoute, useAgent, useAgentSandbox, useAgentSeen, useAgentTemplates, useAgentThread, fetchAgentThreadBefore, useCrons, useFileContent, useNewAgentChat, usePatchAgent, useRunAgent, useStopSession, useWorkspace, useWriteFile,
+  agentRoute, useAgent, useAgentSandbox, useAgentSeen, useAgentTemplates, useAgentThread, fetchAgentThreadBefore, useCrons, useFileContent, useNewAgentChat, usePatchAgent, useAgentRoleHistory, useRestoreAgentRole, useRunAgent, useStopSession, useWorkspace, useWriteFile,
   uploadAttachment, useCompactSession, usePatchSession, useSession,
 } from '@/lib/queries'
 import type { AgentDetail, AgentMessage, Approval, Cron, Effort, ToolKind } from '@/lib/types'
-import { fmtDuration } from '@/lib/format'
+import { fmtDuration, fmtRelative } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useMediaQuery } from '@/stores/media'
 import {
@@ -39,6 +39,7 @@ import { AgentMenuButton } from './AgentMenu'
 import { AgentAvatarIcon } from './Avatar'
 import { AgentTriggers } from './AgentTriggers'
 import { AgentSettings, readsOutside, type SectionId } from './AgentSettings'
+import { ReadinessLine } from './AgentReadiness'
 import { ProfileHead } from './Appearance'
 import { AgentsOff, ContinueButton, costLine, reasonText, useAgentsOn } from './parts'
 import { CutNote, WaitingNote } from './CutNote'
@@ -56,6 +57,7 @@ import { ChipText } from '@/pages/sessions/mentions'
 import { ChipBackdrop, findCommand } from '@/features/chips/Chip'
 import type { SlashCommand } from '@/pages/sessions/SlashMenu'
 import { AnswerContext, AnswerText, Markdown } from './answer'
+import { ReviewCard } from './review'
 import { FoldedAnswer, PageFallback, RunLink, SideSheet, When, useBack, useBoxInput, useFold, useLatest, useMarkSeen } from './chat'
 import { useSessionLog } from '@/pages/sessions/log'
 
@@ -145,8 +147,8 @@ export default function AgentPage({ at }: { at?: { project: string; topic: strin
                 />
               </span>
             </Tooltip>
-            <Button variant={wide ? 'secondary' : 'outline'} size="sm" onClick={openProfile} aria-pressed={dockable ? wide : undefined} data-testid="agent-profile-open">
-              <Info /> <span className="max-sm:sr-only">{t('agents.panel.open')}</span>
+            <Button variant={wide ? 'secondary' : 'outline'} size="sm" onClick={openProfile} aria-pressed={dockable ? wide : undefined} className="max-sm:hidden" data-testid="agent-profile-open">
+              <Info /> {t('agents.panel.open')}
             </Button>
             <AgentMenuButton agent={a} />
           </>
@@ -244,6 +246,7 @@ function useDockedProfile(): [boolean | null, (v: boolean) => void] {
 function triggerLabel(t: TFn, m: Pick<AgentMessage, 'trigger' | 'source'>, crons: Cron[] = []): string {
   const tr = m.trigger || ''
   if (tr === 'limit-retry') return t('agents.from.limitRetry')
+  if (tr === 'review') return t('agents.from.review')
   if (tr === 'manual' && m.source === 'command line') return t('agents.from.command')
   if (tr === 'manual' && m.source === 'conversation') return t('agents.from.conversation')
   if (tr === 'manual' || m.source === 'manual') return t('agents.from.manual')
@@ -286,7 +289,13 @@ function ownSessions(a: AgentDetail, msgs: AgentMessage[]): Set<string> {
  *  and what its automations did (what started each, its steps folded, its result), a day line between days. */
 function AgentCenter({ agent: a }: { agent: AgentDetail }) {
   const [replyTo, setReplyTo] = React.useState<AgentMessage | null>(null)
-  useMarkSeen(useAgentSeen().mutate, a.thread_unread || 0, a.path)
+  // opening the agent reads its results and its errors (failed run, open alerts): the red badges go
+  const seen = useAgentSeen().mutate
+  const errs = (a.alerts || 0) + (a.last_run?.kind === 'result' && a.last_run.ok === false && !a.failed_seen ? 1 : 0)
+  React.useEffect(() => {
+    if (errs > 0) seen({ path: a.path, errors: true })
+  }, [errs, a.path, seen])
+  useMarkSeen(seen, errs > 0 ? 0 : a.thread_unread || 0, a.path)
   const composer = React.useRef<AgentComposerApi>(null)
   const flow = React.useRef<FlowApi>(null)
   return (
@@ -432,7 +441,7 @@ function Flow({ agent: a, onReply, onSuggest, ref }: { agent: AgentDetail; onRep
     }
     let node: React.ReactNode
     if (m.kind === 'note' && m.status === 'new_chat') node = <Divider testid="agent-new-chat-line">{t('agents.chat.new')}</Divider>
-    else if (m.kind === 'note' && m.status === 'changed_chat') node = <ChangeLine apart icon={Settings2} text={changedText(t, m.files)} />
+    else if (m.kind === 'note' && m.status === 'changed_chat') node = <ChangeLine apart icon={Settings2} text={changedText(t, m.files) + (m.detail ? `: ${m.detail}` : '')} />
     else if (m.kind === 'run' && byOwner(m)) {
       // a conversation that started afresh (6 h without a word, not the first one): said above the message that opened it
       if (m.chat === 'new' && talked && !String(rows[rows.length - 1]?.key).startsWith('new:'))
@@ -440,6 +449,22 @@ function Flow({ agent: a, onReply, onSuggest, ref }: { agent: AgentDetail; onRep
       node = <OwnerMessage m={m} agentPath={a.path} answers={m.reply_to ? byId.get(m.reply_to) : undefined} />
       talked = true
     } else if (m.kind === 'run') node = <TriggerCard m={m} crons={jobs} />
+    else if (m.kind === 'review' && m.review)
+      node = (
+        <AgentBubble
+          agent={a}
+          className={cn((m.status || 'pending') === 'pending' && 'border-warning/40 bg-warning/5')}
+          testid="agent-review-card"
+          head={
+            <>
+              <Badge variant="secondary">{t('agents.review.asked')}</Badge>
+              <When at={m.at} />
+            </>
+          }
+        >
+          <ReviewCard path={a.path} r={{ ...m, id: m.review, question: m.text }} />
+        </AgentBubble>
+      )
     else if (m.kind === 'result')
       node = <AgentTurn m={m} agent={a} chat={!!m.session && own.has(m.session)} onReply={onReply} />
     else
@@ -1224,6 +1249,7 @@ function Profile({ agent: a }: { agent: AgentDetail }) {
               <span className="truncate">{t('agents.panel.keys', { keys: a.keys.join(', ') })}</span>
             </span>
           )}
+          <ReadinessLine path={a.path} />
         </div>
       </PanelSection>
 
@@ -1302,6 +1328,7 @@ function RoleEditor({ agent: a }: { agent: AgentDetail }) {
   const patch = usePatchAgent()
   const { data: ws } = useWorkspace()
   const [v, setV] = React.useState<string | null>(null)
+  const [hist, setHist] = React.useState(false)
   const dir = absTopicDir(ws, a.path)
   if (v === null)
     return (
@@ -1322,7 +1349,11 @@ function RoleEditor({ agent: a }: { agent: AgentDetail }) {
               CLAUDE.md
             </Link>
           )}
+          <button type="button" onClick={() => setHist((h) => !h)} aria-expanded={hist} className="shrink-0 hover:text-foreground hover:underline pointer-coarse:-my-3 pointer-coarse:py-3" data-testid="agent-role-history-link">
+            {t('agents.role.history')}
+          </button>
         </span>
+        {hist && <RoleHistory agent={a} />}
       </div>
     )
   return (
@@ -1337,6 +1368,40 @@ function RoleEditor({ agent: a }: { agent: AgentDetail }) {
         </Button>
       </div>
     </div>
+  )
+}
+
+/** The kept versions of its role (each traced change keeps the one it replaced), each with Restore. */
+function RoleHistory({ agent: a }: { agent: AgentDetail }) {
+  const t = useT()
+  const lang = useLang()
+  const { data, isLoading } = useAgentRoleHistory(a.path)
+  const restore = useRestoreAgentRole()
+  if (isLoading) return <Skeleton className="h-10 rounded-lg" />
+  const versions = data?.versions || []
+  if (!versions.length) return <p className="text-[11px] text-muted-foreground">{t('agents.role.historyEmpty')}</p>
+  return (
+    <ul className="grid max-h-60 gap-1 overflow-y-auto text-[12px]" data-testid="agent-role-history">
+      {versions.map((x) => (
+        <li key={x.version} className="flex min-w-0 items-center gap-2 rounded-md border px-2 py-1">
+          <span className="shrink-0 font-mono text-muted-foreground tabular-nums">v{x.version}</span>
+          <span className="min-w-0 flex-1 truncate" title={x.why}>
+            <span className="text-muted-foreground">{fmtRelative(x.at, lang)} · </span>
+            <Sensitive>{x.why}</Sensitive>
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 shrink-0 px-2 text-[12px]"
+            loading={restore.isPending && restore.variables?.version === x.version}
+            disabled={restore.isPending}
+            onClick={() => restore.mutate({ path: a.path, version: x.version }, { onSuccess: () => toast.success(t('agents.role.restored', { n: x.version })) })}
+          >
+            {t('agents.role.restore')}
+          </Button>
+        </li>
+      ))}
+    </ul>
   )
 }
 

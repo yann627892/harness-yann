@@ -27,6 +27,8 @@ Click **New job** and fill in:
 | Permission mode | Claude: what Claude may do in this job. *Same as the topic (or the global setting)* by default; pick a stricter one for a job that reads content from outside - see [Settings and keys](settings-and-keys#permission-mode). Unattended: what the mode does not allow is refused (in **Ask me**, the request goes to the notifications and Telegram, and is denied without an answer) |
 | Report | Telegram report: never, on failure (default), always |
 | Budget per run | Claude: the most this job may spend in one run, in dollars. Empty = no cap (the default). Claude stops the run once it has spent that much; the history, the notifications and the Telegram report then say *stopped (budget per run reached)* and the run is not started again. Not for an [agent](agents)'s schedule: its own daily budget decides |
+| Run only if… | Claude: an optional shell command run first, in the topic folder, without Claude (60 seconds at most). When it ends with code 0 the prompt runs, with what the command printed added to it; with code 1 the run is skipped - no session, no cost, no notification, *Skipped · Nothing to do* in the history; any other code is a failure. Example: `test -n "$(ls inbox/)"` runs the job only when the inbox folder has something |
+| If the engine stops, carry on with | Claude: engines tried in order when the job stops on its engine's usage limit or an API error, e.g. `codex, claude-code:sonnet` (empty = the list of [Settings -> Engine](engines), itself empty by default) |
 | Timeout | maximum duration (default 1 hour) |
 | Retries after a failure | shell: try a failed command again, up to 5 times (none by default) |
 
@@ -153,7 +155,8 @@ A one-time job's line names its date (`30 9 8 11 *`); it is removed once the job
 From a terminal: `maxxing cron list`, `maxxing cron run <id>` (runs it in your terminal and waits),
 `maxxing cron sync` (rewrites the block), `maxxing cron tick` (starts the missed runs and the retries that are due,
 what the server does every 5 minutes), `maxxing cron deleted` (the removed jobs kept) and
-`maxxing cron restore <id>` (puts one back). Two runs of the same job never overlap.
+`maxxing cron restore <id>` (puts one back), `maxxing cron show|edit|delete <id>` (change only the fields given:
+Claude uses it instead of rewriting jobs.json, where two sessions at once would lose a change). Two runs of the same job never overlap.
 
 An [agent](agents)'s schedule is a job of this page too: its link opens the agent, and the agent's limits decide
 (switched off, daily budget or runs per hour reached: the run is skipped, with the reason in its history).

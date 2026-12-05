@@ -3,6 +3,7 @@
 // Grouped by project (tree or drill-down, one level at a time) or by session (sessions only, most used first, each
 // labelled project › topic); optional Favorites / Recent blocks on top. The header is the same on a computer and
 // on a phone: All / Running / Unread chips, one view menu holding every display choice (no filter field: Ctrl K).
+import { useFocusProject } from '@/features/desktop/focus'
 import * as React from 'react'
 import { warmProps } from './hoverWarm'
 import { useShallow } from 'zustand/react/shallow'
@@ -47,6 +48,7 @@ import {
   CheckCheck,
   Box,
   Check,
+  Server,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useLongPress } from '@/lib/long-press'
@@ -122,6 +124,7 @@ import { clearSelection, pickAll, pickRange, setAnchor, useSessionSelection, wit
 
 // the browser settings of a project or a topic (Settings -> Features -> browser on): loaded when its dialog opens
 const BrowserPanel = React.lazy(() => import('@/features/browser/BrowserPanel').then((m) => ({ default: m.BrowserPanel })))
+const RemotePanel = React.lazy(() => import('@/features/infra/RemotePanel').then((m) => ({ default: m.RemotePanel })))
 import { FLAT_SORTS, RECENT_COUNTS, saveDraft, saveQuotes, TREE_MODES, useSessionsUI, type FlatSort, type ListBy, type TreeMode } from './store'
 import { absTopicDir, modelLabel, topicLabel } from './util'
 
@@ -162,6 +165,10 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
   const reorderProjects = useReorderProjects()
   const reorderTopics = useReorderTopics()
   const live = useSessions(undefined, false)
+  // A project in focus (the project space of the Windows layout): its sessions and its topics only.
+  const focus = useFocusProject()
+  const liveAll = live.data
+  const liveData = React.useMemo(() => (focus ? liveAll?.filter((x) => x.path.startsWith(`projects/${focus}/`)) : liveAll), [liveAll, focus])
   const [dialog, setDialog] = React.useState<DialogState>(null)
 
   // The archived sessions (most of them on a server used for a while) load only when an archived fold is open; the
@@ -169,7 +176,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
   // Ctrl K finds sessions by their content too.
   const archOpen = useSessionsUI((s) => Object.entries(s.expanded).some(([k, v]) => v && k.startsWith('a:')))
   const archived = useSessions(undefined, true, archOpen)
-  const byPath = React.useMemo(() => group(live.data), [live.data])
+  const byPath = React.useMemo(() => group(liveData), [liveData])
   const archivedByPath = React.useMemo(() => group(archived.data), [archived.data])
   // A badge was clicked (running / finished): only those sessions, unfolded.
   const show = useSessionsUI((s) => s.show)
@@ -203,7 +210,8 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
     return () => clearTimeout(id)
   }, [loaded, listBy])
 
-  const projects = ws.data?.projects || []
+  const allProjects = ws.data?.projects
+  const projects = React.useMemo(() => (focus ? (allProjects || []).filter((p) => p.name === focus) : allProjects || []), [allProjects, focus])
   const mode = useSessionsUI((s) => s.treeMode)
   const expanded = useSessionsUI((s) => s.expanded)
   const setExpanded = useSessionsUI((s) => s.setExpanded)
@@ -219,7 +227,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
     setExpanded(nodes)
   }
   const rootSessions = (byPath.get('') || []).filter((s) => !narrowing || shows(s))
-  const shown = React.useMemo(() => (narrowing ? (live.data || []).filter(shows).sort((a, b) => b.updated - a.updated) : []), [show, shows, live.data])
+  const shown = React.useMemo(() => (narrowing ? (liveData || []).filter(shows).sort((a, b) => b.updated - a.updated) : []), [show, shows, liveData])
   /** "acme › blog", with the project's emoji in front when it has one (Favorites, Recent, flat layout). */
   const emojiOf = React.useMemo(() => new Map(projects.map((p) => [p.name, p.emoji || ''])), [projects])
   const rootLabel = t('sessions.root')
@@ -254,7 +262,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
       head={head}
       show={show}
       onShow={setShow}
-      sessions={live.data || []}
+      sessions={liveData || []}
       onNew={touch ? (newHere === null ? undefined : () => onNewSession(newHere)) : undefined}
       menu={
         projects.length > 0 && (
@@ -287,7 +295,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
           </Button>
         </div>
       )}
-      {!touch && <SelectionBar sessions={live.data || []} onOpen={onOpenSession} />}
+      {!touch && <SelectionBar sessions={liveData || []} onOpen={onOpenSession} />}
       <TreeSessions.Provider value={byPath}>
       <TreeIntro.Provider value={intro}>
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-4" role="tree">
@@ -309,10 +317,10 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
           />
         ) : (
           <>
-            {!narrowing && <TopBlocks sessions={live.data || []} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} labelOf={labelOf} />}
+            {!narrowing && <TopBlocks sessions={liveData || []} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} labelOf={labelOf} />}
             {listBy === 'session' && !narrowing ? (
               <FlatView
-                sessions={live.data || []}
+                sessions={liveData || []}
                 openIds={openIds}
                 focusedId={focusedId}
                 onOpen={onOpenSession}
@@ -1675,6 +1683,11 @@ function TopicMenuItems({ topic, rootDir, onNewSession, onDialog, onRename }: { 
           <Globe /> {t('browser.menu')}
         </DropdownMenuItem>
       )}
+      {!!settings?.infra_page && (
+        <DropdownMenuItem onSelect={() => onDialog({ kind: 'remote-topic', topic })} data-testid="topic-remote-item">
+          <Server /> {t('remote.menu')}
+        </DropdownMenuItem>
+      )}
       {agents > 0 && (
         <DropdownMenuItem onSelect={() => navigate(`/agents?topic=${encodeURIComponent(`${topic.project}/${topic.name}`)}`)} data-testid="topic-agents">
           <Bot /> {t('sessions.topicAgents', { count: agents })}
@@ -2116,6 +2129,7 @@ type DialogState =
   | { kind: 'rename-topic'; topic: Topic }
   | { kind: 'permission-topic'; topic: Topic }
   | { kind: 'browser-topic'; topic: Topic }
+  | { kind: 'remote-topic'; topic: Topic }
   | { kind: 'browser-project'; project: Project }
   | { kind: 'delete-project'; project: Project }
   | { kind: 'delete-topic'; topic: Topic }
@@ -2173,6 +2187,20 @@ function TreeDialogs({ state, onClose, onTopicCreated }: { state: DialogState; o
           </DialogHeader>
           <React.Suspense fallback={<Skeleton className="h-24" />}>
             <BrowserPanel path={`projects/${state.project.name}`} live={false} />
+          </React.Suspense>
+        </DialogContent>
+      </Dialog>
+    )
+  if (state.kind === 'remote-topic')
+    return (
+      <Dialog open onOpenChange={(o) => !o && onClose()}>
+        <DialogContent className="md:max-w-xl" data-testid="topic-remote-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('remote.title', { name: state.topic.name })}</DialogTitle>
+            <DialogDescription>{t('remote.desc')}</DialogDescription>
+          </DialogHeader>
+          <React.Suspense fallback={<Skeleton className="h-24" />}>
+            <RemotePanel path={`projects/${state.topic.project}/topics/${state.topic.name}`} onDone={onClose} />
           </React.Suspense>
         </DialogContent>
       </Dialog>

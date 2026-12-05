@@ -452,11 +452,17 @@ def update(hid: str, spec: dict) -> dict:
             s.pop("secret", None)
         elif _is_phone(old) and not _is_phone(h):
             s.pop("secret", None)                 # only its hash is kept: never usable as an HMAC key, set a new one
+        elif (old["trigger"]["kind"] == "in" and not _is_phone(h)
+              and old["trigger"].get("source", "generic") != h["trigger"]["source"]):
+            s.pop("secret", None)                 # another service signs with its own secret: the old one is not it
         made = ""
         was_generic_in = old["trigger"]["kind"] == "in" and old["trigger"].get("source") == "generic"
-        if (h["trigger"]["kind"] == "in" and h["trigger"]["source"] == "generic" and not was_generic_in
+        was_signed = was_generic_in and not old["trigger"].get("unsigned")   # unsigned unticked: now wants a secret
+        if was_signed and h["trigger"]["kind"] == "in" and h["trigger"]["source"] == "generic" and h["trigger"].get("unsigned"):
+            s.pop("secret", None)                 # unsigned ticked: no secret then, the calls are no longer checked
+        if (h["trigger"]["kind"] == "in" and h["trigger"]["source"] == "generic" and not was_signed
                 and not h["trigger"].get("unsigned") and not s.get("secret")):
-            s["secret"] = made = _secrets.token_urlsafe(24)   # becomes generic: signed by default, as create
+            s["secret"] = made = _secrets.token_urlsafe(24)   # becomes generic or signed: signed by default, as create
         if h["action"]["kind"] == "call" and h["action"].get("sign") and not s.get("sign"):
             s["sign"] = _secrets.token_hex(24)
         hooks = [h if x["id"] == hid else x for x in hooks]

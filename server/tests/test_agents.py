@@ -1134,6 +1134,30 @@ def test_continue_in_sessions_keeps_the_pending_compaction_summary(client, topic
     assert store.read(copy["id"])["seed"] == "SUMMARY OF THE EARLIER TURNS"
 
 
+def test_continue_in_sessions_of_a_run_whose_engine_no_longer_loads(client, topic, monkeypatch):
+    """The run was made on an engine whose module no longer loads: a fresh thread, not a 500 and an orphan log."""
+    from maxxing import engines
+    from maxxing.sessions import store
+    _on(client)
+    _create(client)
+    run = client.post("/api/agents/acme/blog/writer/run", json={"text": "NOTOOL hi"}).json()
+    sid = run["session"]["id"]
+    wait_idle(client, sid)
+    with store.edit(sid) as e:
+        e["csid_engine"] = "codex@gpt-5"
+    engines.registry()
+    monkeypatch.setitem(engines._REG, "modules", {k: v for k, v in engines._REG["modules"].items() if k != "codex"})
+    monkeypatch.delitem(engines._DRIVERS, "codex", raising=False)
+    before = set(store.list_ids())
+    r = client.post(f"/api/agents/acme/blog/writer/runs/{sid}/continue")
+    assert r.status_code == 200
+    new = r.json()["session"]["id"]
+    assert set(store.list_ids()) - before == {new}
+    meta = store.read(new)
+    assert meta["fresh"] is True and meta["csid"] == new and "csid_engine" not in meta
+    assert store.log_path(new).exists()
+
+
 def test_continue_in_sessions_keeps_the_run_muted_on_the_phones_and_favorite(client, topic):
     from maxxing.sessions import store
     _on(client)
@@ -1232,6 +1256,44 @@ def test_a_failed_run_is_marked_as_read_only_on_purpose(client, topic):
     agents.post(A, "result", "Broke again.", ok=False)          # a newer failure shows again
     assert client.get(url).json()["failed_seen"] is False
 
+
+def test_reading_its_errors_reads_its_open_alerts_not_its_requests(client, topic):
+    from maxxing import agents, feed
+    _on(client)
+    _create(client)
+    url = "/api/agents/acme/blog/writer"
+    feed.post("Memory of acme / blog / writer: a bullet added", source="agents", ref="memory:abc", agent=A,
+              actions=[{"id": "seen", "label": "Seen"}], notify=False)
+    feed.post("Writer asks", source="agents", ref="approval:x1", agent=A,
+              actions=[{"id": "allow", "label": "Allow"}], notify=False)
+    assert client.get(url).json()["alerts"] == 1
+    client.post(url + "/seen")                                  # results only: the badge stays
+    assert client.get(url).json()["alerts"] == 1
+    client.post(url + "/seen", json={"errors": True})           # opening it, its menu: the red badge goes
+    assert client.get(url).json()["alerts"] == 0
+    assert feed.find("approval:x1")["read"] == 0                # its request still waits for a decision
+
+
+def test_opening_an_agent_keeps_every_kind_of_request_pending(client, topic):
+    from maxxing import feed
+    _on(client)
+    _create(client)
+    url = "/api/agents/acme/blog/writer"
+    asks = {"memory:p1": [{"id": "accept", "label": "Accept"}, {"id": "refuse", "label": "Refuse"}],
+            "mailsend:o1": [{"id": "allow", "label": "Send"}, {"id": "deny", "label": "Refuse"}],
+            "human:h1": [{"id": "open", "label": "Open the browser"}],
+            "devask:d1": [{"id": "open", "label": "Open the device"}],
+            "browsersite:b1": [{"id": "allow", "label": "Allow"}],
+            "browserexit:e1": [{"id": "allow", "label": "Allow"}]}
+    for ref, acts in asks.items():
+        feed.post("Writer asks", source="agents", ref=ref, agent=A, actions=acts, notify=False)
+    feed.post("Memory: a bullet added", source="agents", ref="memory:done", agent=A,
+              actions=[{"id": "undo", "label": "Undo"}], notify=False)
+    assert client.get(url).json()["alerts"] == 1                 # the notice only
+    client.post(url + "/seen", json={"errors": True})
+    assert client.get(url).json()["alerts"] == 0
+    pending = {e["ref"] for e in client.get("/api/feed?pending=true").json()["events"]}
+    assert set(asks) <= pending and "memory:done" not in pending
 
 def test_a_failure_marked_as_read_before_its_alert_opens_none(client, topic):
     from maxxing import agents

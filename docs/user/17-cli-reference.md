@@ -63,6 +63,7 @@ Restart the service after changing the port, bind address or public URL:
 | `--no-restart` | do not restart the service |
 | `--preflight` | simulate the update on a throw-away copy: per customization *carries over* / *on code that changed* / *now included* / *conflicts*, plus unsaved edits, web UI edits, extensions the new version does not support, upgrade notes to apply, and a verdict (`simple` or `adapt`). Changes nothing; `--json` for machine-readable |
 | `--verify` | check that every extension loads and every widget answers, and run each customization's check. Exit `0` everything works, `1` something to fix |
+| `--with-harness` | update even when customizations conflict: nothing to adapt, the usual update; otherwise a `system/harness` session adapts the changes, then updates (or says in the notifications what blocks). The automatic update does the same by itself |
 | `--smart` | used by the Update button: after the restart the server opens a `system/harness` session that applies the upgrade notes |
 | `--auto` | used by the automatic update (Settings -> Updates): after the restart, a notification says which upgrade notes are left to apply |
 
@@ -80,7 +81,7 @@ version already installed (`server/maxxing/release-signers`), checked before any
 stops (exit code `1`, a warning in the notifications feed and on Telegram) and the current version keeps running.
 `true` asks for a signature on every branch (also `beta` and `main`, whose commits are not signed: add your own
 keys with `gpg --import` or `gpg.ssh.allowedSignersFile`). In the mode `"stable"`, a server without `ssh-keygen` or
-with a git older than 2.34 cannot check: it says so and updates. `false` turns the check off;
+with a git older than 2.34 cannot check: it says so and updates. With `true`, such a server stops and `maxxing update` and `maxxing doctor` say what to install (or to turn the check off). `false` turns the check off;
 `maxxing doctor` and Settings -> Security tell whether the check is on.
 
 ## maxxing license
@@ -99,7 +100,7 @@ See [License](license).
 | Command | Effect |
 |---|---|
 | `maxxing video new DIR` | create a Remotion project in DIR (node_modules linked to the shared install) |
-| `maxxing video render [DIR] [--id Intro] [--out out/video.mp4]` | render a Remotion project with the background priority (through `maxxing heavy`) |
+| `maxxing video render [DIR] [--id Intro] [--out out/video.mp4] [--device auto\|NAME\|server]` | render a Remotion project: on one of your computers whose Compute function is on (Devices), else on this server with the background priority (through `maxxing heavy`) |
 | `maxxing video status` | Node.js, Remotion and the headless browser on this server (exit 1 if not ready) |
 | `maxxing pdf IN.html OUT.pdf` | print an HTML file or an `https://` URL to PDF (A4, backgrounds) |
 | `scrapling extract get\|fetch URL OUT.md` | fetch a page (HTTP / browser) to Markdown, text or HTML |
@@ -169,6 +170,9 @@ Remotion, the Whisper models, Garage). As root.
 | `maxxing cron tick` | start the missed runs and the retries that are due (what the server does every 5 minutes) |
 | `maxxing cron deleted` | the removed jobs that are kept |
 | `maxxing cron restore <id>` | put a removed job back |
+| `maxxing cron show <id>` | one job as JSON |
+| `maxxing cron edit <id> [--prompt\|--schedule\|--name\|--on\|--off ...] [--if-updated STAMP]` | change only the fields given |
+| `maxxing cron delete <id> [<id>...]` | remove jobs (kept, back with `cron restore`) |
 
 ## Notifications feed
 
@@ -198,6 +202,8 @@ Remotion, the Whisper models, Garage). As root.
 | `maxxing keys put-file NAME PATH [--note TEXT] [--no-expose] [--topics PATHS]` | store a secret **file** (keystore, service-account JSON, certificate; 1 byte to 1 MiB) read from `PATH`, or from stdin with `-`. A new file is exposed (the environment variable `NAME` holds its path in sessions and shell jobs) unless `--no-expose`; `--topics` as for `set`; never in the backup |
 | `maxxing keys get-file NAME [--output PATH] [--force]` | write the file to stdout, or to `PATH` (mode 600; refuses an existing path unless `--force`) |
 | `maxxing keys delete-file NAME` | remove a secret file |
+| `maxxing keys check-set NAME "command"` | give a key a health check: a shell command run with the key as `$NAME` (30 s at most, exit code 0 = it works), once a day by the server; a failure posts one notification naming the agents that use the key. `""` removes it. Refused in an agent's turn |
+| `maxxing keys check [NAME] [--json]` | run the checks now (all, or NAME): ok / FAILED and their output (300 characters, the value hidden); exit code 1 when one fails |
 | `maxxing keys encrypt` | seal the server's secrets on disk (as root): `secrets.json` becomes `secrets.json.cred`, encrypted by `systemd-creds` with this machine's key (and its TPM when systemd uses one), checked by decrypting it back before the clear file is removed. A copy kept of a once damaged `secrets.json` (`secrets.json.damaged-*`) is not sealed: it is named in a warning, to compare and delete. Refuses, changing nothing, when `systemd-creds` is missing (systemd older than 250) or the check fails. Nothing else changes: the server and every `maxxing` command read it as before. See [Security](15-security.md#secrets-sealed-on-disk-optional) for what it protects and what it does not |
 | `maxxing keys decrypt` | undo it: a clear `secrets.json` (mode 600) again. Needed before moving the state folder to another server |
 | `maxxing infra status` / `infra list [--kind K] [--all] [--json]` | the Infra inventory: sources, problems, every site / database / bucket / domain / server (last snapshot); `--all` includes hidden and system resources |
@@ -208,6 +214,7 @@ Remotion, the Whisper models, Garage). As root.
 | `maxxing infra bucket install` / `bucket create NAME [--public]` | S3 buckets on this server (Garage), keys in the vault as `S3_<NAME>_*` |
 | `maxxing infra server connect TARGET [--user U] [--port N] [--label L]` | connect another server: an address, or a Hostinger VPS id (see `infra list --kind server`) |
 | `maxxing infra server add NAME HOST [--user U] [--port N] [--key K] [--note T] [--label L] [--force]` | read another server over SSH with a key you already have (`server rename NAME LABEL`, `server remove NAME`, `server list`) |
+| `maxxing infra remote TOPIC [SERVER FOLDER] [--credentials] [--check] [--off]` | run a topic's sessions on another server of Infra over SSH (Claude Code there, in FOLDER); without SERVER: show it; `--off`: back on this server |
 | `maxxing infra domain add NAME` / `domain remove NAME` / `domain list` | domains added by hand (any registrar) |
 | `maxxing infra annotate ID [--project P] [--note T] [--hide\|--show]` | attach a resource to a project, note it, hide it |
 
@@ -233,10 +240,12 @@ OAuth sign-ins (state "To connect") are done in Settings -> MCP -> **Connect**. 
 | `maxxing agents list [--json]` | every agent: path, name, on/off, triggers, cost of the day |
 | `maxxing agents run AGENT [TASK] [--data] [--json]` | start it now (a new session); `--data`: the text is outside data, not a task; exit 1 when a limit refused it |
 | `maxxing agents send AGENT TEXT [--json]` | from an agent's session: hand work to another agent (the text is given as data; 3 hops at most) |
+| `maxxing agents ask AGENT QUESTION [--file PATH]... [--option LABEL]... [--json]` / `--list` / `--cancel ID` | ask the owner to review a deliverable: a card with the files, buttons and a comment box; the answer starts a new run of the agent (an agent asks for itself only) |
 | `maxxing agents on AGENT` / `off AGENT` | switch it on / off |
 | `maxxing agents silent AGENT` / `loud AGENT` | it works without notifying you (no Telegram, notifications already read, nothing unread) / back to normal |
 | `maxxing agents templates [--lang L] [--json]` | the ready-made agents (id, name, trigger) |
 | `maxxing agents create P/T/A --role TEXT\|--role-file F\|--template ID [--lang L] [--name N] [--model M] [--permission M] [--approvals] [--keys A,B] [--trust-outside] [--telegram] [--usd-per-day N] [--runs-per-hour N] [--domains H,H] [--writable D,D] [--mail ADDRESS] [--no-sandbox] [--off] [--json]` | create an agent in a topic (sandboxed unless `--no-sandbox`; `--template`: a ready-made agent, the other options override it; `--mail`: a mailbox for the agent - the one an e-mail template needs, or for a role-only agent read + drafts with the `maxxing mail` tool allowed) |
+| `maxxing agents check [AGENT] [--json]` | readiness of an agent (all without AGENT): keys, MCP servers, browser and devices, paths of its role, role size, its last 7 days; each problem with its fix. Exit code 0 when ready, 1 otherwise. In an agent's turn: itself only |
 | `maxxing agents show AGENT` | its settings, role, triggers, schedule jobs and webhook URLs (JSON, no secret) |
 | `maxxing agents set AGENT FIELD=VALUE... [--json FIELDS]` | change its settings (JSON values: `approvals=true`, `domains='["example.com"]'`, `limits.usd_per_day=3`, `model=sonnet`); `--json`: the fields as one JSON object. From the agent's own runs, what makes it less safe waits for your OK (see [Agents](30-agents.md)) |
 | `maxxing agents cron AGENT --schedule CRON [--prompt T] [--name N] [--json]` | add a schedule (a Claude job in the agent folder) |
@@ -244,6 +253,12 @@ OAuth sign-ins (state "To connect") are done in Settings -> MCP -> **Connect**. 
 | `maxxing agents webhook AGENT [--kind generic\|stripe\|shopify\|github] [--prompt T] [--levels L] [--match W] [--unsigned] [--json]` | add a webhook and print its URL (a generic one: also its signing secret, once; `--unsigned` for a service that cannot sign) |
 | `maxxing agents watch AGENT --source S [--levels L] [--match W] [--prompt T] [--json]` | start it on new feed events of a source |
 | `maxxing agents after AGENT OTHER [--on ok\|error\|any] [--match W] [--prompt T] [--json]` | start AGENT on the result of each automatic run of OTHER |
+| `maxxing agents need AGENT FIELD=VALUE... --why TEXT` | from the agent's own turns: ask the owner for an access (keys, domains, browser, devices, writable, limits...; list values are added); an Allow / Deny card, never applied by itself |
+| `maxxing agents later AGENT DELAY "TEXT" [--json]` / `--list` / `--cancel ID` | one run of the agent in DELAY (15m, 2h, 1d; 5 min to 7 days) with that instruction; at most 10 pending |
+| `maxxing agents teach AGENT "RULE" [--section NAME]` | add a dated rule of the owner to its role (default section `Owner's rules`); refused in its runs |
+| `maxxing agents propose-role AGENT FILE --why "REASON" [--json]` | propose a whole new role (FILE = the new CLAUDE.md): a card with Apply / Refuse for the owner (its runs: itself only) |
+| `maxxing agents role-history AGENT [--json]` | the kept versions of its role (the last 20) |
+| `maxxing agents role-restore AGENT N` | put version N of its role back (owner only) |
 | `maxxing agents export AGENT [-o FILE]` | the agent as a Claude Code agent file (`.claude/agents/<name>.md`) |
 | `maxxing agents import FILE --topic P/T [--name N]` | create an agent from a Claude Code agent file |
 | `maxxing agents sandbox-setup` | install what the agents' sandbox needs (root): `bubblewrap`, `socat`, the AppArmor profile |
@@ -292,7 +307,7 @@ one action). Harness creates them from a session; the definition is JSON (see th
 | `maxxing webhooks list [--json]` | every webhook and event: id, on/off, sentence, last call (`[needs its signing secret]` when a Stripe / Shopify / GitHub one has none) |
 | `maxxing webhooks show ID [--json] [--sign-secret]` | one of them, with its URL; `--sign-secret` prints the key that signs its calls (`X-Harness-Signature`) |
 | `maxxing webhooks add [--spec JSON]` | create one from its JSON definition (`--spec`, or JSON on stdin); prints its id and URL (a new generic webhook: also its signing secret, once; `"unsigned": true` in its trigger for a caller that cannot sign) |
-| `maxxing webhooks edit ID [--spec JSON]` | change it: the top-level keys given (`name`, `description`, `trigger`, `action`, `queue`, `report`, `enabled`) are replaced |
+| `maxxing webhooks edit ID [--spec JSON]` | change it: the top-level keys given (`name`, `description`, `trigger`, `action`, `queue`, `report`, `enabled`) are replaced; an edit that makes it a signed generic webhook (from another kind, or `unsigned` removed) prints its new signing secret, once; `unsigned` ticked on a signed generic webhook, or another `source` (other than `phone`), removes its old secret (a Stripe, Shopify or GitHub one then asks for its own) |
 | `maxxing webhooks describe ID "SENTENCE"` | the sentence shown on the page |
 | `maxxing webhooks on ID` / `off ID` / `remove ID` | switch on / off, delete (its calls and data too) |
 | `maxxing webhooks url ID` / `rotate ID` | print its URL / give it a new one (the old one stops at once) |
@@ -355,9 +370,10 @@ See [Harness Browser](33-browser.md).
 | `maxxing devices add [--os windows\|darwin\|linux\|android]` | a one-time code to connect a device (15 minutes), with the command to paste on it or the link for a phone |
 | `maxxing devices confirm ID [--refuse]` | accept a device waiting for your OK, or refuse it (it is disconnected and forgets this server) |
 | `maxxing devices remove ID` | remove a device: Claude can no longer use it, Harness Link there forgets this server |
+| `maxxing devices functions ID` | what Claude may use on the device now: its mode (`maxxing devices mode ID view\|power\|control`) and what the device itself turned off (there: `harness-link allow F`) |
 | `maxxing devices rename ID NAME` | rename a device |
-| `maxxing devices mode ID view\|control` | View only (Claude looks) or Control (Claude clicks and types) |
-| `maxxing devices screen ID N\|main` | a computer with several screens: the one Claude sees and uses (and Watch shows); `list` shows their numbers, `*` = the one used |
+| `maxxing devices mode ID view\|power\|control` | View only (Claude looks), Power (+ the computer's models, renders and connection) or Control (+ clicks, typing, terminal) |
+| `maxxing devices screen ID N\|main` | Harness Link before 0.2 with several screens: the one Claude sees and uses (and Watch shows); `list` shows their numbers, `*` = the one used. Harness Link 0.2 shows the screen of the active window by itself |
 | `maxxing devices access ID [--all] [--project NAME]... [--agent PATH]...` | who may use it: every project and agent, some projects, some agents (`projects/<p>/topics/<t>/agents/<a>`); none of them = nobody |
 
 `ID` = the device's id (`dev_…`) or its name. An agent also needs the device in its own settings. See [Devices](34-devices.md).
@@ -388,8 +404,8 @@ See [Local models](52-local-models.md).
 | `maxxing engines accounts [ENGINE] [--json]` / `accounts use ENGINE ID` | the subscription accounts of an engine (never a credential) / make one the active account |
 | `maxxing engines test ENGINE [--only WORD] [--json]` | run the conformance scenarios against an engine of your own (its folder, or its id in `<workspace>/engines`) |
 
-`ENGINE` = `claude-code`, `codex`, `opencode`, `kimi`, `deepseek-harness`, `qwen`, `copilot`, `vibe`, `grok` or
-`antigravity`. See [Engines](40-engines.md) and [Several accounts per engine](44-engine-accounts.md).
+`ENGINE` = `claude-code`, `codex`, `opencode`, `kimi`, `deepseek-harness`, `qwen`, `copilot`, `vibe`, `grok`,
+`antigravity` or `maxxing-code`. See [Engines](40-engines.md) and [Several accounts per engine](44-engine-accounts.md).
 
 ## Memory and sessions
 

@@ -125,6 +125,8 @@ type State = {
   /** Column being dragged by its grip (the layouts bar shows at the top); not persisted. */
   dragging: string | null
   setDragging: (key: string | null) => void
+  /** Session a layout just moved: the strip scrolls smoothly to show it, once; not persisted. */
+  reveal: string | null
   /** Drop beside a strip column: the line shows along every session of it (top key and side); not persisted. */
   dropBeside: { top: string; side: 'left' | 'right' } | null
   setDropBeside: (v: { top: string; side: 'left' | 'right' } | null) => void
@@ -170,6 +172,11 @@ type State = {
   /** Tabs view: one session on screen, the open ones as chips above it (the columns stay as they are). */
   tabs: boolean
   setTabs: (v: boolean) => void
+  /** The open sessions of the other project spaces of the Windows layout (features/desktop/focus.ts), by space
+   *  ('' = every project): each space has its own. */
+  spaces: Record<string, Pick<State, 'cols' | 'focused' | 'widths'>>
+  /** Leave space `from` (its open sessions are put away) for space `to` (its own come back). */
+  swapSpace: (from: string, to: string) => void
 }
 
 export type SessionShow = 'running' | 'unread'
@@ -343,7 +350,7 @@ export const useSessionsUI = create<State>()(
       toGrid: () => set((s) => ({ cols: normalizeCols(s.cols.map((c, i) => (i % 2 ? { ...c, below: true } : (({ below: _b, ...r }) => r as Col)(c)))) })),
       toColumns: () => set((s) => ({ cols: s.cols.map((c) => (({ below: _b, ...r }) => r as Col)(c)) })),
       applyLayout: (slots, move) =>
-        set((s) => ({ cols: arrange(s.cols, slots, move), widths: {}, focused: move?.key ?? s.focused })),
+        set((s) => ({ cols: arrange(s.cols, slots, move), widths: {}, focused: move?.key ?? s.focused, reveal: move?.key ?? null })),
       solo: (id) => {
         const { cols, focused } = get()
         // the column on screen is reused (same key: its place stays, only the session in it changes); else the
@@ -390,11 +397,21 @@ export const useSessionsUI = create<State>()(
       layoutPicker: null,
       setLayoutPicker: (layoutPicker) => set({ layoutPicker }),
       dragging: null,
+      reveal: null,
       setDragging: (dragging) => set(dragging ? { dragging } : { dragging, dropBeside: null, dropStack: null }),
       dropBeside: null,
       setDropBeside: (dropBeside) => {
         const cur = get().dropBeside
         if (cur?.top !== dropBeside?.top || cur?.side !== dropBeside?.side) set({ dropBeside })
+      },
+      spaces: {},
+      swapSpace: (from, to) => {
+        if (from === to) return
+        const s = get()
+        const next = s.spaces[to]
+        const spaces = { ...s.spaces, [from]: { cols: s.cols, focused: s.focused, widths: s.widths } }
+        delete spaces[to]
+        set({ spaces, cols: normalizeCols(next?.cols || []), focused: next?.focused ?? null, widths: next?.widths || {} })
       },
       dropStack: null,
       setDropStack: (dropStack) => {
@@ -430,6 +447,7 @@ export const useSessionsUI = create<State>()(
         showFavorites: s.showFavorites,
         showRecent: s.showRecent,
         recentCount: s.recentCount,
+        spaces: s.spaces,
       }),
       // Unknown values (older or edited storage) fall back to the defaults.
       merge: (persisted, current) => {
@@ -445,6 +463,10 @@ export const useSessionsUI = create<State>()(
         p.flatDesc = p.flatSort !== 'name'             // no reverse button: always the natural order
         if (!RECENT_COUNTS.includes(p.recentCount)) p.recentCount = 5
         if (!p.drill || typeof p.drill !== 'object') p.drill = { project: null, topic: null }
+        const spaces: State['spaces'] = {}
+        for (const [k, v] of Object.entries(p.spaces && typeof p.spaces === 'object' ? p.spaces : {}))
+          if (v && typeof v === 'object') spaces[k] = { cols: normalizeCols(Array.isArray(v.cols) ? v.cols : []), focused: typeof v.focused === 'string' ? v.focused : null, widths: v.widths && typeof v.widths === 'object' ? v.widths : {} }
+        p.spaces = spaces
         return p
       },
     },

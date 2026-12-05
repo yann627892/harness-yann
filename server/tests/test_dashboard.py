@@ -6,7 +6,7 @@ import types
 import pytest
 
 from _org_helpers import client, org  # noqa: F401
-from maxxing import config, crons, health
+from maxxing import config, crons, health, widgets
 
 
 @pytest.fixture
@@ -49,8 +49,8 @@ def test_builtins(client, org, fakes):
     crons.run_job(j["id"])
     ws = _by_id(client)
     # default layout: no usage, "Make it yours" last; duplicates and modules not set up hidden
-    assert list(ws) == ["activity", "server", "day", "tasks", "crons", "backup", "telegram", "shopify", "customize"]
-    assert {w for w, v in ws.items() if v["hidden"]} == {"crons", "backup", "telegram", "shopify"}
+    assert list(ws) == ["activity", "server", "day", "tasks", "crons", "backup", "telegram", "customize"]
+    assert {w for w, v in ws.items() if v["hidden"]} == {"crons", "backup", "telegram"}
     assert ws["crons"]["card"] is None and ws["customize"]["card"]["blocks"][1]["grid"] is True
     client.put("/api/dashboard/layout", json={"order": list(ws), "hidden": []})
     ws = _by_id(client)
@@ -60,19 +60,26 @@ def test_builtins(client, org, fakes):
         assert "updated" in w["card"]
     act = ws["activity"]["card"]
     stats = {s["label"]: s["value"] for s in act["blocks"][0]["items"]}
-    assert stats == {"Running": 1, "Unread": 1, "Today": 1}
-    assert [i["title"] for i in act["blocks"][1]["items"]] == ["Blog post", "Old"]
-    assert act["blocks"][1]["items"][0]["href"] == "/sessions/" + "a" * 36
-    assert "tone" not in act["blocks"][0]["items"][0]                       # None values stripped
+    assert {k: v for k, v in stats.items() if k != "Tokens today"} == {"Running": 1, "Unread": 1, "Today": 1}
+    assert all(s.get("icon") for s in act["blocks"][0]["items"])             # drawn as tiles
+    items = act["blocks"][1]["items"]
+    assert [i["title"] for i in items] == ["Blog post", "Old"]
+    assert items[0]["href"] == "/sessions/" + "a" * 36
+    assert items[0]["crumbs"] and items[0]["avatar"]["text"] == items[0]["crumbs"][0]
+    assert "tone" not in act["blocks"][0]["items"][2]                       # None values stripped
     t = ws["tasks"]["card"]
-    assert t["status"] == "warn" and t["blocks"][1]["items"][0]["status"] == "error"
+    assert [b["type"] for b in t["blocks"]] == ["rings", "stats", "list"]
+    ring = t["blocks"][0]["items"][0]
+    assert ring["value"] == 0 and len(ring["spark"]) == 7
+    late = t["blocks"][2]["items"][0]
+    assert t["status"] == "warn" and late["title"] == "Late" and late["badge"]["tone"] == "error"
     c = ws["crons"]["card"]
     assert c["status"] == "error" and c["blocks"][1]["items"][0]["title"] == "Nightly"
     assert c["blocks"][2]["type"] == "chart" and len(c["blocks"][2]["series"][0]["points"]) == 14
-    assert [b["type"] for b in ws["server"]["card"]["blocks"]][:3] == ["progress"] * 3
+    assert [b["type"] for b in ws["server"]["card"]["blocks"]][:3] == ["progress"] * 3      # no usage seen: server only
     cpu, mem, disk = ws["server"]["card"]["blocks"][:3]
     assert cpu["format"] == disk["format"] == "percent" and mem["unit"] == "GB" and "format" not in mem
-    assert ws["backup"]["card"]["blocks"][0]["value"] == "Not configured"
+    assert ws["backup"]["card"]["blocks"][0]["items"][0]["title"] == "Not configured"
     assert ws["telegram"]["card"]["blocks"][0]["items"][1]["value"] == "@acme_bot"
 
 
@@ -87,7 +94,7 @@ def test_missing_modules_are_isolated(client, org, monkeypatch):
     monkeypatch.setattr(health, "_systemctl_show_all", lambda names: {})
     ws = _by_id(client)
     assert ws["activity"]["card"] is None and "not available" in ws["activity"]["error"]
-    assert ws["telegram"]["error"] is None and ws["telegram"]["card"]["blocks"][0]["value"] == "Not configured"
+    assert ws["telegram"]["error"] is None and ws["telegram"]["card"]["blocks"][0]["items"][0]["title"] == "Not configured"
     assert ws["tasks"]["error"] is None
 
 
@@ -150,8 +157,57 @@ def test_backup_and_usage(client, org, fakes, monkeypatch):
     b = ws["backup"]["card"]
     assert b["status"] == "ok" and b["blocks"][0]["items"][0]["value"] == "1 h ago"
     assert b["blocks"][0]["items"][1]["value"] == 12
-    u = ws["usage"]["card"]
-    assert u["status"] == "warn" and u["blocks"][0]["value"] == 85.0 and "hint" not in u["blocks"][1]
+    assert "usage" not in ws                                                  # merged into Server and usage
+    u = ws["server"]["card"]
+    assert u["title"] == "Server and usage" and u["blocks"][0]["type"] == "rings"
+    five, week = u["blocks"][0]["items"]
+    assert u["status"] in ("warn", "error") and five["value"] == 85.0 and five["tone"] == "warn" and "hint" not in week
+    assert [b["type"] for b in u["blocks"][1:4]] == ["progress"] * 3
+
+
+def test_codex_plan_windows_on_the_server_card(client, org, fakes, monkeypatch):
+    """Codex on a ChatGPT plan: the windows its rollout prints (token_count.rate_limits) become the usage rings."""
+    from maxxing import providers
+    from maxxing.engines import codex
+    monkeypatch.setattr(health, "engine_usage", lambda: {"id": "codex", "label": "Codex", "model": "gpt-5",
+                                                         "provider": "chatgpt", "provider_label": "ChatGPT", "quota": None})
+    monkeypatch.setattr(providers, "get", lambda pid: {"id": pid, "quota": "chatgpt"})
+    assert widgets.server()["title"] == "Server"                                # nothing seen yet: the server alone
+    now = time.time()
+    codex.record_rate_limits({"primary": {"used_percent": 42.0, "window_minutes": 300, "resets_at": now + 3600},
+                              "secondary": {"used_percent": 97, "window_minutes": 10080, "resets_at": now - 1},
+                              "plan_type": "plus"})
+    codex.record_rate_limits({"primary": {"used_percent": "x"}})               # junk: the last good reading stays
+    card = widgets.server()
+    ring = card["blocks"][0]
+    assert ring["title"] == "Codex · Plus" and [r["value"] for r in ring["items"]] == [42.0, 0.0]   # past reset: 0
+    assert [r["label"] for r in ring["items"]] == ["5-hour window", "7-day window"]
+    codex.account_clear()                                                       # signed out: not the old account's
+    assert codex.limits() is None and widgets.server()["title"] == "Server"
+    codex.record_rate_limits({"primary": {"used_percent": 5, "window_minutes": 300}})
+    codex.account_apply({"tokens": {"refresh_token": "r"}})                     # another account
+    assert codex.limits() is None
+
+
+def test_codex_limits_damaged_file_keeps_the_server_card(client, org, fakes, monkeypatch):
+    """A damaged limits.json (plan not a text, minutes not a number) neither breaks the card nor hides CPU/disk."""
+    import json
+    from maxxing import providers
+    from maxxing.engines import codex
+    monkeypatch.setattr(health, "engine_usage", lambda: {"id": "codex", "label": "Codex", "model": "gpt-5",
+                                                         "provider": "chatgpt", "provider_label": "ChatGPT", "quota": None})
+    monkeypatch.setattr(providers, "get", lambda pid: {"id": pid, "quota": "chatgpt"})
+    f = codex.limits_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"at": 1, "windows": [{"pct": 50, "minutes": "abc"}, {"pct": 10, "minutes": True}],
+                             "plan": 5}))
+    lim = codex.limits()
+    assert lim["plan"] == "" and [w["minutes"] for w in lim["windows"]] == [None, None]
+    ring = widgets.server()["blocks"][0]
+    assert ring["title"] == "Codex" and [r["value"] for r in ring["items"]] == [50.0, 10.0]
+    monkeypatch.setattr(widgets, "_usage_blocks", lambda force: 1 / 0)          # any other failure: the server alone
+    card = widgets.server()
+    assert card["title"] == "Server" and [b["label"] for b in card["blocks"][:3]] == ["CPU", "Memory", "Disk"]
 
 
 def test_layout_and_extensions(client, org, fakes):
@@ -264,7 +320,7 @@ def test_crons_cards_cached_until_their_files_change(client, org, fakes, monkeyp
 
 
 def test_default_layout_and_customize(client, org, fakes, monkeypatch):
-    from maxxing import extensions, shopify as shop
+    from maxxing import extensions
     # a saved layout is kept as it is; a widget it does not know comes after, "Make it yours" stays last
     client.put("/api/dashboard/layout", json={"order": ["server", "activity"], "hidden": ["activity"]})
     d = config.workspace() / "extensions" / "sales"
@@ -279,10 +335,13 @@ def test_default_layout_and_customize(client, org, fakes, monkeypatch):
     config.update_config(language="fr")
     assert next(w for w in client.get("/api/dashboard").json()["widgets"] if w["id"] == "sales")["title"] == "Ventes"
     assert next(e for e in client.get("/api/extensions").json() if e["id"] == "sales")["name"] == "Ventes"
-    # Shopify set up: shown by default
-    config.update_config(dashboard={"order": [], "hidden": []})
-    monkeypatch.setattr(shop, "configured", lambda: True)
-    assert not next(w for w in client.get("/api/dashboard").json()["widgets"] if w["id"] == "shopify")["hidden"]
+    # the old "Claude usage" card shown, "Server" hidden: "Server and usage" stays on screen; ids it no longer knows
+    # ("usage", the removed Shopify card) are dropped
+    client.put("/api/dashboard/layout", json={"order": ["usage", "server", "shopify"], "hidden": ["server"]})
+    ws = {w["id"]: w for w in client.get("/api/dashboard").json()["widgets"]}
+    assert "usage" not in ws and "shopify" not in ws and ws["server"]["hidden"] is False
+    client.put("/api/dashboard/layout", json={"order": ["usage", "server"], "hidden": ["usage", "server"]})
+    assert next(w for w in client.get("/api/dashboard").json()["widgets"] if w["id"] == "server")["hidden"] is True
     # the examples open a new session in the Harness topic with the request typed in
     card = client.get("/api/dashboard/widgets/customize").json()["card"]
     hrefs = [i["href"] for i in card["blocks"][1]["items"]]
@@ -417,3 +476,56 @@ def test_usage_times_in_the_workspace_time_zone(client, org, monkeypatch):
     assert widgets._reset(at) == local.strftime("%H:%M" if local.date() == today else "%d/%m %H:%M")
     later = at + 3 * 86400
     assert widgets._reset(later) == dt.datetime.fromtimestamp(later, ZoneInfo("Asia/Kathmandu")).strftime("%d/%m %H:%M")
+
+
+def test_two_layout_saves_at_once_both_keep_their_change(client, org, monkeypatch):
+    from maxxing.api import dashboard as dash
+    real = config._lock
+
+    class Late:                                    # another save gets in just before this one takes the lock
+        done = False
+
+        def __enter__(self):
+            if not Late.done:
+                Late.done = True
+                monkeypatch.setattr(config, "_lock", real)
+                dash._save(desk=[{"id": "server", "x": 1, "y": 2, "w": 300, "h": 200}])
+            return real.__enter__()
+
+        def __exit__(self, *a):
+            return real.__exit__(*a)
+
+    monkeypatch.setattr(config, "_lock", Late())
+    dash._save(spans={"server": 3})
+    saved = config.load_config()["dashboard"]
+    assert saved["spans"] == {"server": 3} and [it["id"] for it in saved["desk"]] == ["server"]
+
+
+def test_layout_keeps_widths_and_desktop_widgets(client, org):
+    ids = [w["id"] for w in client.get("/api/dashboard").json()["widgets"]]
+    assert client.put("/api/dashboard/layout", json={"order": ids, "hidden": ["server"],
+                                                     "spans": {"server": 3, "activity": 9, "x" * 80: 2}}).json() == {"ok": True}
+    assert config.load_config()["dashboard"]["spans"] == {"server": 3}
+    # a client that does not know widths (order + hidden only) keeps them
+    client.put("/api/dashboard/layout", json={"order": ids, "hidden": ["server"]})
+    assert config.load_config()["dashboard"]["spans"] == {"server": 3}
+    body = client.get("/api/dashboard").json()
+    server = next(w for w in body["widgets"] if w["id"] == "server")
+    assert server["span"] == 3 and server["hidden"] is True and server["card"] is None
+    assert client.get("/api/dashboard/desk").json() == {"items": []}
+
+    # on the desktop: placed once, boxes clamped; a hidden widget keeps its card there
+    items = [{"id": "server", "x": 40, "y": -5, "w": 10, "h": 300}, {"id": "server", "x": 1, "y": 1, "w": 300, "h": 300},
+             {"id": "ghost", "x": 0, "y": 0, "w": 300, "h": 200}, {"id": "activity", "x": "a"}]
+    assert client.put("/api/dashboard/desk", json={"items": items}).json() == {"ok": True}
+    assert client.get("/api/dashboard/desk").json()["items"] == [
+        {"id": "server", "x": 40, "y": 0, "w": 200, "h": 300}, {"id": "ghost", "x": 0, "y": 0, "w": 300, "h": 200}]
+    body = client.get("/api/dashboard").json()
+    server = next(w for w in body["widgets"] if w["id"] == "server")
+    assert server["hidden"] is True and server["card"]["blocks"] and "_desk" not in server
+    # the layout of the home page does not touch it
+    client.put("/api/dashboard/layout", json={"order": ids, "hidden": [], "spans": {}})
+    saved = config.load_config()["dashboard"]
+    assert "spans" not in saved and [it["id"] for it in saved["desk"]] == ["server", "ghost"]
+    client.put("/api/dashboard/desk", json={"items": []})
+    assert "desk" not in config.load_config()["dashboard"]

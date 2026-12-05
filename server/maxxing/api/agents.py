@@ -117,9 +117,11 @@ class AgentIn(BaseModel):
     subagent: Optional[bool] = None
     chat_model: Optional[str] = Field(default=None, max_length=80)   # its model ("" = model)
     subagent_model: Optional[str] = Field(default=None, max_length=80)   # its sub-agents' model ("" = the server's)
+    fallback: Optional[list[str]] = Field(default=None, max_length=4)   # engines its runs carry on with (fallback.py)
     mail: Optional[list[dict]] = Field(default=None, max_length=10)    # mailboxes of the E-mail page (mail/access.py)
     browser: Optional[dict] = None          # its own browser (maxxing/browser): {enabled, web, sites, profile, ask, wait_min, downloads}
     devices: Optional[list[str]] = Field(default=None, max_length=30)   # the person's devices it may use (maxxing/devices)
+    mcp: Optional[list[str]] = Field(default=None, max_length=20)   # MCP servers loaded in each of its turns (pinned)
 
 
 def _fields(body: AgentIn) -> dict:
@@ -235,6 +237,15 @@ def get_agent(project: str, topic: str, name: str):
     return {**a, "crons": agents.cron_jobs(a["path"])}
 
 
+@router.get("/{project}/{topic}/{name}/check")
+def check_agent(project: str, topic: str, name: str):
+    """Its readiness (agent_check.py): what would stop its runs, each with how to fix it."""
+    from .. import agent_check
+    path = _existing(project, topic, name)
+    with _errors():
+        return agent_check.check(path)
+
+
 @router.get("/{project}/{topic}/{name}/media-roots")
 def agent_media_roots(project: str, topic: str, name: str):
     """The folders whose files the agent's answers may show on its page (agent_guard.media_roots)."""
@@ -263,6 +274,26 @@ def export_agent(project: str, topic: str, name: str):
     return PlainTextResponse(agent_format.export_md(_existing(project, topic, name)),
                              media_type="text/markdown; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{name}.md"'})
+
+
+@router.get("/{project}/{topic}/{name}/role/history")
+def role_history(project: str, topic: str, name: str):
+    """The kept versions of its role (agent_role.py), newest first."""
+    from .. import agent_role
+    return {"versions": agent_role.history(_existing(project, topic, name))}
+
+
+class RoleRestoreIn(BaseModel):
+    version: int = Field(ge=1)
+
+
+@router.post("/{project}/{topic}/{name}/role/restore")
+def role_restore(project: str, topic: str, name: str, body: RoleRestoreIn):
+    from .. import agent_role
+    try:
+        return agent_role.restore(_existing(project, topic, name), body.version, by="owner")
+    except agent_role.RoleError as e:
+        raise HTTPException(e.status, detail={"error": e.code, "message": e.message}) from None
 
 
 @router.post("/{project}/{topic}/{name}/runs/{sid}/continue")
@@ -301,6 +332,28 @@ def run_agent(project: str, topic: str, name: str, body: RunIn):
                             detail={"error": getattr(e, "code", "run_failed"), "message": str(e)}) from None
 
 
+@router.get("/{project}/{topic}/{name}/reviews")
+def agent_reviews(project: str, topic: str, name: str):
+    """The agent's review requests (`maxxing agents ask`): waiting ones and those answered, cancelled or expired."""
+    from .. import agent_reviews as reviews
+    with _errors():
+        return {"reviews": reviews.list_reviews(_existing(project, topic, name))}
+
+
+class ReviewAnswerIn(BaseModel):
+    option: str = Field(..., max_length=100)
+    comment: str = Field("", max_length=8000)
+
+
+@router.post("/{project}/{topic}/{name}/reviews/{rid}")
+def answer_review(project: str, topic: str, name: str, rid: str, body: ReviewAnswerIn):
+    """The owner answers a review request: an option + a comment; a new run of the agent starts with them."""
+    from .. import agent_reviews as reviews
+    path = _existing(project, topic, name)
+    with _errors():
+        return reviews.answer(path, rid, body.option, body.comment, by="web")
+
+
 @router.post("/{project}/{topic}/{name}/chat/new")
 def agent_new_chat(project: str, topic: str, name: str):
     """The next message of the owner starts a new conversation."""
@@ -308,7 +361,7 @@ def agent_new_chat(project: str, topic: str, name: str):
 
 
 class SeenIn(BaseModel):
-    errors: bool = False                     # also its last failed run (marked as read on purpose, not by opening it)
+    errors: bool = False                     # also its errors: last failed run, open alerts (opening it, its menu)
 
 
 @router.post("/{project}/{topic}/{name}/seen")
@@ -328,6 +381,15 @@ def add_webhook(project: str, topic: str, name: str, body: WebhookIn):
     with _errors():
         return agents.add_webhook(agents.agent_path(project, topic, name), body.kind, body.prompt or "", body.levels or [],
                                   body.match or "", unsigned=body.unsigned)
+
+
+@router.delete("/{project}/{topic}/{name}/later/{lid}")
+def cancel_later(project: str, topic: str, name: str, lid: str):
+    """Cancel one of the agent's pending follow-ups (`maxxing agents later`)."""
+    with _errors():
+        if not agents.later_cancel(agents.agent_path(project, topic, name), lid):
+            raise agents.AgentError(404, "not_found", "No such follow-up (already started or cancelled)")
+    return {"ok": True}
 
 
 @router.post("/{project}/{topic}/{name}/crons")
@@ -360,6 +422,7 @@ async def _loop() -> None:
                 await asyncio.to_thread(agents.scan_feed)
                 await asyncio.to_thread(agents.flush_waiting)
                 await asyncio.to_thread(agents.retry_limits)
+                await asyncio.to_thread(agents.fire_later)
             if agents.debouncer.pending:
                 await asyncio.to_thread(agents.flush_due)
         except asyncio.CancelledError:

@@ -4,6 +4,8 @@
 //   (&prompt=<text>: typed in its composer, e.g. the dashboard's "Make it yours" examples)
 //   path alone → reveal the topic in the tree · open → other open columns (shareable layout).
 // /sessions/solo/<id> → one full-screen column (detached window) · /sessions/<id> → redirect.
+import { useFocusProject } from '@/features/desktop/focus'
+import { useInFront } from '@/features/desktop/on'
 import * as React from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { Columns2, Keyboard, LayoutGrid, MessageSquarePlus, MessagesSquare, PanelLeftOpen } from 'lucide-react'
@@ -91,6 +93,19 @@ function Workspace() {
   const focusedId = focusedCol?.kind === 'session' ? focusedCol.id : null
   const { data: focusedSession } = useSessionSeeded(focusedId)
   const paramPath = params.get('path')
+  // A project space of the Windows layout holds its project's sessions only: one of another project that got
+  // here (opened from the palette, a mention) leaves, and its address takes the desktop to its own space.
+  const focusProject = useFocusProject()
+  const inFront = useInFront()
+  React.useEffect(() => {
+    if (!focusProject || !sessions) return
+    const inside = (p: string) => p.startsWith(`projects/${focusProject}/`)
+    const st = useSessionsUI.getState()
+    for (const c of st.cols) {
+      const p = c.kind === 'new' ? c.path : sessions.find((x) => x.id === c.id)?.path
+      if (p !== undefined && !inside(p)) st.close(c.key)
+    }
+  }, [focusProject, sessions, cols])
   const currentTopic = focusedCol?.kind === 'new' ? focusedCol.path : (focusedSession?.path ?? paramPath)
 
   // new=1&prompt=<text>: put the text in the new column's draft before the composer mounts (read at its first render).
@@ -155,6 +170,8 @@ function Workspace() {
   // State → URL (desktop): the focused column + the other open sessions, replace-only.
   React.useEffect(() => {
     if (mobile || agentRun) return // leaving for the Agents page (above)
+    // a window of the desktop behind another: the address bar is the front window's, ours is written once in front
+    if (!inFront) return
     // the state as it is now, not as rendered: a link just opened by the effect above (same pass) must not be
     // replaced by the session that was in front before it
     const st = useSessionsUI.getState()
@@ -172,7 +189,7 @@ function Workspace() {
     if (others.length) next.set('open', others.join(','))
     const s = next.toString()
     if (s !== params.toString()) navigate({ search: s ? `?${s}` : '' }, { replace: true })
-  }, [mobile, focusedCol, focusedSession?.path, cols]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mobile, focusedCol, focusedSession?.path, cols, inFront]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const mobileOpen = mobile && (!!params.get('session') || params.get('new') === '1') && !!focusedCol
   // Phone: a session brought in front from another device (openSync) is the one shown: the URL follows it.
@@ -547,6 +564,23 @@ function Workspace() {
       }
     lastRects.current = now
   }, [tabs, cols.map((c) => c.key + (c.below ? 'v' : '') + (c.wide ? 'w' : '') + (c.half ? 'h' : '') + (widths[c.key] ?? '')).join(' ')]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A layout that moved a session (its grip's picker, a drop on the layouts bar) brings it into view: the strip
+  // scrolls smoothly, just enough to show it whole. (offsetLeft: where it ends up, not where its slide starts.)
+  const reveal = useSessionsUI((s) => s.reveal)
+  React.useLayoutEffect(() => {
+    if (!reveal) return
+    useSessionsUI.setState({ reveal: null })
+    const st = strip.current
+    const el = colEl(reveal)
+    if (tabs || mobile || !st || !el || el.offsetParent !== st) return
+    const from = st.scrollLeft
+    const to = from + st.clientWidth
+    const l = el.offsetLeft
+    const r = l + el.offsetWidth
+    const left = l < from ? l : r > to ? Math.min(l, r - st.clientWidth) : from
+    if (Math.abs(left - from) >= 1) st.scrollTo({ left, behavior: reducedMotion() ? 'auto' : 'smooth' })
+  }, [reveal]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Resizing: the column handle (width of a grid column) and the row handle (height split of stacked sessions) set
   // the grid template live, then save it.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import pytest
 from conftest import wait_for
 from maxxing import security
 from maxxing.api import devices as devices_api
-from maxxing.devices import asks, dist, store, turns
+from maxxing.devices import asks, dist, store, tools, turns
 
 T = "projects/acme/topics/blog"
 A = "projects/acme/topics/blog/agents/writer"
@@ -45,6 +46,7 @@ class FakeDevice:
     def __init__(self, ws, os_name="android", caps=None, screen=(1080, 2400), screens=None) -> None:
         self.ws, self.os, self.caps, self.screen = ws, os_name, caps or CAPS_PHONE, screen
         self.screens, self.display = screens or [], 0          # several screens: [(w, h)], the first is the main one
+        self.focus = -1                                        # cap follow: the screen of the active window
         self.got: list[dict] = []
         self.errors: dict[str, tuple[str, str]] = {}
         self.unpaired = False
@@ -85,13 +87,22 @@ class FakeDevice:
                 code, msg = self.errors[t]
                 ws.send_json({"t": "err", "id": rid, "code": code, "message": msg})
                 continue
+            if "follow" in self.caps and self.screens and t in ("shot", "input"):    # as Harness Link 0.2 (screen.go)
+                want = m.get("display")
+                if want is None and t == "shot" and not m.get("crop") and self.focus >= 0:
+                    want = self.focus
+                if isinstance(want, int) and want != self.display:
+                    self.display = want if 0 <= want < len(self.screens) else 0
+                    self.screen = self.screens[self.display]
+                    self.hello()
+                w, h = self.screen
             if t == "shot":
                 sw = min(int(m.get("max_w") or w), w)
                 sh = round(h * sw / w)
                 if m.get("crop"):
                     sw, sh = m["crop"]["w"] * 2, m["crop"]["h"] * 2
                 ws.send_json({"t": "ok", "id": rid, "jpeg": base64.b64encode(b"\xff\xd8JPEG" + bytes([len(self.got) % 250])).decode(),
-                              "w": sw, "h": sh, "sw_screen": w, "sh_screen": h})
+                              "w": sw, "h": sh, "sw_screen": w, "sh_screen": h, "display": self.display})
             elif t == "tree":
                 ws.send_json({"t": "ok", "id": rid, "sw": m.get("sw"), "sh": m.get("sh"), "nodes": [
                     {"id": "n1", "role": "button", "text": "Send", "desc": "", "b": [10, 20, 100, 40], "click": True},
@@ -328,7 +339,7 @@ def test_removed_from_the_cli_the_app_is_told_too(dv):
 
 @pytest.mark.parametrize("name,args", [("zoom", {"x": 10, "y": 10, "w": float("nan"), "h": 50}),
                                        ("zoom", {"x": 10, "y": 10, "w": 50, "h": float("nan")}),
-                                       ("screen", {"screen": float("inf")})])
+                                       ("screenshot", {"screen": float("inf")})])
 def test_a_number_that_is_not_finite_is_refused(dv, name, args):
     p = _pair(dv, "linux", "laptop", CAPS_PC)
     did = p["device_id"]
@@ -356,14 +367,14 @@ def test_claude_switches_the_screen_itself(dv, capsys):
         assert "0 Display 1 1512x982 main" in listed and "1 Display 2 2560x1440" in listed and "you see 0" in listed
         _call(dv, "sess0s", "screenshot", {"device": did}, tok)
         assert "outside" in _text(_call(dv, "sess0s", "click", {"device": did, "x": 1300, "y": 10}, tok))
-        r = _call(dv, "sess0s", "screen", {"device": did, "screen": 1}, tok)
+        r = _call(dv, "sess0s", "screenshot", {"device": did, "screen": 1}, tok)
         assert not r.get("isError"), r
         assert dev.display == 1 and "Now on screen 1 (Display 2)" in _text(r) and "1280x720 picture" in _text(r)
         assert dv.get("/api/devices").json()["devices"][0]["display"] == 1          # the menus follow
         assert not _call(dv, "sess0s", "click", {"device": did, "x": 1270, "y": 10}, tok).get("isError")
-        assert "no screen 5" in _text(_call(dv, "sess0s", "screen", {"device": did, "screen": 5}, tok))
+        assert "no screen 5" in _text(_call(dv, "sess0s", "screenshot", {"device": did, "screen": 5}, tok))
         store.update(did, mode="view")                                              # looking: allowed in view only
-        assert not _call(dv, "sess0s", "screen", {"device": did, "screen": -1}, tok).get("isError")
+        assert not _call(dv, "sess0s", "screenshot", {"device": did, "screen": -1}, tok).get("isError")
         assert dev.display == 0
         capsys.readouterr()
         assert cli.main(["devices", "list"]) == 0
@@ -377,6 +388,34 @@ def test_claude_switches_the_screen_itself(dv, capsys):
 
 
 # ---- tools -------------------------------------------------------------------------------------------------------------
+def test_an_action_without_its_screenshot_never_lets_a_click_land_blind(dv):
+    """`look: false` saves the picture of an action; a click (or any position) then waits for a new one, a blind
+    click is never followed by typing, and keys go blind at most MAX_BLIND times in a row."""
+    p = _pair(dv, "linux", "laptop", CAPS_PC)
+    did = p["device_id"]
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "linux", CAPS_PC, (1280, 720)).start()
+        _online(dv, did)
+        tok = turns.write_turn("sessbl", T)
+        _call(dv, "sessbl", "screenshot", {"device": did}, tok)
+        shots = len(dev.of("shot"))
+        r = _call(dv, "sessbl", "click", {"device": did, "x": 10, "y": 10, "look": False}, tok)
+        assert not r.get("isError") and all(c["type"] == "text" for c in r["content"]) and len(dev.of("shot")) == shots
+        n = len(dev.of("input"))
+        for name, args in (("click", {"x": 20, "y": 20}), ("type", {"text": "hi"}), ("scroll", {"x": 5, "y": 5, "dy": 1})):
+            r = _call(dv, "sessbl", name, {"device": did, **args}, tok)
+            assert r["isError"] and "Look first" in _text(r), name
+        assert len(dev.of("input")) == n                                  # nothing reached the device
+        assert _call(dv, "sessbl", "wait", {"device": did, "s": 0.5}, tok)["content"][0]["type"] == "image"
+        assert not _call(dv, "sessbl", "click", {"device": did, "x": 20, "y": 20}, tok).get("isError")
+        # keys in a row: blind, then a picture anyway once MAX_BLIND is reached
+        kinds = [_call(dv, "sessbl", "key", {"device": did, "keys": "tab", "look": False}, tok)["content"][0]["type"]
+                 for _ in range(tools.MAX_BLIND + 1)]
+        assert kinds == ["text"] * tools.MAX_BLIND + ["image"]
+        _call(dv, "sessbl", "type", {"device": did, "text": "a", "look": False}, tok)
+        assert _call(dv, "sessbl", "click", {"device": did, "x": 1, "y": 1}, tok)["isError"]
+
+
 def test_screenshot_scales_and_actions_use_its_pixels(dv):
     p = _pair(dv, "linux", "laptop", CAPS_PC)
     with _ws(dv, p["token"]) as ws:
@@ -998,6 +1037,27 @@ def test_a_failed_download_of_harness_link_is_a_devices_error(mx, monkeypatch, f
     assert (e.value.status, e.value.code) == (502, "download")
 
 
+def test_disk_full_while_caching_harness_link_is_said(mx, monkeypatch):
+    import errno
+    import hashlib
+
+    import httpx
+    from maxxing.devices import DevicesError, dist
+    data = b"apk bytes"
+    monkeypatch.delenv("MAXXING_LINK_BIN_DIR", raising=False)
+    monkeypatch.setattr(dist, "manifest", lambda: {"version": "9.9.9", "url": "http://x.invalid/{name}",
+                                                   "files": {"harness-link.apk": hashlib.sha256(data).hexdigest()}})
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(200, content=data,
+                                                                         request=httpx.Request("GET", url)))
+
+    def full(path, payload):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(dist, "_replace_bytes", full)
+    with pytest.raises(DevicesError) as e:
+        dist.app_file("android")
+    assert (e.value.status, e.value.code) == (507, "disk") and "No space left" in e.value.message
+
+
 def test_a_slow_download_does_not_hold_up_another_app_already_cached(mx, monkeypatch):
     import hashlib
     import threading
@@ -1041,12 +1101,21 @@ def test_a_cached_app_is_hashed_once_until_it_changes(mx, monkeypatch):
     cache = home() / "bin" / "1.1-harness-link-linux-amd64"
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_bytes(data)
-    calls, real = [], hashlib.file_digest
+    # a file just written is hashed again (a rewrite within the precision of the file dates would not be seen)
+    monkeypatch.setattr(dist, "FRESH_NS", 10**12)
+    seen, real = [], hashlib.file_digest
+    monkeypatch.setattr(hashlib, "file_digest", lambda *a, **k: seen.append(1) or real(*a, **k))
+    assert dist.app_file("linux-amd64") == cache and dist.app_file("linux-amd64") == cache and len(seen) == 2
+    monkeypatch.setattr(dist, "FRESH_NS", 50_000_000)
+    time.sleep(0.1)
+    calls = []
     monkeypatch.setattr(hashlib, "file_digest", lambda *a, **k: calls.append(1) or real(*a, **k))
     for _ in range(5):
         assert dist.app_file("linux-amd64") == cache
     assert len(calls) == 1
+    st = cache.stat()
     cache.write_bytes(b"z" * 4096)                 # changed on disk: hashed again, refused, downloaded again
+    os.utime(cache, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))   # within one clock tick the date would not move
     import httpx
     monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(200, content=data,
                                                                          request=httpx.Request("GET", url)))
@@ -1099,3 +1168,115 @@ def test_a_damaged_actions_log_does_not_stop_the_log(dv):
     p.write_bytes(b'{"at": 1, "tool": "old"}\n\xff\xfe broken\n')
     store.log_action("dev_x", "click", {"x": 1}, True, 3)
     assert json.loads(p.read_text(errors="replace").strip().split("\n")[-1])["tool"] == "click"
+
+
+def test_harness_link_follows_the_active_window(dv, capsys):
+    """Harness Link 0.2 (cap follow): the screen of the active window, nothing to choose; a click goes to the screen of
+    Claude's last picture; screenshot `screen` looks at another one; no display frame, no choice in the menus."""
+    from maxxing import cli
+    caps = CAPS_PC + ["follow"]
+    p = _pair(dv, "darwin", "mac", caps)
+    did = p["device_id"]
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "darwin", caps, screens=[(1512, 982), (2560, 1440)]).start()
+        _online(dv, did)
+        tok = turns.write_turn("sessfw", T)
+        listed = _text(_call(dv, "sessfw", "devices", token=tok))
+        assert "screenshots follow the active window" in listed
+        dev.focus = 1                                          # the person works on the second screen
+        r = _call(dv, "sessfw", "screenshot", {"device": did}, tok)
+        assert dev.display == 1 and "Screen 1 (Display 2) of 2" in _text(r) and "void" not in _text(r), _text(r)
+        dev.focus = 0                                          # the focus moves before Claude clicks
+        r = _call(dv, "sessfw", "click", {"device": did, "x": 1270, "y": 10}, tok)
+        assert dev.of("input")[-1]["display"] == 1             # the click stays on the screen of the picture
+        assert dev.display == 0 and "the active window is there now" in _text(r), _text(r)   # its picture follows
+        r = _call(dv, "sessfw", "zoom", {"device": did, "x": 10, "y": 10, "w": 100, "h": 100}, tok)
+        assert dev.of("shot")[-1]["display"] == 0 and not r.get("isError")
+        r = _call(dv, "sessfw", "screenshot", {"device": did, "screen": 1}, tok)
+        assert dev.of("shot")[-1]["display"] == 1 and "Screen 1 (Display 2) of 2." in _text(r)
+        assert "no screen 5" in _text(_call(dv, "sessfw", "screenshot", {"device": did, "screen": 5}, tok))
+        assert not dev.of("display")                           # Harness never sends a screen choice to it
+        assert (store.get(did) or {}).get("display") in (None, -1)
+        capsys.readouterr()
+        assert cli.main(["devices", "screen", did, "1"]) == 0 and "nothing to choose" in capsys.readouterr().out
+
+
+def test_a_secret_ask_saves_the_value_in_the_vault_and_never_tells_it(monkeypatch):
+    import asyncio
+    from maxxing import vault
+    from maxxing.devices import asks, tools
+    monkeypatch.setattr(asks, "_announce", lambda d: None)
+    dev = {"id": "dev1", "name": "PC"}
+    vault.delete("SITE_COOKIE")
+
+    async def go():
+        with pytest.raises(asks.AskError):
+            await asks.ask("sess09", "web", dev, "go", key="bad name")
+        t = asyncio.create_task(asks.ask("sess09", "web", dev, "Paste the session cookie", key="SITE_COOKIE"))
+        await asyncio.sleep(0.05)
+        a = asks.pending(session="sess09")[0]
+        assert a["key"] == "SITE_COOKIE" and a["key_exists"] is False
+        with pytest.raises(asks.AskError) as e:
+            asks.decide(a["id"], "done")
+        assert e.value.code == "value_required"
+        done = asks.decide(a["id"], "done", "", "s3cr3t-cookie-value")
+        assert done["saved"] is True and "s3cr3t" not in json.dumps(done)
+        assert vault.get("SITE_COOKIE") == "s3cr3t-cookie-value"
+        d = await t
+        said = json.dumps(await tools._answer("dev1", dev, d))
+        assert "SITE_COOKIE" in said and "s3cr3t" not in said
+        # handed back without a value (live view): Claude is told nothing was saved
+        t = asyncio.create_task(asks.ask("sess09", "web", dev, "again", key="SITE_COOKIE"))
+        await asyncio.sleep(0.05)
+        assert asks.pending(session="sess09")[0]["key_exists"] is True
+        asks.decide_device("dev1", "done")
+        said = json.dumps(await tools._answer("dev1", dev, await t))
+        assert "was not saved" in said and vault.get("SITE_COOKIE") == "s3cr3t-cookie-value"
+    try:
+        asyncio.run(go())
+    finally:
+        vault.delete("SITE_COOKIE")
+
+
+def test_a_secret_ask_refuses_the_name_of_a_secret_file(monkeypatch):
+    """A secret file's name was accepted, then the answer failed with name_taken and the card could only be skipped."""
+    import asyncio
+    from maxxing import vault_files
+    from maxxing.devices import asks
+    monkeypatch.setattr(asks, "_announce", lambda d: None)
+    vault_files.put("SITE_FILE", b"blob", filename="site.pem")
+    try:
+        with pytest.raises(asks.AskError) as e:
+            asyncio.run(asks.ask("sess10", "web", {"id": "dev1", "name": "PC"}, "go", key="SITE_FILE"))
+        assert e.value.code == "bad_key" and asks.pending(session="sess10") == []
+    finally:
+        vault_files.delete("SITE_FILE")
+
+
+def test_a_secret_ask_never_replaces_a_key_created_while_it_waited(monkeypatch):
+    """The card said "new key" (key_exists read at the request): a key of that name created meanwhile lost its value
+    and its note. The answer is refused, the card now says the key exists; answered again, the note is kept."""
+    import asyncio
+    from maxxing import vault
+    from maxxing.devices import asks
+    monkeypatch.setattr(asks, "_announce", lambda d: None)
+    vault.delete("API_TOKEN")
+
+    async def go():
+        t = asyncio.create_task(asks.ask("sess11", "web", {"id": "dev1", "name": "PC"}, "token", key="API_TOKEN"))
+        await asyncio.sleep(0.05)
+        a = asks.pending(session="sess11")[0]
+        assert a["key_exists"] is False
+        vault.put("API_TOKEN", "prod-value", note="prod token")
+        with pytest.raises(asks.AskError) as e:
+            asks.decide(a["id"], "done", "", "typed-value")
+        assert e.value.code == "key_changed" and vault.get("API_TOKEN") == "prod-value"
+        assert asks.pending(session="sess11")[0]["key_exists"] is True
+        asks.decide(a["id"], "done", "", "typed-value")
+        await t
+        assert vault.get("API_TOKEN") == "typed-value"
+        assert vault._vault()["API_TOKEN"]["note"] == "prod token"
+    try:
+        asyncio.run(go())
+    finally:
+        vault.delete("API_TOKEN")

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config
-from . import ID_RE, MODES, OS_NAMES, OSES, DevicesError, clean_scope, home, kind_of
+from . import ID_RE, MODES, OS_NAMES, OSES, DevicesError, clean_scope, harness_functions, home, kind_of
 
 log = logging.getLogger("maxxing.devices")
 
@@ -99,6 +99,9 @@ def load() -> dict:
     for x in d["devices"]:
         if not isinstance(x.get("name"), str):
             x["name"] = _text(x.get("name"), NAME_MAX)
+        if "functions" in x:                           # switches of before the modes: never wider than they were
+            x["mode"] = _mode_of_functions(x)
+            del x["functions"]
         if "scope" in x:                               # `"*" in scope` on a text or a dict would match a part of it
             scope = [v for v in _list(x["scope"]) if isinstance(v, str)]
             if scope != x["scope"]:
@@ -108,6 +111,34 @@ def load() -> dict:
     if bad_scope or any(v and (not isinstance(v, list) or len(v) != len(d[k])) for k, v in raw.items()):
         d["_dropped"] = True
     return d
+
+
+def _mode_of_functions(dev: dict) -> str:
+    """A device paired before the modes kept its own switches (`functions`): the mode that allows no more than they
+    did. Control only with the terminal and the browser on (Control lends the browser too), Power with the browser,
+    else View only; a View only device stays so. The terminal without the browser has no mode of its own: View only,
+    and the feed says so (the person picks Control again if lending the browser is fine)."""
+    f = dev.get("functions")
+    f = [v for v in f if isinstance(v, str)] if isinstance(f, list) else []
+    if dev.get("mode") == "view":
+        return "view"
+    if "terminal" in f and "browser" in f:
+        return "control" if dev.get("mode") in (None, "control") else str(dev.get("mode"))
+    if "terminal" in f:
+        _tell_narrowed(dev)
+        return "view"
+    return "power" if "browser" in f else "view"
+
+
+def _tell_narrowed(dev: dict) -> None:
+    try:
+        from .. import feed
+        feed.post(f"{dev.get('name') or 'A device'} is now View only",
+                  "Its terminal was on with the browser off: Control would also lend its browser, models and compute. "
+                  "Pick Control in Settings -> Devices to get the terminal back.", "warning", "devices",
+                  dedupe=f"device-mode-narrowed:{dev.get('id')}")
+    except Exception:  # noqa: BLE001 - a notice, never a reason to break reading the devices
+        log.exception("devices: mode notice")
 
 
 def save(d: dict) -> None:
@@ -206,7 +237,7 @@ def pair(code: str, info: dict, ip: str = "") -> dict:
             name = f"{base[:NAME_MAX - len(str(n)) - 1]} {n}"
         dev = {"id": did, "name": name, "os": os_name,
                "kind": kind_of(os_name), "arch": _text(info.get("arch"), 16), "version": _text(info.get("version"), 32),
-               "caps": [_text(c, 16) for c in (info.get("caps") or [])[:10] if isinstance(c, str)],
+               "caps": [_text(c, 16) for c in (info.get("caps") or [])[:16] if isinstance(c, str)],
                "token_hash": _hash(token), "created": now, "last_seen": now, "confirmed": False,
                "mode": "control", "scope": ["*"], "screen": None, "note": "", "ip": _text(ip, 64)}
         d["devices"].append(dev)
@@ -259,8 +290,8 @@ def remove(device_id: str) -> bool:
 
 def update(device_id: str, name: str | None = None, mode: str | None = None, scope: list | None = None,
            display: int | None = None) -> dict:
-    """Rename it, change its rights (view / control), who may use it, or the screen used (index in the app's
-    `screens`, -1 = its main screen)."""
+    """Rename it, change its mode (view / power / control: what Claude may do there), who may use it, or the screen
+    used (index in the app's `screens`, -1 = its main screen)."""
     with _lock:
         d = load()
         dev = next((x for x in d["devices"] if x["id"] == device_id), None)
@@ -275,7 +306,7 @@ def update(device_id: str, name: str | None = None, mode: str | None = None, sco
             dev["name"] = n
         if mode is not None:
             if mode not in MODES:
-                raise DevicesError(422, "invalid", "mode: view or control")
+                raise DevicesError(422, "invalid", "mode: view, power or control")
             dev["mode"] = mode
         if scope is not None:
             dev["scope"] = clean_scope(scope, strict=True)
@@ -317,7 +348,9 @@ def resolve(ref: str) -> dict | None:
 
 def public(dev: dict) -> dict:
     out = {k: dev.get(k) for k in ("id", "name", "os", "kind", "arch", "version", "created", "last_seen", "confirmed",
-                                   "mode", "scope", "caps", "screen", "note", "ip", "display", "screens")}
+                                   "mode", "scope", "caps", "screen", "note", "ip", "display", "screens", "allow",
+                                   "models")}
+    out["functions"] = harness_functions(dev)
     out["os_name"] = OS_NAMES.get(str(dev.get("os")), str(dev.get("os") or ""))
     return out
 
@@ -330,7 +363,8 @@ def invites_public() -> list[dict]:
 
 # ---- actions log ---------------------------------------------------------------------------------------------------
 _alock = threading.Lock()
-SAFE_ARGS = ("x", "y", "x2", "y2", "w", "h", "dx", "dy", "button", "double", "keys", "app", "name", "screen", "element", "ms", "s")
+SAFE_ARGS = ("x", "y", "x2", "y2", "w", "h", "dx", "dy", "button", "double", "keys", "app", "name", "screen", "element", "ms", "s",
+             "command", "cwd", "src", "dest")
 
 
 def log_action(device: str, tool: str, args: dict, ok: bool, ms: int, session: str = "", owner: str = "",

@@ -91,6 +91,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "claude_deny": [],
     "claude_auto_update": False,          # Claude Code updated by the server while nothing runs (claude_update.py)
     "auto_update": False,                 # Harness updates itself while nobody is on the interface (auto_update.py)
+    "auto_update_adapt": True,            # ... and, when the new version needs this server's changes adapted, opens the "Update with Harness" session itself
     "claude_quiet_start": True,           # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: faster start, smaller prompt
     "background_agents": False,           # False: each turn asks Claude for foreground subagents (spawn.agents_args)
     "mcp_auto": False,                    # True: each turn loads only the MCP servers its session needs (mcp_auto.py)
@@ -172,6 +173,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # ...and a turn of one of the owner's sessions too (sessions/limitretry.py): off by default, the server would
     # send messages in their sessions by itself
     "session_limit_retry": False,
+    # Settings -> Engine: a turn of a scheduled job or an agent stopped by its engine (usage limit, API error) carries
+    # on with the next engine of this list (`codex`, `opencode:provider/model`; fallback.py); [] = never
+    "engine_fallback": [],
     # Settings -> Usage -> Alerts (usage_alerts.py): today costs this many times a usual day (0 = off), one turn
     # costs at least this many dollars (0 = off), most tool calls of a turn failed
     "alert_spend_factor": 3.0,

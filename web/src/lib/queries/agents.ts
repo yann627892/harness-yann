@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, seg } from '../api'
 import type {
-  Agent, AgentDetail, AgentsLayout, AgentImportResult, AgentInput, AgentMessage, AgentRunResult, AgentSandboxStatus, AgentsPayload, AgentTemplate, AgentWebhookKind,
+  Agent, AgentCheck, AgentDetail, AgentReview, AgentRoleVersion, AgentsLayout, AgentImportResult, AgentInput, AgentMessage, AgentRunResult, AgentSandboxStatus, AgentsPayload, AgentTemplate, AgentWebhookKind,
   AgentWebhookResult, Cron, FeedLevel, Ok, Session,
 } from '../types'
 import { qk } from './keys'
@@ -15,6 +15,7 @@ export const agentKeys = {
   list: ['agents', 'list'] as const,
   one: (path: string) => ['agents', 'one', path] as const,
   thread: (path: string) => ['agents', 'thread', path] as const,
+  check: (path: string) => ['agents', 'check', path] as const,
   templates: (lang: string) => ['agents', 'templates', lang] as const,
   sandbox: ['agents', 'sandbox'] as const,
   layout: ['agents', 'layout'] as const,
@@ -67,6 +68,10 @@ export function useAgentSandbox(enabled = true) {
 export function useAgent(path: string | null) {
   return useQuery({ queryKey: agentKeys.one(path || ''), queryFn: () => api.get<AgentDetail>(agentUrl(path!)), enabled: !!path })
 }
+/** Its readiness: what would stop its runs (keys, MCP servers, paths of its role...), each with its fix. */
+export function useAgentCheck(path: string | null) {
+  return useQuery({ queryKey: agentKeys.check(path || ''), queryFn: () => api.get<AgentCheck>(agentUrl(path!, '/check')), enabled: !!path, staleTime: 30_000 })
+}
 /** Thread messages older than `before` (the flow loads them when scrolled to its top), oldest first. */
 export function fetchAgentThreadBefore(path: string, before: number, limit = 100) {
   return api.get<{ messages: AgentMessage[] }>(agentUrl(path, '/thread'), { limit, before })
@@ -77,6 +82,18 @@ export function useAgentThread(path: string | null, limit = 200) {
 }
 
 const inv = [agentKeys.all, qk.workspace] as const
+
+/** The kept versions of its role (newest first): each traced change keeps the role it replaced (agent_role.py). */
+export function useAgentRoleHistory(path: string, enabled = true) {
+  return useQuery({
+    queryKey: [...agentKeys.one(path), 'role-history'] as const,
+    queryFn: () => api.get<{ versions: AgentRoleVersion[] }>(agentUrl(path, '/role/history')),
+    enabled,
+  })
+}
+export function useRestoreAgentRole() {
+  return useMut(({ path, version }: { path: string; version: number }) => api.post<{ version: number; restored: number }>(agentUrl(path, '/role/restore'), { version }), { invalidate: inv })
+}
 
 /** The order of projects and agents and the project colours of the Agents page (shared by every device). */
 export function useAgentsLayoutData(enabled = true) {
@@ -135,13 +152,29 @@ export function useRunAgent() {
     { invalidate: [agentKeys.all] },
   )
 }
-/** `errors`: marked as read on purpose (its menu): its last failed run stops showing as failed. */
+/** The agent's review requests (`maxxing agents ask`). */
+export function useAgentReviews(path: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ['agents', 'reviews', path || ''] as const,
+    queryFn: () => api.get<{ reviews: AgentReview[] }>(agentUrl(path!, '/reviews')).then((r) => r.reviews),
+    enabled: !!path && enabled,
+  })
+}
+/** The owner answers a review request: a new run of the agent starts with the option and the comment. */
+export function useAnswerReview() {
+  return useMut(
+    ({ path, id, option, comment }: { path: string; id: string; option: string; comment?: string }) =>
+      api.post<{ review: AgentReview; run: AgentRunResult }>(agentUrl(path, `/reviews/${encodeURIComponent(id)}`), { option, comment: comment || '' }),
+    { invalidate: [agentKeys.all, qk.feed.all] },
+  )
+}
+/** `errors`: its errors read too (its page opened, its menu): its last failed run and its open alerts. */
 export function useAgentSeen() {
   return useMut(({ path, errors }: { path: string; errors?: boolean }) => api.post<{ ok: boolean }>(agentUrl(path, '/seen'), errors ? { errors: true } : {}), {
     invalidate: [agentKeys.all],
     errorToast: false,
     optimistic: ({ path, errors }) => [
-      { key: agentKeys.list, update: (d: AgentsPayload) => ({ ...d, agents: d.agents.map((a) => (a.path === path ? { ...a, thread_unread: 0, ...(errors ? { failed_seen: true } : {}) } : a)) }) },
+      { key: agentKeys.list, update: (d: AgentsPayload) => ({ ...d, agents: d.agents.map((a) => (a.path === path ? { ...a, thread_unread: 0, ...(errors ? { failed_seen: true, alerts: 0 } : {}) } : a)) }) },
     ],
   })
 }
@@ -152,6 +185,10 @@ export function useNewAgentChat() {
 export function useTestAgentTrigger() {
   const go = ({ path, tid }: { path: string; tid: string }) => api.post<{ event: unknown }>(agentUrl(path, `/triggers/${tid}/test`), {})
   return useMut(go, { invalidate: [agentKeys.all, qk.feed.all] })
+}
+export function useCancelAgentLater() {
+  const go = ({ path, id }: { path: string; id: string }) => api.del<Ok>(agentUrl(path, `/later/${seg(id)}`))
+  return useMut(go, { invalidate: [agentKeys.all] })
 }
 export function useAddAgentWebhook() {
   return useMut(

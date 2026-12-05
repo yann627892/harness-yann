@@ -143,8 +143,10 @@ export type AgentLimits = { usd_per_day: number; runs_per_hour: number; timeout_
 export type AgentTrigger = { id: string; kind: 'feed' | 'agent'; enabled: boolean; source: string; levels: FeedLevel[]; match: string; prompt: string; hook_id?: string; agent?: string; on?: AgentChainOn }
 export type AgentChainOn = 'ok' | 'error' | 'any'
 export type AgentTriggerInput = Partial<AgentTrigger>
-type AgentThreadKind = 'note' | 'run' | 'result' | 'skip' | 'approval'
-export type AgentMessage = { id: string; at: number; kind: AgentThreadKind; text: string; trigger?: string; source?: string; session?: string; ok?: boolean; cost?: number; reason?: string; /** run: the thread message it answers (its session went on) */ reply_to?: string; /** approval / its note: the request id */ approval?: string; /** note of an approval: allow, deny, timeout, expired */ status?: string; /** run: the files sent with it (absolute paths) */ attachments?: string[]; /** run: typed by the owner (page, Telegram) */ owner?: boolean; /** run: it started a new conversation */ chat?: 'new'; /** result: the tools its turn used (the last 40), how many in all, its model and duration */ tools?: AgentStep[]; tools_total?: number; model?: string; duration_ms?: number; /** note of a change: the files changed */ files?: string[]; /** its text was cut: its whole length */ cut?: number; /** run of the owner: waits for the run that holds the budget */ waiting?: boolean; /** run of the owner: a voice message sent directly (its recording; `text` = its transcript once heard) */ voice?: string[]; /** its voice message could not be transcribed */ voice_error?: string }
+type AgentThreadKind = 'note' | 'run' | 'result' | 'skip' | 'approval' | 'review'
+export type AgentMessage = { id: string; at: number; kind: AgentThreadKind; text: string; trigger?: string; source?: string; session?: string; ok?: boolean; cost?: number; reason?: string; /** run: the thread message it answers (its session went on) */ reply_to?: string; /** approval / its note: the request id */ approval?: string; /** note of an approval: allow, deny, timeout, expired */ status?: string; /** run: the files sent with it (absolute paths) */ attachments?: string[]; /** run: typed by the owner (page, Telegram) */ owner?: boolean; /** run: it started a new conversation */ chat?: 'new'; /** result: the tools its turn used (the last 40), how many in all, its model and duration */ tools?: AgentStep[]; tools_total?: number; model?: string; duration_ms?: number; /** note of a change: the files changed, and what changed (a role proposal applied...) */ files?: string[]; detail?: string; /** its text was cut: its whole length */ cut?: number; /** run of the owner: waits for the run that holds the budget */ waiting?: boolean; /** run of the owner: a voice message sent directly (its recording; `text` = its transcript once heard) */ voice?: string[]; /** its voice message could not be transcribed */ voice_error?: string; /** review: the request id (`maxxing agents ask`), its answer buttons, text excerpts of its files, the owner's answer */ review?: string; options?: string[]; excerpts?: Record<string, string>; choice?: string; comment?: string; expires?: number }
+/** A review request of an agent (GET /api/agents/{p}/{t}/{a}/reviews). */
+export type AgentReview = { id: string; at: number; expires: number; question: string; files: string[]; excerpts: Record<string, string>; options: string[]; status: 'pending' | 'answered' | 'cancelled' | 'expired'; choice?: string | null; comment?: string | null; done_at?: number | null; by?: string | null }
 /** A tool a turn of an agent used, as kept in its thread. */
 type AgentStep = { name: string; summary: string; error?: boolean; /** What the tool does (ToolKind), and its MCP server: absent on runs stored before engines. */ kind?: ToolKind; server?: string }
 export type AgentRuleTool = 'shell' | 'write' | 'edit' | 'fetch' | '*' | 'Bash' | 'Write' | 'Edit' | 'WebFetch' // the old names are still read (and saved as the kind)
@@ -205,6 +207,8 @@ export type Agent = {
   browser?: BrowserSwitch
   /** The person's devices it may use (ids; none unless turned on). */
   devices?: string[]
+  /** MCP servers of Claude Code loaded in each of its turns (pinned). */
+  mcp?: string[]
   created: number
   session_count: number
   archived_count: number
@@ -256,7 +260,14 @@ export type AgentTemplate = {
   mail?: Omit<MailGrantInput, 'account'>
 }
 type AgentHook = { id: string; name: string; kind: AgentWebhookKind; url: string; has_secret: boolean }
-export type AgentDetail = Agent & { crons: Cron[]; webhooks?: AgentHook[]; trigger_stats?: Record<string, { events: number; last_event_at: number | null }> }
+/** One pending run of the agent later (`maxxing agents later`): `by` "agent" (its run or conversation) or "owner". */
+export type AgentFollowup = { id: string; at: number; prompt: string; by: 'agent' | 'owner'; made: number }
+export type AgentDetail = Agent & {
+  crons: Cron[]
+  webhooks?: AgentHook[]
+  trigger_stats?: Record<string, { events: number; last_event_at: number | null }>
+  followups?: AgentFollowup[]
+}
 export type AgentsPayload = { agents: Agent[]; avatar: AgentAvatarOptions }
 /** A member of an agent group (an agent of the group's project). `handle` = its @name in the group: its folder name,
  *  or made from its display name when two members share a folder name (`slug` = the same, older name). */
@@ -372,6 +383,18 @@ export type AgentInput = {
   mail?: MailGrantInput[]
   browser?: BrowserSwitch
   devices?: string[]
+  mcp?: string[]
+}
+/** GET /api/agents/<p>/<t>/<a>/check: what would stop its runs (agent_check.py). The last item (info) sums up its runs. */
+export type AgentCheckItem = { level: 'error' | 'warning' | 'info'; code: string; text: string; fix: string }
+export type AgentCheck = {
+  path: string
+  display_name: string
+  ready: boolean
+  problems: number
+  errors: number
+  items: AgentCheckItem[]
+  runs: { runs: number; ok: number; failed: number; timed_out: number; pending_changes: number; autonomy: number | null; text: string }
 }
 export type AgentRunResult = { started: boolean; /** the new session (its id in older answers) */ session?: Session | string; reason?: string; /** a reply: the session of that message went on */ continued?: boolean }
 export type AgentWebhookKind = 'generic' | 'stripe' | 'shopify' | 'github'
@@ -382,7 +405,7 @@ export type PatchNameBody = { name?: string; description?: string; /** Projects 
 /* ---------------------------------------------------------------- Sessions */
 type SessionState = 'idle' | 'running' | 'error'
 type SessionSource = 'web' | 'telegram' | 'cron' | 'agent' | 'session' | 'cli' | 'github' | 'system' | 'browser'
-export type QueueItem = { text: string; attachments: number; source: 'web' | 'telegram' | 'cron' | 'system' | string; kind: string; /** A voice message sent directly (transcribed before its turn). */ voice?: boolean; client_ids?: string[] }
+export type QueueItem = { text: string; attachments: number; /** its first files (paths), opened in the viewer */ files?: string[]; source: 'web' | 'telegram' | 'cron' | 'system' | string; kind: string; /** A voice message sent directly (transcribed before its turn). */ voice?: boolean; client_ids?: string[] }
 /** A message sent but not in the log yet (held at the head while a summary runs first, or its turn starting). */
 export type SentItem = { text: string; attachments: string[]; source: string; voice?: string[]; client_ids?: string[] }
 export type Session = {
@@ -450,6 +473,8 @@ type SessionCopy = {
   removed: boolean
   preparing: boolean
 }
+/** A kept version of an agent's role (GET /api/agents/{p}/{t}/{a}/role/history): `why` = the change that replaced it. */
+export type AgentRoleVersion = { version: number; at: number; by: string; why: string; chars: number }
 /** A tool call an agent waits on (agents with `approvals`): Allow / Deny in the session. */
 export type Approval = {
   id: string
@@ -458,6 +483,8 @@ export type Approval = {
   tool: string
   /** agent_change: an agent's conversation asks to change its safety settings (input.description = the change) */
   kind?: string
+  /** agent_role: a new role proposed by the agent (or the compaction job): why, the line diff, lines added / removed */
+  role?: { why: string; diff: string; plus: number; minus: number; cut: boolean }
   /** What kind of tool it is (shell, edit, fetch, mcp...), whatever the engine calls it. Missing in old servers: the name tells. */
   tool_kind?: ToolKind
   /** The tool's input, long strings clipped, secrets redacted. */
@@ -513,7 +540,7 @@ export type SessionEvent =
   | { type: 'tool_result'; tool_use_id: string; text: string; is_error: boolean; at: number }
   | { type: 'init'; model: string; cwd: string; at: number; /** A turn of a Claude process that already ran one: its background tasks run on. */ same?: boolean; /** The id of the engine that runs the turn. */ engine?: string }
   | { type: 'result'; ok: boolean; cost_usd: number; duration_ms: number; model: string; usage: Usage; at: number; stop_reason?: StopReason; /** Dollars said by the engine, computed from its tokens, or unknown. */ cost_kind?: 'reported' | 'estimated' | 'none'; context_tokens?: number; context_window?: number; errors?: string[] }
-  | { type: 'note'; text: string; level: 'info' | 'warn' | 'error'; at: number; /** The turn's process ended on a failure (its last lines). */ failed?: boolean }
+  | { type: 'note'; text: string; level: 'info' | 'warn' | 'error'; at: number; /** The turn's process ended on a failure (its last lines). */ failed?: boolean; /** Claude Code started compacting its context (the next note says it ended). */ compacting?: boolean }
   /** What turn `n` changed in git repositories (Changes view, features/code). */
   | ChangesEvent
   /** `ref` = `at` of a user event: hidden from the thread (or shown again). */
@@ -752,6 +779,14 @@ export type Task = {
   /** The session started for the task, and where its code is (branch, pull request, checks): followed by the server. */
   session?: string | null
   work?: TaskWork | null
+  /** The tasks it waits for (ids of the board). */
+  after?: string[]
+  /** Its chain was started: its session starts by itself once every task it waits for is done. */
+  chain?: boolean
+  /** Split: the smaller tasks a session proposed (nothing created before Accept). */
+  split?: { session: string; state: 'running' | 'ready' | 'failed' | 'accepted'; items?: { title: string; notes: string; after: number[] }[]; why?: string; tasks?: string[] } | null
+  /** Made by the split of this task. */
+  parent?: string
 }
 export type TaskWork = {
   branch: string | null
@@ -781,7 +816,7 @@ export type CronKind = 'shell' | 'claude'
 export type CronNotify = 'never' | 'failure' | 'always'
 /** Who started a run: by hand, the schedule, a catch-up of a missed run, an automatic retry. */
 type CronTrigger = 'manual' | 'schedule' | 'catch-up' | 'retry'
-export type CronLastRun = { at: number; ok: boolean; code: number; duration_s: number; trigger?: CronTrigger | ''; attempt?: number; silent?: boolean }
+export type CronLastRun = { at: number; ok: boolean; code: number; duration_s: number; trigger?: CronTrigger | ''; attempt?: number; silent?: boolean; nothing?: boolean }
 export type CronPermissionMode = '' | PermissionMode
 export type Cron = {
   id: string
@@ -797,6 +832,10 @@ export type Cron = {
   permission_mode?: CronPermissionMode
   /** Claude job: most it may spend per run in dollars (0 = no cap). */
   budget_usd?: number
+  /** Claude job: shell command run first (exit 1 = skipped, nothing to do). */
+  check?: string
+  /** Claude job: engines that carry on when its engine stops (usage limit, API error); [] = the server's chain. */
+  fallback?: string[]
   enabled: boolean
   notify: CronNotify
   timeout_s: number
@@ -839,6 +878,8 @@ export type CronRun = {
   slot?: number
   /** The answer was [SILENT]: nothing reported. */
   silent?: boolean
+  /** Skipped by the job's check: nothing to do, no session. */
+  nothing?: boolean
   /** It failed and will be tried again then. */
   retry_at?: number
 }
@@ -854,6 +895,8 @@ type TelegramThread = { path: string; thread_id: number; name: string; session_i
 /** simple = one chat (alerts + sessions as replies); threads = one thread per open session; mirror = threads + web turns copied. */
 export type TelegramMode = 'simple' | 'threads' | 'mirror'
 export type TelegramSettings = { mode: TelegramMode; notify_crons: boolean; notify_system: boolean; login_alerts: boolean; two_factor?: boolean; reply_mode: 'final' | 'progress'; thread_days: number; mirror_web: boolean }
+/** what Claude may do there: look; + the computer's models, renders, connection; + clicks, typing, terminal */
+export type DeviceMode = 'view' | 'power' | 'control'
 export type DeviceOs = 'linux' | 'darwin' | 'windows' | 'android'
 /** A device running Harness Link (api/devices.py): its record + what its connection says now. */
 export type Device = {
@@ -869,7 +912,7 @@ export type Device = {
   /** false: it paired with a code and waits for the user's Accept / Refuse */
   confirmed: boolean
   /** view: Claude looks and guides; control: it clicks and types */
-  mode: 'view' | 'control'
+  mode: DeviceMode
   /** ["*"] every project and agent, else "project:<name>" / "agent:<path>" */
   scope: string[]
   caps: string[]
@@ -886,14 +929,18 @@ export type Device = {
   watched: boolean
   /** connections of the Harness Browser going out through it now, and the last one (a browser exit) */
   relay?: { open: number; at: number | null } | null
-  hello: { v: string; os: string; arch: string; caps: string[]; screen: { w: number; h: number; scale?: number } | null; note: string; screens?: DeviceScreen[]; display?: number | null } | null
+  hello: { v: string; os: string; arch: string; caps: string[]; screen: { w: number; h: number; scale?: number } | null; note: string; screens?: DeviceScreen[]; display?: number | null; allow?: DeviceFunction[] | null; models?: { name: string; port: number }[] } | null
+  /** each function with both keys: on, off in Harness, off on the device, or too old an app */
+  function_states?: Record<DeviceFunction, DeviceFunctionState>
   /** the screen chosen (index in hello.screens), -1 / absent = the main one */
   display?: number
   /** the screens as the app last described them (kept while it is offline) */
   screens?: DeviceScreen[]
 }
+export type DeviceFunction = 'screen' | 'browser' | 'models' | 'compute' | 'terminal'
+export type DeviceFunctionState = 'on' | 'harness_off' | 'device_off' | 'unsupported'
 type DeviceScreen = { i: number; name: string; w: number; h: number; main: boolean }
-export type DeviceAsk = { id: string; session: string; owner: string; device: string; device_name: string; message: string; at: number; expires: number; status: string; note?: string }
+export type DeviceAsk = { id: string; session: string; owner: string; device: string; device_name: string; message: string; at: number; expires: number; status: string; note?: string; /** a secret request: the value typed goes to the Keys vault under this name */ key?: string; key_exists?: boolean; saved?: boolean }
 export type DeviceAction = { at: number; device: string; tool: string; args: Record<string, string>; ok: boolean; ms: number; session: string; owner: string; error?: string }
 export type DevicesStatus = {
   feature: boolean
@@ -1093,7 +1140,9 @@ export type TokenStats = {
 }
 export type ChangelogEntry = { version: string; label: string; current: boolean; body: string }
 export type Changelog = { version: string; entries: ChangelogEntry[] }
-export type Secret = { name: string; note: string; expose: boolean; /** projects / topics the key is given to; [] = every topic */ topics?: string[]; updated: number; preview: string }
+/** A key's health check (keychecks.py): a command run with the key as $NAME, once a day by the server. */
+export type SecretCheck = { command: string; at: number | null; ok: boolean | null; out: string }
+export type Secret = { name: string; note: string; expose: boolean; /** projects / topics the key is given to; [] = every topic */ topics?: string[]; updated: number; preview: string; check?: SecretCheck | null }
 /** A file of the Keys vault: only its description, the content never reaches the browser. */
 export type SecretFile = { name: string; filename: string; size: number; sha256: string; note: string; expose: boolean; topics?: string[]; updated: number }
 export type SecretFilePutBody = { file?: File; note?: string; expose?: boolean; topics?: string[]; create?: boolean }
@@ -1238,13 +1287,47 @@ export type DocMeta = { slug: string; title: string; section: string; order: num
 export type DocPage = { slug: string; title: string; markdown: string }
 
 /* ---------------------------------------------------------------- Dashboard & extensions */
-export type StatBlock = { type: 'stat'; label: string; value: string | number; hint?: string; delta?: string | number; tone?: Tone }
+export type StatBlock = {
+  type: 'stat'
+  label: string
+  value: string | number
+  hint?: string
+  delta?: string | number
+  tone?: Tone
+  /** lucide name: a `stats` row where one stat has an icon is drawn as tiles */
+  icon?: string
+  /** a pulsing dot before the label */
+  live?: boolean
+  /** the last values, oldest first: a small curve (or bars) */
+  spark?: number[]
+  spark_kind?: 'line' | 'bar'
+}
+/** A round chip: emoji, else up to 2 letters of text, tinted with color ("hue/chroma", a task colour name or #rrggbb). */
+export type ListAvatar = { emoji?: string; text?: string; color?: string | null }
+export type ListItem = {
+  title: string
+  subtitle?: string
+  /** a short path drawn "a › b" instead of subtitle */
+  crumbs?: string[] | null
+  value?: string | number
+  href?: string
+  status?: Tone | null
+  /** lucide name (NamedIcon), preferred */
+  icon?: string
+  emoji?: string
+  avatar?: ListAvatar | null
+  /** a pill on the right instead of value; live = animated (running) */
+  badge?: { text: string; tone?: Tone | null; live?: boolean } | null
+  /** 1-3 small bars (a priority) */
+  level?: number
+}
+export type RingItem = { label: string; value: number; max: number; hint?: string | null; unit?: string; format?: 'percent' | 'fraction'; tone?: Tone | null; spark?: number[] }
 export type Block =
   | StatBlock
   | { type: 'stats'; items: Omit<StatBlock, 'type'>[] }
   | {
       type: 'list'
-      items: { title: string; subtitle?: string; value?: string | number; href?: string; status?: Tone; /** lucide name (NamedIcon), preferred */ icon?: string; emoji?: string }[]
+      items: ListItem[]
       empty?: string
       /** tiles side by side (2-3 per row) instead of rows: shortcuts, examples */
       grid?: boolean
@@ -1254,6 +1337,7 @@ export type Block =
   /** format "percent" shows value/max as "4.5 %"; otherwise "value / max unit" ("2.3 / 16.4 GB"). */
   | { type: 'progress'; label: string; value: number; max: number; hint?: string; unit?: string; format?: 'percent' | 'fraction' }
   | { type: 'markdown'; text: string }
+  | { type: 'rings'; items: RingItem[]; /** a heading over the gauges (lucide icon beside it) */ title?: string; icon?: string }
   | TimelineBlock
 /** Events on a time axis, one lane per row (Unix seconds). `dense` lanes draw a band instead of dots. */
 type TimelineEvent = { at: number; state?: 'ok' | 'error' | 'running' | 'planned'; label?: string }
@@ -1290,8 +1374,11 @@ export type Widget = {
   /** With pending: `card` is the last one computed (past its TTL), shown until the new one arrives. */
   stale?: boolean
 }
+/** A widget placed on the desktop of the Windows layout (features/desktop): its box in pixels. */
+export type DeskWidget = { id: string; x: number; y: number; w: number; h: number }
 export type DashboardPayload = { widgets: Widget[] }
-export type DashboardLayout = { order: string[]; hidden: string[] }
+/** `spans`: the widths chosen by the user (columns, by widget id); absent = keep the saved ones. */
+export type DashboardLayout = { order: string[]; hidden: string[]; spans?: Record<string, number> }
 
 export type Extension = {
   id: string
@@ -2023,7 +2110,7 @@ export type Engine = {
   note?: string | string[]
 }
 /** ONE active engine for the whole of Harness; `default`: the engine of an installation that never chose. */
-export type EnginesState = { active: string; default: string; engines: Engine[]; problems?: Record<string, string> }
+export type EnginesState = { active: string; default: string; engines: Engine[]; problems?: Record<string, string>; fallback?: string[] }
 /** GET /api/engines/{id}/impact: what a switch to it would refuse. */
 export type EngineImpact = { engine: string; plan_sessions: number; agents: number; agents_boxed: number; modes: string[]; aside: boolean }
 /** GET /api/engines/models: the chat's list for the active engine (its own models, then the favourites). */

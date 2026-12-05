@@ -235,7 +235,7 @@ function HooksPage({ kind }: { kind: Kind }) {
       <div className="-mt-3 flex flex-wrap items-center justify-between gap-3">
         <p className="min-w-0 flex-1 basis-64 text-sm text-muted-foreground">
           {t(kind === 'in' ? 'webhooks.noAi' : 'webhooks.noAiEvents')}{' '}
-          <Link to="/agents" className="font-medium text-primary underline-offset-4 hover:underline">
+          <Link to="/agents" className="font-medium text-primary-text underline-offset-4 hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-10 pointer-coarse:items-center">
             {t('webhooks.useAgent')}
           </Link>
         </p>
@@ -340,7 +340,7 @@ function HookRow({ hook, kind, now, https, open, onOpen, onEdit }: { hook: Webho
                 </Badge>
               )}
             </span>
-            <span className="text-[13px] break-words text-muted-foreground">
+            <span className="text-[13px] [overflow-wrap:anywhere] text-muted-foreground">
               <Sensitive length={14}>{sentence(hook)}</Sensitive>
             </span>
             {/* phones: the state under the sentence */}
@@ -856,7 +856,7 @@ function FeedHookRow({ hook, https, open, onOpen }: { hook: FeedHookRef; https: 
               </Badge>
               {agentBadge}
             </span>
-            <span className="text-[13px] break-words text-muted-foreground">
+            <span className="text-[13px] [overflow-wrap:anywhere] text-muted-foreground">
               {hook.agent ? t('webhooks.feedSentenceAgent', { name: mask(agentName(hook.agent), 6) }) : t('webhooks.feedSentence')}
             </span>
             {needsSecret && <span className="text-xs text-warning">{t('webhooks.needsSecret')}</span>}

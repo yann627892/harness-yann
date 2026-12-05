@@ -57,7 +57,7 @@ DISTRO_CHILD = "unpriv_bwrap"                                   # ...and the pro
 # changes the server (a cron or an MCP server would run outside the sandbox).
 CLI_ALLOWED = {                        # show/list/feed list are narrowed further (cmd_agents, cmd_feed)
     "feed": {"post", "list"},
-    "agents": {"send", "show", "list", "templates"},
+    "agents": {"send", "show", "list", "templates", "check", "need", "later", "ask", "propose-role"},   # check: its own readiness; need / later / ask / propose-role: on itself only
     "keys": {"get", "list"},          # filtered by the agent's `keys` (cmd_keys)
     # filtered by the agent's `mail` (cmd_mail.Guard): its mailboxes, rights and senders
     "mail": {"accounts", "folders", "list", "read", "attachment", "write", "move", "mkdir", "refresh", "outbox",
@@ -528,7 +528,7 @@ def policy(path: str, a: dict, approvals: bool = False, chat: bool = False) -> P
         out.deny = deny + [r for r in topic_edit_denied(path) if r not in deny]
         # a command that runs outside the walls still needs a permission (else it runs inside, where the server
         # state is hidden): `maxxing` is allowed, check_cli limits what it does; with approvals it is asked
-        out.allow = ([] if approvals else [rules.shell("maxxing:*")]) \
+        out.allow = (list(SELF_CLI) if approvals else [rules.shell("maxxing:*")]) \
             + [rules.fetch(d) for d in a.get("domains") or []] + topic_read(path)
     elif not chat and a.get("permission_mode") in ("acceptEdits", "default"):
         # no sandbox, and not free (bypass): the file tools reach its `writable` folders (add_dirs), so the files
@@ -539,7 +539,7 @@ def policy(path: str, a: dict, approvals: bool = False, chat: bool = False) -> P
         if a.get("writable"):
             deny += [r for r in topic_edit_denied(path) if r not in deny]
         out.deny = deny
-        out.allow = topic_read(path) + ([] if approvals else list(FREE_CLI))
+        out.allow = topic_read(path) + list(SELF_CLI if approvals else FREE_CLI)
     if a.get("rules"):
         out.guard = path
     return out
@@ -612,6 +612,9 @@ def chat_policy(path: str, a: dict) -> Policy:
 # these `maxxing` ones are let through, so the agent can still hand work over and post to the feed (check_cli says
 # which of them an agent turn may run, and on whom).
 FREE_CLI = ("shell(maxxing agents:*)", "shell(maxxing feed:*)")
+# never asked, approvals on too: a request to the owner (its card is the question) and a run of its own later (its
+# budget, limits and approvals apply then); check_cli keeps both on the agent itself
+SELF_CLI = ("shell(maxxing agents need:*)", "shell(maxxing agents later:*)")
 
 
 def topic_read(path: str) -> list[str]:
@@ -736,14 +739,18 @@ def _sandboxed(p: str) -> bool:
 
 
 # changing an agent (any agent) is the owner's: refused in every agent turn, sandboxed or not
-AGENT_OWNER_ONLY = {"create", "cron", "webhook", "watch", "after", "on", "off", "silent", "loud", "set", "import", "sandbox-setup", "group"}
+AGENT_OWNER_ONLY = {"create", "cron", "webhook", "watch", "after", "on", "off", "silent", "loud", "set", "import", "sandbox-setup", "group",
+                    "teach", "role-restore"}
 # ...but the owner's conversation with an agent (its manager) runs these on that agent itself
-AGENT_MANAGER = {"cron", "webhook", "watch", "after", "on", "off", "silent", "loud", "set", "show", "run"}
+AGENT_MANAGER = {"cron", "webhook", "watch", "after", "on", "off", "silent", "loud", "set", "show", "run", "teach"}
+# ...and every turn of an agent (its runs too, sandboxed or not) runs these on itself only: `need` asks the owner for
+# an access (a card, never applied by the run), `later` schedules one run of its own (its budget and limits apply)
+AGENT_SELF = {"need", "later"}
 
 
 # ...and so is what starts something with the owner's rights outside the agent's guards (a session of any topic,
 # a scheduled job now): an agent hands work to another agent (`maxxing agents send`), which keeps its own
-OWNER_ONLY = {"sessions": {"new", "send"}, "cron": {"run", "restore"},
+OWNER_ONLY = {"sessions": {"new", "send"}, "cron": {"run", "restore", "edit", "delete"},
               "jarvis": {"say", "new", "set", "brief", "dream"}}      # + `jarvis work close` (check_cli)
 # ...and, outside the owner's conversation with the agent: what shows the address that starts a webhook (its URL
 # is its key) or what it received; marking the owner's notifications as read
@@ -758,6 +765,11 @@ def _manages(turn: dict, words: list[str], argv: list[str]) -> bool:
     parser (an option value such as `--name writer` is not the agent)."""
     if not (turn.get("manager") and len(words) > 2 and words[0] == "agents" and words[1] in AGENT_MANAGER):
         return False
+    return _on_itself(turn, argv, AGENT_MANAGER)
+
+
+def _on_itself(turn: dict, argv: list[str], subs: set[str]) -> bool:
+    """`maxxing agents <sub> <agent>` (sub in subs) whose target is the agent of this turn."""
     import argparse
     import io
     from . import cmd_agents
@@ -766,7 +778,7 @@ def _manages(turn: dict, words: list[str], argv: list[str]) -> bool:
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             ns, _ = p.parse_known_args(argv[argv.index("agents") + 1:])
-        return ns.agents_cmd in AGENT_MANAGER and cmd_agents.resolve(ns.agent) == turn["path"]
+        return ns.agents_cmd in subs and cmd_agents.resolve(ns.agent) == turn["path"]
     except (ValueError, SystemExit, AttributeError):
         return False
 
@@ -783,8 +795,8 @@ WEBHOOKS_OWNER_ONLY = frozenset({"add", "edit", "remove", "on", "off", "rotate",
                                  "describe"})
 OWNER_SUBS = {      # command -> (sub-commands of the owner only in any agent turn, why)
     "agents": (AGENT_OWNER_ONLY, "an agent never changes agents (its own triggers, settings or role included). Say "
-                                 "what should change in your answer; the owner applies it from the agent page or a "
-                                 "session."),
+                                 "what should change in your answer, or propose a new role with `maxxing agents "
+                                 "propose-role`; the owner applies it."),
     "browser": (BROWSER_OWNER_ONLY, "its browser settings belong to the owner. Say what should change in your answer "
                                     "(the owner's conversation asks for its browser with `maxxing agents set <itself> "
                                     "browser.enabled=true`: a request the owner allows)."),
@@ -795,6 +807,8 @@ OWNER_SUBS = {      # command -> (sub-commands of the owner only in any agent tu
                                                  "your answer."),
     "community": (frozenset({"install"}), "a package from outside is installed by the owner, who reads what it does "
                                           "first. Give the `maxxing community check` report in your answer."),
+    "keys": (frozenset({"check-set", "check"}), "a key's check runs a command with the owner's key and rights. Say "
+                                                 "what should be checked in your answer."),
     "webhooks": (WEBHOOKS_OWNER_ONLY, "webhooks and events run commands and calls with the owner's rights, without "
                                       "an agent's budget or guards. Say what should be done in your answer."),
 }
@@ -817,6 +831,9 @@ def check_cli(argv: list[str]) -> str | None:
                 "environment the run was started with.")
     if _manages(turn, words, argv):
         return None
+    if turn["path"] and words[0] == "agents" and len(words) > 1 and words[1] in AGENT_SELF:
+        return None if _on_itself(turn, argv, AGENT_SELF) else (
+            f"`maxxing agents {words[1]}` in an agent turn works on that agent only (its own path).")
     cmd, sub = words[0], (words[1] if len(words) > 1 else "")
     subs, why = OWNER_SUBS.get(cmd, ((), ""))
     if turn["path"] and sub in subs:

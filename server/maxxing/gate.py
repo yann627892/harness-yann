@@ -10,7 +10,9 @@ its base (here) is refused until, on the commit to merge:
 The review is a session in plan mode on its own copy, at the commit to merge, with a model of another family; it
 ends with a ```pr-review block (the card of "Ask Claude to review": the owner may also publish it on GitHub). "Changes requested" goes back to the session that wrote the
 code, at most MAX_ROUNDS times per branch; a new commit there is reviewed again by the round of the pull request
-watch (api/code.py). "Merge anyway" (`anyway`) stays the owner's call, asked with a confirmation in the UI.
+watch (api/code.py). "Merge anyway" (`anyway`) stays the owner's call, asked with a confirmation in the UI. With the option "merge by
+itself" (prefs `automerge`, off by default, only with the gate on), the round merges a branch whose last commit is
+verified and reviewed - the pull request on GitHub (squash), a copy here - once, as the owner's click would.
 
 State: one file per clone under state/gate/: {reviews: {sha: {...}}, rounds: {branch: n}}.
 """
@@ -50,6 +52,7 @@ class Target:
     number: int | None = None
     author: dict | None = None      # the session whose copy is on that branch
     untrusted: bool = False         # a pull request from a fork or from someone outside the repository
+    conflict: bool = False          # GitHub cannot merge the pull request into its base (mergeable: false)
 
 
 # ---- on / off, state ------------------------------------------------------------------------------------------
@@ -160,8 +163,10 @@ def pr_target(full: str, number: int, fresh: bool = False) -> Target | None:
     head_repo = (head.get("repo") or {}).get("full_name") or ""
     untrusted = (not head_repo or head_repo.lower() != full.lower()
                  or (p.get("author_association") or "") not in gitview.OWN_ROLES)
+    # mergeable: None while GitHub computes it (nothing known yet), false once the branch conflicts with its base
     return Target(clone, head.get("sha") or "", head.get("ref") or "", (p.get("base") or {}).get("ref") or "",
-                  full, int(p.get("number") or number), _author(clone, head.get("ref") or ""), untrusted)
+                  full, int(p.get("number") or number), _author(clone, head.get("ref") or ""), untrusted,
+                  p.get("mergeable") is False)
 
 
 def copy_target(meta: dict) -> Target | None:
@@ -219,10 +224,14 @@ def _verified(t: Target) -> dict:
 
 
 def run_verify(t: Target) -> None:
-    for f in _folders(t):
-        if not codediff.dirty(f):
+    folders = _folders(t)
+    for f in folders:
+        if verify.clean(f):
             verify.start(f)
             return
+    if folders:
+        raise GitError(409, "not_clean", f"{folders[0]} is on that commit but has uncommitted changes: commit or "
+                                         "remove them (or add them to .gitignore), then verify again")
     raise GitError(409, "no_folder", "no folder of this server is on that commit: ask for the review (its copy "
                                      "is), or work on the pull request here")
 
@@ -240,9 +249,9 @@ def status(t: Target | None, fresh: bool = False) -> dict:
     settle(t.clone)
     checks, verified, review = _checks(t, fresh), _verified(t), _review(t, _load(t.clone))
     is_open = (not checks or checks["state"] in ("ok", "none")) and verified["state"] in ("passed", "none") \
-        and review["state"] == "accepted"
+        and review["state"] == "accepted" and not t.conflict
     return {"active": True, "sha": t.sha, "branch": t.branch, "checks": checks, "verify": verified, "review": review,
-            "open": is_open}
+            "conflict": t.conflict, "open": is_open}
 
 
 def check(t: Target | None) -> None:
@@ -258,6 +267,8 @@ def check(t: Target | None) -> None:
     if st["open"]:
         return
     why = []
+    if st["conflict"]:
+        why.append(f"it conflicts with {t.base or 'its base'}: merge {t.base or 'the base'} into the branch first")
     if st["checks"] and st["checks"]["state"] not in ("ok", "none"):
         why.append("its checks are not green")
     if st["verify"]["state"] not in ("passed", "none"):
@@ -391,6 +402,15 @@ def _send_back(r: dict, data: dict) -> None:
     r["sent"] = True
 
 
+def _archive(sid: str) -> None:
+    from .sessions import service
+    from .sessions.service import SessionError
+    try:
+        service.update_session(sid, archived=True)
+    except SessionError as e:
+        log.info("review session %s not archived: %s", sid, e.message)
+
+
 def settle(clone: Path) -> None:
     """Read the verdict of the reviews that ended."""
     from .sessions import store
@@ -412,11 +432,13 @@ def settle(clone: Path) -> None:
                 r.update(state="failed", summary="the review ended without a verdict" if meta
                          else "the review session was deleted")
             changed = True
-            if meta and worktrees.live(meta):        # the review's copy: nothing of its own, removed
-                try:
-                    worktrees.remove(meta)
+            if meta and worktrees.live(meta):        # the review's copy: nothing of its own (plan mode: what the
+                try:                                 # reviewer's commands left there, caches, is never kept)
+                    worktrees.remove(meta, force=True)
                 except GitError as e:
                     log.info("copy of the review %s kept: %s", meta["id"], e.message)
+            if meta and not meta.get("archived"):    # out of the sessions list: the verdict is on the gate's card,
+                _archive(meta["id"])                 # the session stays readable from it
             if r["state"] == "changes":
                 _send_back(r, data)
         if changed:
@@ -424,33 +446,133 @@ def settle(clone: Path) -> None:
 
 
 def scan() -> None:
-    """One round: verdicts read, and the commit an author made after a review reviewed again."""
+    """One round: verdicts read, and a new commit of the author on a reviewed branch reviewed again - after changes
+    asked by the review, and after any other push (a conflict resolved, a check fixed). A review whose changes could
+    not be sent back (MAX_ROUNDS reached) is the last one: the owner decides."""
     from .sessions import store
-    for f in config.state_dir("gate").glob("*.json"):
+    clones = [Path(str(config.read_json(f, {}).get("clone") or "")) for f in config.state_dir("gate").glob("*.json")]
+    # a repository that merges by itself and has no review yet: its first task copy is reviewed by this round
+    clones += [Path(r) for r, p in worktrees._all_prefs().items() if isinstance(p, dict) and p.get("automerge") is True]
+    for clone in dict.fromkeys(clones):
+        f = _file(clone)
         try:
-            clone = Path(str(config.read_json(f, {}).get("clone") or ""))
-            if not clone.is_dir() or not active(clone):
+            if not str(clone) or not clone.is_dir() or not active(clone):
                 continue
             settle(clone)
             data = _load(clone)
-            for branch, rounds in data["rounds"].items():
+            for branch in {r.get("branch") for r in data["reviews"].values() if r.get("branch")}:
                 mine = [(sha, r) for sha, r in data["reviews"].items() if r.get("branch") == branch]
-                if not mine or not 0 < int(rounds or 0) <= MAX_ROUNDS:
-                    continue
                 sha, r = max(mine, key=lambda kv: _at(kv[1]))
                 author = store.read(r["author"]) if r.get("author") else None
-                if r.get("state") != "changes" or not r.get("sent") or not author or not worktrees.live(author) \
+                if r.get("state") not in ("accepted", "changes", "failed") \
+                        or (r.get("state") == "changes" and not r.get("sent")) \
+                        or not author or not worktrees.live(author) \
                         or (store.runner_alive(author["id"], author) and author.get("state") == "running"):
                     continue
-                t = pr_target(r["full"], r["number"]) if r.get("full") else copy_target(author)
                 folder = Path(author["worktree"]["path"])
-                if t and t.sha and t.sha != sha and t.sha not in data["reviews"] \
-                        and codediff.head_sha(folder) == t.sha and not codediff.dirty(folder):
+                head = codediff.head_sha(folder)
+                if not head or head == sha or head in data["reviews"] or not verify.clean(folder):
+                    continue                         # nothing new committed there: GitHub is not even asked
+                t = pr_target(r["full"], r["number"]) if r.get("full") else copy_target(author)
+                if t and t.sha == head:              # a pull request: the new commit is pushed
                     start_review(t, again=True)
+            if worktrees.prefs(clone).get("automerge"):
+                _review_task_copies(clone, data)
+                auto_merge(clone)
         except GitError as e:
             log.info("gate of %s: %s", f.name, e.message)
         except Exception:
             log.exception("gate of %s", f.name)
+
+
+def _review_task_copies(clone: Path, data: dict) -> None:
+    """With "merge by itself": the copy of a task's session whose last commit is new, committed and idle is reviewed
+    without a click (a pull request is reviewed when Harness opens it) - what lets a chain of tasks run alone."""
+    from .api import tasks as board
+    from .sessions import store
+    try:
+        linked = {t.get("session") for t in board.load(copy_=False)["tasks"] if t.get("session")}
+    except board.CorruptFile:
+        return
+    skip = _reviewers(clone)
+    for m in _copies(clone):
+        if m["id"] in skip or m["id"] not in linked or m["worktree"].get("pr"):
+            continue
+        meta = store.read(m["id"])
+        if not meta or (store.runner_alive(meta["id"], meta) and meta.get("state") == "running"):
+            continue
+        t = copy_target(meta)
+        folder = Path(meta["worktree"]["path"])
+        if not t or not t.sha or t.sha in data["reviews"] or not verify.clean(folder) or not t.base or \
+                codediff._run(folder, "merge-base", "--is-ancestor", t.sha, t.base, check=False).returncode == 0:
+            continue                                 # nothing committed of its own yet
+        try:
+            start_review(t)
+        except GitError as e:
+            log.info("review of the copy of %s not started: %s", meta["id"], e.message)
+
+
+def _ask_base_merge(author: dict, t: Target) -> bool:
+    """Another branch was merged first (tasks run side by side): the author merges the base into its branch."""
+    from .sessions import service
+    from .sessions.service import SessionError
+    try:
+        service.send_message(author["id"], f"[Harness, merge by itself] `{t.base}` moved since this branch was "
+                             f"reviewed (another task was merged first). Merge `{t.base}` into this branch (`git merge "
+                             f"{t.base}`), resolve any conflict keeping both changes, run the repository's verification "
+                             "command, then commit: the new commit is reviewed and merged by itself.", source="system")
+        return True
+    except SessionError as e:
+        log.info("base merge not asked to %s: %s", author["id"], e.message)
+        return False
+
+
+def auto_merge(clone: Path) -> list[str]:
+    """Merge the branches whose last reviewed commit is accepted and whose gate is open -> the branches merged. Tried
+    once per commit: a refusal (GitHub, a conflict) is kept on the review and said in the notifications."""
+    from . import feed, taskflow
+    from .sessions import store
+    data, done = _load(clone), []
+    for branch in {r.get("branch") for r in data["reviews"].values() if r.get("branch")}:
+        sha, r = max(((s, x) for s, x in data["reviews"].items() if x.get("branch") == branch),
+                     key=lambda kv: _at(kv[1]))
+        if r.get("state") != "accepted" or r.get("merge"):
+            continue
+        author = store.read(r["author"]) if r.get("author") else None
+        if r.get("full"):
+            t = pr_target(r["full"], r["number"], fresh=True)
+        else:
+            if not author or not worktrees.live(author) or \
+                    (store.runner_alive(author["id"], author) and author.get("state") == "running"):
+                continue
+            t = copy_target(author)
+        if not t or t.sha != sha or not status(t, fresh=True)["open"]:
+            continue
+        try:
+            check(t)
+            if t.full:
+                gitview.pull_merge(t.full, t.number, "squash", t.sha)
+            else:
+                worktrees.merge(author)
+                taskflow.merged_here(author["id"], branch)
+            outcome, done = "merged", [*done, branch]
+            feed.system(f"Merged by itself: {branch}", f"Verified and reviewed ({r.get('model')}): merged into "
+                        f"{t.base or 'its base'}.", "success", "code", "")
+        except GitError as e:
+            if e.code == "base_moved" and author and _ask_base_merge(author, t):
+                outcome = "base_moved"               # its answer is a new commit: reviewed, then merged, by the rounds
+            else:
+                outcome = "refused"
+                feed.system(f"Not merged: {branch}", f"The merge by itself was refused: {e.message}", "warning",
+                            "code", "")
+        with _lock:
+            fresh = _load(clone)
+            if sha in fresh["reviews"]:
+                fresh["reviews"][sha]["merge"] = outcome
+                _save(clone, fresh)
+    if done:
+        taskflow.soon()
+    return done
 
 
 def opened(full: str, number: int) -> None:

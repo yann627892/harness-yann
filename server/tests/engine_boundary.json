@@ -91,6 +91,10 @@
   "n": 3,
   "why": "Not the engine: names of environment variables no vault key may take (they would redirect or sign in a program), vendors' included."
  },
+ "server/maxxing/widgets.py": {
+  "n": 1,
+  "why": "Not the engine: `\"claude\"` is a provider's quota kind (the usage card), not the Claude Code engine."
+ },
  "web/src/features/agents/AgentSettings.tsx": {
   "n": 2,
   "why": "The labels of the rule kinds are the tool names users know from the reference engine (Bash, WebFetch); the values saved are kinds."

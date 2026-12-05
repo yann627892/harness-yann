@@ -27,6 +27,8 @@ import { useFeedbackDialog, useShortcutsDialog } from './dialog-stores'
 import { useNav } from './nav'
 import { RouteProgress } from './RouteProgress'
 import { useBootReadyWhenIdle } from '@/lib/bootLoader'
+import { useDesktopOn } from '@/features/desktop/on'
+import { setFocusProject } from '@/features/desktop/focus'
 
 // Rarely-used overlays are separate chunks: they are fetched when the browser is idle (or at first use),
 // not before the first paint.
@@ -62,6 +64,8 @@ const WhatsNewDialog = React.lazy(withGroups(['show'], () => import('@/features/
 const MyBrowserWindow = React.lazy(withGroups(['browser'], () => import('@/features/browser/MyBrowserWindow').then((m) => ({ default: m.MyBrowserWindow }))))
 const TeamLive = React.lazy(() => import('@/features/team/Live').then((m) => ({ default: m.TeamLive })))
 const TeamBubbles = React.lazy(withGroups(['team'], () => import('@/features/team/TeamBubbles').then((m) => ({ default: m.TeamBubbles }))))
+/** The desktop of the Windows layout (Settings -> Appearance -> Layout): loaded only by who picked it. */
+const Desktop = React.lazy(withGroups(['desktop'], () => import('@/features/desktop/Desktop').then((m) => ({ default: m.Desktop }))))
 const FeedbackDialog = React.lazy(withGroups(['feedback'], () => import('./FeedbackDialog').then((m) => ({ default: m.FeedbackDialog }))))
 
 /** The Feedback dialog: its code (and words) load the first time it is opened, then it stays mounted for its animations. */
@@ -252,6 +256,13 @@ export function AppShell() {
   const goSessions = useTouchHome(touch)
   const teamBubbles = useTeamBubbles(touch)
   const teamOn = useTeamOn()
+  // the Windows layout: every page in a window of a desktop, instead of the sidebar and one page
+  const desktop = useDesktopOn()
+  // a project space (features/desktop/focus.ts) exists on the desktop only: leaving the Windows layout (the setting,
+  // a window made narrow) goes back to every project
+  React.useEffect(() => {
+    if (!desktop) setFocusProject(null)
+  }, [desktop])
   return (
     <div className="mx-shell flex h-dvh w-full overflow-hidden">
       <RouteProgress />
@@ -259,7 +270,12 @@ export function AppShell() {
       <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:rounded-md focus:bg-popover focus:px-3 focus:py-2 focus:shadow-pop">
         Skip to content
       </a>
-      {!touch && <Sidebar />}
+      {!touch && !desktop && <Sidebar />}
+      {desktop ? (
+        <React.Suspense fallback={null}>
+          <Desktop />
+        </React.Suspense>
+      ) : (
       <main
         id="main"
         ref={main}
@@ -268,6 +284,7 @@ export function AppShell() {
       >
         {goSessions ? <Navigate to="/sessions" replace /> : <Outlet />}
       </main>
+      )}
       {teamBubbles && (
         <React.Suspense fallback={null}>
           <TeamBubbles />

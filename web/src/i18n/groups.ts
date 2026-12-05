@@ -7,10 +7,16 @@ export const GROUPS = {
   settings: [
     'mcp', 'system', 'stats', 'keys', 'memory', 'trash', 'features', 'security', 'profile', 'fonts', 'accent',
     'density', 'tint', 'backup', 'import', 'telegram', 'packs', 'license', 'register', 'cdef',
-    'keyfiles', 'about', 'appearance', 'skills', 'emoji', 'cconn', 'push', 'pkg',
+    'keyfiles', 'about', 'appearance', 'layout', 'skills', 'emoji', 'cconn', 'push', 'pkg',
   ],
   auth: ['onb', 'setup', 'login', 'pw', 'twofa'],
+  // the desktop of the Windows layout (Settings -> Appearance -> Layout): loaded with it
+  desktop: ['desktop'],
+  // the home page's edit mode (pages/dashboard): loaded when it is asked
+  dashx: ['dashx'],
   infra: ['infra'],
+  // a topic run on another server (the topic menu of Sessions -> Run on a server): on its first text asked
+  remote: ['remote'],
   git: ['git'],
   team: ['team'],
   agents: ['agents', 'groups'],

@@ -32,9 +32,11 @@ timeout. "Run now" and history are there too.
 | `notify` | `never` \| `failure` (default) \| `always` - Telegram report in the "Crons" thread |
 | `timeout_s` | max duration, 10 s to 7 days (default 3600) |
 | `budget_usd` | claude only: most it may spend per run in dollars (`--max-budget-usd`), `0` = no cap (default); a run cut by it is reported as stopped by its budget and not retried |
+| `check` | claude only, optional: a shell command run first in the topic folder, without Claude (60 s max). Exit 0 = the prompt runs, with what it printed added in a `<check-output>` block; exit 1 = run skipped ("nothing to do": no session, no cost, no report); any other exit = failure. Propose one whenever a scheduled prompt only has work when something new exists (new mail or files, a page that changed, new commits): `test -n "$(ls inbox/)"`, `curl -s URL \| jq -e '.items\|length>0'`, `git fetch -q && git log HEAD..@{u} --oneline \| grep .` |
 | `once_at` | one-time job instead of `schedule`: `"YYYY-MM-DDTHH:MM"`, wall time in the configured zone; runs once, then `enabled: false` + `done_at` |
 | `delete_after` | one-time job: removed once it ran (archived, `maxxing cron deleted`) instead of disabled |
 | `catch_up` | default `true`: a run missed while the server was down (last 24 h, jobs at most hourly) runs once when it is back (not if the next run is close) |
+| `fallback` | claude only: engines that carry the run on when it stops on its engine's usage limit or an API error, in order (`["codex", "claude-code:sonnet"]`, ≤ 4); `[]` = Settings -> Engine's list (empty by default) |
 | `retries` | shell only, 0-5 (default 0): retry a failed command after 5, 15, 30 min. Claude jobs retry by themselves after a usage limit or an API/network error (3 max); a timeout is never retried |
 
 Schedule examples: `0 7 * * *` every day 07:00 · `*/15 * * * *` every 15 min · `30 8 * * 1-5`
@@ -50,7 +52,18 @@ exact date and time you set. A past `once_at` is refused.
 A Claude job may answer exactly `[SILENT]`: no Telegram report (with `notify: "always"` its turn is told so).
 For watch jobs, say it in the prompt too: "if nothing changed since the last run, answer [SILENT]".
 
-## Without the UI (CLI + file)
+## Without the UI (CLI)
+Change an existing job with the CLI, never by writing jobs.json yourself: two sessions rewriting the file at once
+lose one of the changes without an error.
+- `maxxing cron show <id>` - the job as JSON (with its `updated` stamp).
+- `maxxing cron edit <id> --prompt "..." | --prompt-file F | --schedule "30 20 * * *" | --name ... | --on | --off ...`
+  changes only the fields given, under the server's lock. `--if-updated <stamp from show>` refuses (exit 3) when
+  someone changed the job since you read it.
+- `maxxing cron delete <id> [<id>...]` - remove jobs (kept: `cron deleted`, `cron restore`).
+- A job of an agent changed or removed from another session (or by hand) is reported on the feed with an Undo
+  button.
+
+Creating a job without the UI (no `cron create` yet):
 1. Read `{{STATE_DIR}}/crons/jobs.json` (`{"version": 1, "jobs": [...]}`).
 2. Add or edit a job object with the fields above plus a unique `id` (`c_` + 6 hex chars, e.g.
    `c_3fa91c`), `created`/`updated` (Unix seconds). Keep unknown fields and every other job. Read and write in

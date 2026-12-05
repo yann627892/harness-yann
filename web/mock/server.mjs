@@ -413,9 +413,9 @@ function seedTasks(st, t) {
   const today = new Date().toISOString().slice(0, 10)
   const day = (n) => new Date(Date.now() + n * DAY * 1000).toISOString().slice(0, 10)
   st.tasks.projects = [
-    { id: 'tp_acme', name: 'Acme', color: '#6366f1' },
-    { id: 'tp_personal', name: 'Personal', color: '#10b981' },
-    { id: 'tp_ops', name: 'Ops', color: '#f59e0b' },
+    { id: 'tp_acme', name: 'Acme', color: '#6366f1', workspace: 'acme' },
+    { id: 'tp_personal', name: 'Personal', color: '#10b981', workspace: 'personal' },
+    { id: 'tp_ops', name: 'Ops', color: '#f59e0b', workspace: 'ops' },
   ]
   const T = (title, status, priority, due, project_id, topic_path, labels, notes = '', ageDays = 3) => ({
     id: rid('t'), title, notes, status, priority, due, project_id, topic_path, labels,
@@ -745,7 +745,7 @@ function startTurn(s, text, attachments = [], cid = '') {
       { type: 'result', ok: true, cost_usd: cost, duration_ms: 3400, model, usage: { input: 820, output: 164, cache_read: 19870, cache_write: 512 }, at: now() })
     bus('sessions', 'workspace')
     const q = S.queues[s.id] || []
-    if (q.length) { const nxt = q.shift(); s.queue = q.length; startTurn(s, nxt.text, nxt.attachments) }
+    if (q.length) { const nxt = q.shift(); s.queue = q.length; s.queue_items = (s.queue_items || []).slice(1); startTurn(s, nxt.text, nxt.attachments) }
   })
 }
 
@@ -767,8 +767,9 @@ function widgetDefs() {
 }
 function renderWidget(d) {
   const hidden = S.layout.hidden.includes(d.id)
-  const base = { id: d.id, title: d.title, icon: d.icon, span: d.span, source: d.source, hidden }
-  if (hidden) return { ...base, card: null, error: null }
+  const base = { id: d.id, title: d.title, icon: d.icon, span: (S.layout.spans || {})[d.id] || d.span, source: d.source, hidden }
+  // a hidden widget kept on the desktop of the Windows layout keeps its card
+  if (hidden && !(S.desk || []).some((x) => x.id === d.id)) return { ...base, card: null, error: null }
   if (d.id === 'uptime' && !S.uptimeFixed) return { ...base, card: null, error: 'Timeout after 10 s' }
   try {
     const card = d.card()
@@ -1417,7 +1418,7 @@ R('DELETE', '/api/workspace/projects/:project/topics/:topic', ({ params }) => {
 /* ---- sessions */
 R('POST', '/api/sessions/:id/queue/take', ({ params }) => {
   const s = S.sessions.find((x) => x.id === params.id) || fail(404, 'not_found', 'Session not found')
-  const n = s.queue; s.queue = 0; bus('sessions')
+  const n = s.queue; s.queue = 0; s.queue_items = []; bus('sessions')
   return { messages: Array.from({ length: n }, (_, i) => ({ text: `Queued message ${i + 1}`, attachments: [] })), session: s }
 })
 R('POST', '/api/sessions/:id/steer', ({ params }) => {
@@ -1514,6 +1515,7 @@ R('POST', '/api/sessions/:id/messages', ({ params, body }) => {
   if (s.state === 'running') {
     (S.queues[s.id] ||= []).push({ text, attachments: body.attachments || [] })
     s.queue = S.queues[s.id].length
+    s.queue_items = S.queues[s.id].map((q) => ({ text: q.text, attachments: q.attachments.length, ...(q.attachments.length ? { files: q.attachments } : {}), source: 'web', kind: 'user' }))
     bus('sessions')
     pushEvents(s.id, [])
     return { queued: true, session: s }
@@ -1540,7 +1542,7 @@ R('POST', '/api/sessions/:id/plan/approve', ({ params, body }) => {
 })
 R('DELETE', '/api/sessions/:id/queue', ({ params }) => {
   const s = findSession(params.id)
-  S.queues[s.id] = []; s.queue = 0
+  S.queues[s.id] = []; s.queue = 0; s.queue_items = []
   bus('sessions'); pushEvents(s.id, [])
   return { ok: true }
 })
@@ -2426,7 +2428,12 @@ R('GET', '/api/dashboard/widgets/:id', async ({ params, q }) => {
 })
 R('PUT', '/api/dashboard/layout', ({ body }) => {
   if (!Array.isArray(body.order) || !Array.isArray(body.hidden)) fail(422, 'invalid', 'order and hidden must be lists')
-  S.layout = { order: body.order.map(String), hidden: body.hidden.map(String) }
+  S.layout = { order: body.order.map(String), hidden: body.hidden.map(String), spans: body.spans && typeof body.spans === 'object' ? body.spans : S.layout.spans || {} }
+  return { ok: true }
+})
+R('GET', '/api/dashboard/desk', () => ({ items: S.desk || [] }))
+R('PUT', '/api/dashboard/desk', ({ body }) => {
+  S.desk = Array.isArray(body.items) ? body.items : []
   return { ok: true }
 })
 R('GET', '/api/extensions', () => S.extensions)

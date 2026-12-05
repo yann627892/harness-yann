@@ -70,6 +70,8 @@ maxxing agents cron    game-dev --schedule "0 8 * * 1" --prompt "Weekly digest o
 maxxing agents webhook game-dev [--kind generic|stripe|shopify|github] [--prompt …]   # prints its URL
 maxxing agents watch   game-dev --source shop --levels warning,error --match refund     # existing feed events
 maxxing agents after   game-dev researcher [--on ok|error|any] [--match …]             # after each run of another agent
+maxxing agents later   game-dev 2h "check the render"                             # one run later (--list, --cancel ID)
+maxxing agents need    game-dev keys=STEAM_KEY --why "publish builds"            # from the agent: a card for the owner
 maxxing agents show    game-dev                                                         # check it
 ```
 Once created, give the user the link to talk to it: `[Talk to <name>](/agents/<project>/<topic>/<agent>)` (its
@@ -90,8 +92,10 @@ After creating, always:
    or feed trigger (it starts within ~10 s + `debounce_s`), `maxxing agents run <agent> "<task>"` otherwise;
    then read its answer in `{{STATE_DIR}}/agents/<p>__<t>__<a>.jsonl` (last `result` line) and tell the user.
 
-To change an agent later: `maxxing agents show`, then edit its `CLAUDE.md` (role) or `agent.json` (keep every
-field), or add a trigger with the commands above.
+To change an agent later: `maxxing agents show`, then edit `agent.json` (keep every field) or add a trigger with the
+commands above. A lasting rule of the owner for its role: `maxxing agents teach <agent> "rule" [--section NAME]`
+(dated, versioned: `role-history` / `role-restore`), not a hand edit of its `CLAUDE.md`; a rewrite of the role:
+`maxxing agents propose-role <agent> FILE --why "reason"` (the owner applies it from a card).
 
 ## agent.json
 ```json
@@ -109,9 +113,11 @@ field), or add a trigger with the commands above.
   actions (Allow / Deny in the UI and on Telegram) unless `trust_outside: true`; `approvals: true` makes every
   run ask. `keys`: the only Keys vault entries its turns get as `$NAME` (none by default, even exposed ones);
   inside its turns `maxxing keys get` only answers for these.
+- `fallback` (none by default): engines that carry a run on when it stops on its engine's usage limit or an API
+  error, in order, `["codex", "claude-code:sonnet", "opencode:ollama/qwen3"]` (≤ 4); empty = Settings -> Engine's list.
 - `allowed_tools` / `disallowed_tools`: Claude Code tool rules (`Read`, `Bash(git:*)`...).
 - `sandbox` (Claude Code's sandbox, off for new agents unless they read outside text; never bypass; in its runs `maxxing` only accepts `feed post|list`,
-  `agents send|show|list|templates`, `keys get|list`, `status`), `domains` (hosts its commands may reach), `writable` (topic folders it may write in, `.` = the topic's existing files and folders except `agents/`, CLAUDE.md, memory.md, .claude), `rules`
+  `agents send|show|list|templates|ask`, `keys get|list`, `status`), `domains` (hosts its commands may reach), `writable` (topic folders it may write in, `.` = the topic's existing files and folders except `agents/`, CLAUDE.md, memory.md, .claude), `rules`
   (`[{"tool": "Bash", "match": "sendmail", "reason": "write a draft instead"}]`: refused before running, reason shown
   to Claude), `subagent` (callable as a Claude Code subagent from the topic's sessions). A run that fails with
   "sandbox cannot run on this server" -> `maxxing agents sandbox-setup` as root (or `maxxing doctor`).
@@ -157,7 +163,7 @@ source (exit 2).
   (`POST /api/agents/<p>/<t>/<a>/chat/new`, Telegram `/new` in its thread). The owner's messages never count in
   `runs_per_hour`.
 - **That conversation is the agent's manager** (its session has `MAXXING_AGENT_CHAT=1`, set by the server): it may
-  edit its own `CLAUDE.md` and memory, and run on **itself only** `maxxing agents show|set|cron|webhook|watch|on|off`
+  edit its own `CLAUDE.md` and memory, and run on **itself only** `maxxing agents show|set|cron|webhook|watch|on|off|teach`
   (`set <agent> FIELD=VALUE …` or `--json '{…}'`, dotted `limits.chat_idle_h=2`; `cron <agent> --job <id>
   [--schedule …] [--prompt …] [--on|--off] [--remove]`). Safety fields (`sandbox domains keys permission_mode approvals
   trust_outside writable rules allowed_tools disallowed_tools mail subagent`, `limits.usd_per_day runs_per_hour
@@ -212,6 +218,13 @@ maxxing agents send acme/blog/editor "Draft ready: projects/acme/topics/blog/dra
 The sender and the hop count come from `MAXXING_AGENT` and `MAXXING_AGENT_DEPTH` (set in every agent turn);
 after 3 hops the start is refused. An agent cannot send to itself. Send a pointer (a file path, an id) rather
 than a long text.
+
+## The owner's review before it goes out
+When the owner wants to see a deliverable first (a video, a post, a mail draft), write it in the role: the agent runs
+`maxxing agents ask <itself> "Publish this?" --file out/video.mp4 [--option "Publish" --option "Redo"]` and ends its
+run. The owner answers on the card (thread, Notifications, Telegram) with a choice and a comment; the answer starts a
+new run (trigger `review`) with the question, the choice and the comment. 10 waiting at most, 7 days each;
+`--list`, `--cancel ID`. An agent asks for itself only.
 
 ## Groups (several agents in one conversation)
 When the user wants several agents to work together and talk to them at once ("a writer, a reviewer and a

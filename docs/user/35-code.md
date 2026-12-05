@@ -95,7 +95,10 @@ to merge**:
   the review** starts it for any other pull request or copy.
 
 When the review asks for changes, they go to the session that wrote the code, which fixes and commits; the new
-commit is reviewed again a few minutes later, three rounds at most for a branch. A new commit always needs its own
+commit is reviewed again a few minutes later, three rounds at most for a branch. Any other new commit of that session
+(the base merged after a conflict, a check fixed) is reviewed again by itself too. A pull request that conflicts with
+its base is held until the base is merged into it. Each review leaves the sessions list once it gave its verdict
+(**Read it** still opens it), and its copy is removed. A new commit always needs its own
 verification and its own review: nothing carries over. The same goes when the base moved after the review: merging
 the copy would first merge the base into it, a commit nobody checked, so the merge is held until you merge the base
 into the copy (or ask Claude to) and that commit is verified and reviewed in turn.
@@ -103,6 +106,12 @@ into the copy (or ask Claude to) and that commit is verified and reviewed in tur
 Until the three are green the button reads **Merge anyway**: it asks for a confirmation and merges, your call. The
 gate holds the merges done from Harness; a merge done on GitHub itself is ruled by the repository's settings there.
 A review is a turn of Claude like any other and counts in your usage. The models are both Claude models for now.
+
+**Then merge by itself** (under the hold option, off by default) lets Harness merge as your click would once the
+three are green on the last commit: a pull request on GitHub (squash), a copy here. It is tried once per commit; a
+refusal (a conflict, GitHub) goes to the notifications. With chained tasks, this is what lets a chain run from the
+first click to the last merge: with it, the copy of a task's session is also reviewed without a click once its
+session committed its work (a pull request is reviewed when Harness opens it).
 
 ## Pull requests in Harness
 

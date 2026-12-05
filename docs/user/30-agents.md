@@ -197,16 +197,17 @@ On the right (**Profile** on a phone; on a computer **Profile** folds and unfold
 it starts folded on screens narrower than 1600 px so the conversation keeps its room):
 
 - **Its character and name** at the top: click them to change its **name and look** (a pencil shows on hover).
-- **Its role**: click it to edit (its `CLAUDE.md`).
+- **Its role**: click it to edit (its `CLAUDE.md`). **History** lists its earlier versions, each with **Restore**.
 - **When it works**: its triggers as sentences. A webhook shows its address (copy it), what came in ("3 received · the
   last 10 min ago") and **Send a test**, which posts a test event so you see it start. A schedule shows its time zone
   when it is not your browser's. **Add a trigger** adds a schedule, a webhook, a notification filter, Telegram or a
   mailbox.
 - **Protection and budget**: today's cost against its budget, what it used so far (tokens, turns, cost) with its last 30 days (the same line as Settings -> Usage -> **Agent**), Free or Protected (with its sites; click to change it),
-  and only when they apply: whether it asks you first, the keys it gets.
+  and only when they apply: whether it asks you first, the keys it gets. Last, its **readiness**: *Ready to run
+  alone*, or *N problems*; click it for the list, each problem with its fix (see [Ready to run alone](#ready-to-run-alone)).
 - **What it remembers**: the start of its `memory.md`; **See / edit** opens it.
 - **Settings**, in four sections (the chips on top jump to them): **Essentials** (on, silent, its look, the model, the
-  **Model of our conversation** (empty = the same as Model; the agent may set it when you ask), the **Model of its sub-agents** (the searches it hands off with the Task tool or a `.claude/agents` file without a `model:` line; a cheaper model such as Sonnet or Haiku costs much less for the same work; empty = the server setting, Settings -> Engine -> Claude Code -> **Sub-agents model**, Sonnet by default), the daily budget); **Protection** (**Free** or **Protected**, below; **Ask me before risky actions**; the keys it gets);
+  **Model of our conversation** (empty = the same as Model; the agent may set it when you ask), the **Model of its sub-agents** (the searches it hands off with the Task tool or a `.claude/agents` file without a `model:` line; a cheaper model such as Sonnet or Haiku costs much less for the same work; empty = the server setting, Settings -> Engine -> Claude Code -> **Sub-agents model**, Sonnet by default), the daily budget); **Protection** (**Free** or **Protected**, below; **Ask me before risky actions**; the keys it gets; the **MCP servers in every run**);
   **E-mail** (shown once it has a mailbox, or with **Give it a mailbox**); **Advanced**, folded (permission mode,
   outside events, callable from the topic's sessions, allowed and forbidden tools, rules, the other limits, export as
   a Claude Code file, grouped under Permissions, Tools and rules, Limits and export). Delete is at the bottom.
@@ -271,6 +272,7 @@ hop: longer loops (A starts B which starts A) stop after 3 hops, like `maxxing a
 | **New conversation after** | 6 h | after this long without a message, your next one starts a new conversation (0 = never, 720 at most) |
 | **Time limit** | 30 min | a run is stopped after this; shortly before (15 % of the limit, at least 1 min) it is told to save its work and answer, so a long run ends with something instead of being cut and paid for nothing |
 | **Grouping delay** | 60 s | events closer than this go into one run |
+| **If the engine stops** | none | `fallback` in `agent.json` (or the API): engines tried in order when a run stops on its engine's usage limit or an API error, e.g. `["codex", "claude-code:sonnet"]`; the run carries on there with what was said (see [Engines](engines)). Empty: the list of Settings -> Engine |
 
 A run that was refused is never retried: it is written in Activity with its reason. Agents handing work to each other
 stop after 3 hops, so two agents can never ping-pong forever.
@@ -279,12 +281,50 @@ Above these, the **daily budget of the server** (Settings -> Usage, none by defa
 agent together: once it is reached, the triggers of every agent wait for the next day (*the server's daily budget is
 reached* in Activity); your own messages to an agent are still answered.
 
+## Ready to run alone
+
+An agent that runs on a schedule has nobody to tell it a key is missing. Its **readiness** (on its profile, or
+`maxxing agents check [<agent>] [--json]`, all agents without a name) looks before it runs, from files only:
+
+- **Keys**: a key of the vault its role or memory names (`SHOP_TOKEN`, `$SHOP_TOKEN`) that its runs do not get; a key
+  it gets that is not in the vault; a key whose daily check failed (below).
+- **MCP servers**: a server its role uses (`mcp__notion__search`) that is not set up in Claude Code; one that is set
+  up but may be missing in a run (with MCP auto-loading, a run gets only the servers its topic used lately): pin it.
+- **Browser and devices**: its role uses the Harness Browser or a device while they are off for this agent.
+- **Paths**: a file or folder its role cites that does not exist, or that sits in a temporary folder (`/tmp`) that
+  may be cleaned.
+- **Role size**: a role over 12,000 characters tends to contradict itself.
+- **Role and schedules that disagree**: its role says it runs every hour, or names a run time (« passage du soir à
+  20 h 30 »), that none of its schedules has. One of them is stale.
+- **Known items**: `maxxing agents check <agent> --ignore path_missing:/srv/old` (or a whole kind: `--ignore
+  role_long`) stops reporting something you know about; `--unignore` shows it again.
+
+When a session other than the agent's own (or a hand edit of jobs.json) changes or removes one of its schedules, the
+feed says what changed and by whom, with an **Undo** button.
+- **Its last 7 days**: runs ok and failed, those stopped by the time limit, change requests waiting for you, and the
+  share of runs that ended ok.
+
+Each problem comes with its fix (a command or the setting to change). The exit code of `agents check` is 0 when the
+agent is ready, 1 otherwise.
+
+**MCP servers in every run** (Settings -> Protection, or `maxxing agents set <agent> mcp='["notion"]'`): the
+servers of Claude Code loaded in each of its runs and conversations, whatever its topic used lately. A server must be
+set up (Settings -> MCP) to be added. Like keys, it opens the agent: its conversation can only ask you for one (a
+request you allow or deny); you set it directly.
+
+**Key checks**: in Settings -> Keys, a key may get a **check command** run with the key as `$NAME`
+(`maxxing keys check-set GITHUB_TOKEN 'curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'`).
+The server runs it once a day (30 s at most, exit code 0 = it works); a failure posts one notification naming the
+agents that use the key, and the next success ends it. `maxxing keys check [NAME]` runs them now. Only you set a
+check: an agent's turn cannot.
+
 ## When an agent needs you
 
 What needs you lands in the **Notifications** (dashboard panel, `/feed`, and Telegram by the rules of the source
 *Agents*), and the agent gets a red badge in the list until you read it:
 
 - it waits for your OK: **Allow** / **Deny** right in the notification (see [Approvals](#approvals));
+- it asks you to review its work (see [Review requests](#review-requests));
 - a run failed (repeats fold into one notification, *×3*; the next good run ends it, and a failure after that is a new notification);
   a run stopped by the usage limit of your Claude plan starts again by itself in the same conversation one minute
   after the limit resets (the thread says when; within the agent's budget; Settings -> Usage -> **Start again after
@@ -296,9 +336,40 @@ What needs you lands in the **Notifications** (dashboard panel, `/feed`, and Tel
 - its `agent.json` cannot be read (a typo in a hand edit): it is switched off and sandboxed, and its page refuses to
   save over the file, until you fix the JSON.
 
+A run never stops at a missing access. When it lacks a key, a site, the browser, a device or a writable folder, it
+asks for it once (`maxxing agents need writer keys=SHOP_TOKEN --why "read the orders"`): you get an **Allow** /
+**Deny** card with its reason, nothing changes until you allow, and the run goes on with the rest of its work. Its
+next run is told your answer. The same request is not asked twice, and at most 5 wait at once.
+
+An agent can come back later by itself: `maxxing agents later writer 20m "check the render"` schedules one run of it
+in 5 minutes to 7 days with that instruction (a video still rendering, an ad still under review). It shows under
+*When it works* on its profile, where you can cancel it; at most 10 wait at once. The run starts like any trigger
+(its budget, runs per hour and approvals apply); one that cannot start is tried again for 24 hours, then dropped
+with a line in Activity. You can schedule one too from any session; `--list` and `--cancel ID` show and remove them.
+
 An agent can also ask for a human itself: in its role, tell it to run
 `maxxing feed post "Need your eyes on order 1042" --source orders --level warning` when something needs you.
 Agents never start on notifications of the source *Agents*.
+
+### Review requests
+
+When an agent made something you may want to see before it goes out (a video, a post, a mail draft, a design), it
+asks you instead of waiting for a "go" in another chat:
+
+```bash
+maxxing agents ask <itself> "Publish this video tomorrow at 9?" --file out/launch.mp4 --file out/post.md
+maxxing agents ask writer "Which title?" --option "Title A" --option "Title B"   # own buttons (up to 4)
+maxxing agents ask writer --list                                               # requests waiting
+maxxing agents ask writer --cancel <id>
+```
+
+You get a card in its thread, in Notifications and on Telegram (in its thread when it has one): the question, the
+files (pictures, video and audio players, the start of a text file), its buttons (*Approve* / *Redo* by default) and a
+comment box (on the page; Telegram has the buttons only). The agent does not wait: it ends its run, and your answer
+starts a new run (trigger *review*, within its budget and limits) with its question, your choice and your comment.
+The files must be inside the agent's topic or your files root. A request waits up to 7 days, then the thread says it
+expired; at most 10 wait per agent; it counts in the agent's *waiting for you* badge. An agent asks for itself only;
+your scripts can ask for any agent.
 
 ### Silent agents
 
@@ -407,7 +478,10 @@ You, and the agent when **you** ask it in its conversation.
 
 - **Its runs** (schedules, webhooks, e-mails, notifications, other agents, a Telegram forward) never change it: they
   are told that its role, settings and triggers are yours, and `maxxing agents create|cron|webhook|watch|on|off|set|import`
-  is refused; when something should change, the run says so in its answer. Without the sandbox nothing can stop a run
+  is refused; when something should change, the run says so in its answer, and a better role is **proposed**
+  (`maxxing agents propose-role <itself> FILE --why "reason"`): a card shows you the reason and the lines added and
+  removed, with **Apply** and **Refuse** (in the conversation, the Notifications and on Telegram). Nothing is written
+  until you apply it; one proposal waits at a time, and the agent hears your answer at its next run. Without the sandbox nothing can stop a run
   from editing its files, so at the end of a run that changed its `agent.json`, the file is **put back as it was**
   (a run never gives itself a budget, a key or a right; an `agent.json` over 100 KB gets at least its safety settings
   put back) and the conversation says so; a change of its `CLAUDE.md`,
@@ -418,7 +492,12 @@ You, and the agent when **you** ask it in its conversation.
   and its memory, add, change or remove its schedules (`maxxing agents cron <agent> --job <id> --schedule … | --off |
   --remove`), add webhooks and feed triggers, switch itself off and change its other settings (`maxxing agents set
   <agent> FIELD=VALUE`: name, model, Telegram, limits such as **New conversation after**). Only on itself: never
-  another agent, never a new one.
+  another agent, never a new one. A lasting rule you give it goes in its role with `maxxing agents teach`.
+- **A rule for good, from anywhere.** `maxxing agents teach <agent> "Never post on Sundays"` adds a dated line under
+  **Owner's rules** in its role (`--section NAME` for another section), from any session or from its conversation,
+  never from its runs. Each change of the role (a rule taught, a proposal applied, a restore) keeps the role it
+  replaced: the last 20 versions, under **History** next to **Its role** on its Profile, or `maxxing agents
+  role-history <agent>` and `role-restore <agent> N`. It shows in green in its conversation: **Changed its role**.
 - **A safety setting waits for your OK** when it opens the agent: leaving its sandbox, more domains, keys, a freer
   permission mode, approvals off, trusting outside events, more writable folders, fewer rules, tool lists, mailboxes,
   being a subagent, a higher budget, runs per hour or timeout. The agent's request shows up as a card in the
@@ -497,12 +576,19 @@ maxxing agents run acme/blog/writer "Spring sale post"
 maxxing agents off writer                            # or: on
 maxxing agents silent writer                         # works without notifying you; loud = back to normal
 maxxing agents send acme/blog/editor "Draft ready: drafts/spring-sale.md"   # from an agent's session
+maxxing agents ask writer "Publish this?" --file out/post.md                # a review request (the answer starts a run)
 maxxing agents create acme/blog/writer --name Writer --role "Writes …"     # --role-file, --permission, --telegram…
 maxxing agents cron writer --schedule "0 8 * * 1" --prompt "Weekly post"   # add a schedule
 maxxing agents webhook writer [--kind stripe]                              # add a webhook, prints its URL
 maxxing agents watch writer --source shop --match refund                   # start it on feed events
 maxxing agents after editor writer [--on ok|error|any] [--match draft]      # start editor after each run of writer
 maxxing agents show writer                                                 # settings, triggers, URLs (JSON)
+maxxing agents check writer                                                # readiness: what would stop its runs
+maxxing agents later writer 2h "check the ad"                              # one run later (--list, --cancel ID)
+maxxing agents need writer keys=SHOP_TOKEN --why "read the orders"         # from the agent: asks you (a card)
+maxxing agents teach writer "Never post on Sundays" [--section Style]     # a dated rule in its role
+maxxing agents propose-role writer new-role.md --why "two posts a week"   # a new role, applied by the owner
+maxxing agents role-history writer                                         # then: role-restore writer 3
 ```
 
 `<agent>` is `project/topic/agent`, or just the agent's name when only one agent has it. `run --data "..."` gives the

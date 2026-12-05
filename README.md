@@ -15,7 +15,7 @@
 
 > ### Unofficial fork of Harness Maxxing
 >
-> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.0.0), this
+> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.0.1), this
 > fork adds five things:
 >
 > - **Several Anthropic-compatible LLM gateways at once** - OpenCode Zen, OpenCode Go, OpenRouter or a custom

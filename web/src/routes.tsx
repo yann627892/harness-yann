@@ -4,6 +4,7 @@
 //      groups it shows (i18n/groups.ts) as a 2nd argument, e.g. `page(() => import('./pages/tasks'), ['tasks'])`
 //   3. if it belongs in the primary nav, add it to components/shell/nav.ts (sidebar, tab bar, palette, g-shortcut)
 // Feature pages own their sub-paths (`sessions/*`): use nested <Routes> inside the page or add `children` here.
+import * as React from 'react'
 import { createBrowserRouter, Navigate, useLocation, type RouteObject } from 'react-router'
 import type { QueryClient } from '@tanstack/react-query'
 import { AppShell } from '@/components/shell/AppShell'
@@ -87,6 +88,16 @@ function CronsMoved() {
   const { search } = useLocation()
   return <Navigate to={`/settings/crons${search}`} replace />
 }
+
+/** The pages of the app shell (the children of the AppShell route above), as plain routes: what a window of the
+ *  Windows layout renders at its own address (features/desktop/Desktop.tsx, `useRoutes(pageRoutes, location)`).
+ *  Derived from the table, so a page added there is a window too; its chunk comes through React.lazy. */
+export const pageRoutes: RouteObject[] = (routes[0].children!.find((r) => r.Component === AppShell)!.children || []).map((r) => {
+  if (!r.lazy) return r
+  const load = r.lazy as () => Promise<{ Component: React.ComponentType }>
+  const Component = React.lazy(async () => ({ default: (await load()).Component }))
+  return r.index ? { index: true, Component } : { path: r.path, Component }
+})
 
 export function createAppRouter(qc: QueryClient) {
   client = qc

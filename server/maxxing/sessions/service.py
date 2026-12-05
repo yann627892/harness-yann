@@ -135,9 +135,13 @@ QUEUE_PREVIEW_CHARS = 280
 QUEUE_PREVIEW_ITEMS = 20       # sent with every session of the list and every live update: the stack shows the last
 
 
+QUEUE_PREVIEW_FILES = 10
+
+
 def _queue_preview(m: dict) -> list[dict]:
     """What the queue stack shows for each waiting message, whoever queued it (another tab or device, Telegram,
-    a cron, the server itself): the start of the text, how many files, where it comes from."""
+    a cron, the server itself): the start of the text, how many files and the first ones (opened in the viewer),
+    where it comes from."""
     out = []
     for q in _waiting_items(m)[-QUEUE_PREVIEW_ITEMS:]:
         if not isinstance(q, dict):
@@ -145,6 +149,7 @@ def _queue_preview(m: dict) -> list[dict]:
         att = q.get("attachments")
         out.append({"text": str(q.get("text") or "")[:QUEUE_PREVIEW_CHARS],
                     "attachments": len(att) if isinstance(att, list) else 0,
+                    **({"files": [str(a) for a in att[:QUEUE_PREVIEW_FILES]]} if isinstance(att, list) and att else {}),
                     "source": str(q.get("source") or "web"), "kind": str(q.get("kind") or "user"),
                     **({"voice": True} if q.get("voice") else {}),
                     **({"client_ids": [str(c) for c in q["client_ids"]]} if isinstance(q.get("client_ids"), list) else {})})
@@ -404,8 +409,10 @@ def create_session(path: str, message: str | None = None, title: str | None = No
                    client_id: str | None = None, silent_ok: bool = False, ref: str | None = None,
                    provider: str | None = None, effort: str | None = None, worktree: dict | None = None,
                    call: str | None = None, sender: dict | None = None, shown: str | None = None,
-                   push: bool = True, budget_usd: float | None = None) -> dict:
+                   push: bool = True, budget_usd: float | None = None,
+                   mcp_loaded: list[str] | None = None) -> dict:
     """Its turns run on the active engine of the moment (Settings -> Engine), like every session's.
+    `mcp_loaded`: MCP servers loaded in every turn of it (an agent's pinned servers, agents.py; `maxxing mcp load`).
     `budget_usd`: a scheduled job's cap per run (runner.py); `push`: False = this session never rings the phones (Mobile notifications, api/push.py).
     `worktree` = {repo, base?, prepare?, copy_env?, pr?}: the session works on a separate copy (worktrees.py),
     made before its first turn.
@@ -436,6 +443,8 @@ def create_session(path: str, message: str | None = None, title: str | None = No
         meta["push"] = False
     if budget_usd:
         meta["budget_usd"] = float(budget_usd)
+    if mcp_loaded:
+        meta["mcp_loaded"] = [str(n) for n in mcp_loaded][:50]
     automatic, has_text = auto_title or not given, bool((message or "").strip())
     if effort:
         meta["effort"] = effort
@@ -1709,6 +1718,7 @@ WATCH_RUNNING_S = 0.25
 WATCH_WAKE_RUNNING_S = 2.0
 WATCH_IDLE_WAKE_S = 30.0
 RUNNING_RECHECK_S = 1.0
+FULL_SCAN_S = 30.0          # with inotify a pass reads only the changed and running sessions, and all of them this often
 _checked: dict[str, float] = {}
 
 
@@ -1746,18 +1756,28 @@ def _ident(p: Path) -> tuple[int, int, int]:
     return st.st_ino, st.st_mtime_ns, st.st_size
 
 
-def _scan(primed: bool) -> tuple[list[tuple[dict, dict | None]], bool, bool]:
-    """One pass over the meta files -> (turn ends, sessions changed, workspace changed)."""
+def _scan(primed: bool, only: set[str] | None = None) -> tuple[list[tuple[dict, dict | None]], bool, bool]:
+    """One pass over the meta files -> (turn ends, sessions changed, workspace changed). `only`: the sessions whose meta
+    changed (wake.take_changed) - the pass reads those and the running or held ones instead of every meta file."""
     ends: list[tuple[dict, dict | None]] = []
     since = 0.0 if primed else _last_pass()
     now = time.monotonic()
     changed = ws_changed = False
     d = store.sessions_dir()
-    alive = set()
-    for sid in store.list_ids():
-        alive.add(sid)
+    partial = only is not None and primed
+    if partial:                               # a deleted meta file is in `only` too (inotify): no folder listing
+        ids = list(only | _held.keys() | {k for k, v in _known.items() if v[2] == "running"})
+        alive = set(_known) | set(_held) | set(ids)
+    else:
+        ids = store.list_ids()
+        alive = set(ids)
+    for sid in ids:
         try:
             mt = _ident(d / f"{sid}.json")
+        except FileNotFoundError:
+            if partial:
+                alive.discard(sid)
+            continue
         except OSError:
             continue
         prev = _known.get(sid)
@@ -1864,12 +1884,17 @@ def _stamp(at: float) -> None:
 
 
 async def _watch(interval: float) -> None:
-    primed, stamped, dirty = False, 0.0, True
+    primed, stamped, dirty, full_at = False, 0.0, True, 0.0
     while True:
         ev = wake.mark(wake.ANY)                         # before the pass: a change made during it wakes the next one
+        only = wake.take_changed()                       # after mark: a change made during the pass is in the next set
         try:
             t0 = time.time()
-            ends, changed, ws = await asyncio.to_thread(_scan, primed)
+            if t0 - full_at >= FULL_SCAN_S:               # a missed inotify event is caught up within FULL_SCAN_S
+                only = None
+            ends, changed, ws = await asyncio.to_thread(_scan, primed, only)
+            if only is None:
+                full_at = t0
             primed = True
             dirty = dirty or changed
             if ends or dirty and t0 - stamped >= PASS_STAMP_S:
@@ -1887,6 +1912,7 @@ async def _watch(interval: float) -> None:
             raise
         except Exception:
             log.exception("session watcher pass failed")
+            full_at = 0.0                              # the changes it took are read again by a full pass
         running = any(v[2] == "running" for v in _known.values())
         if ev is not None:
             if running:

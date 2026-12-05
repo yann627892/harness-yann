@@ -39,6 +39,7 @@ the turn as before.
 """
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
@@ -49,14 +50,14 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace
 from pathlib import Path
 from typing import Iterator
 
 if __package__ in (None, ""):                       # path invocation
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from maxxing import approval_mcp, codediff, config, engines, mcp_auto, providers   # noqa: E402  (stdlib-only modules)
+from maxxing import approval_mcp, codediff, config, engines, fallback, mcp_auto, providers, remote_run   # noqa: E402  (stdlib-only modules)
 from maxxing.engines import accounts, contract as C, rules             # noqa: E402
 from maxxing.sessions import resume, spawn, store      # noqa: E402
 
@@ -87,6 +88,8 @@ CATCH_UP_MAX = 60_000                                  # characters of history g
 CATCH_UP = ("[Harness: {how} What was said and done{since} is below (this session's history, kept by Harness; "
             "shortened in the middle when long). Go on from there; answer the message that follows it.]\n\n"
             "{text}\n\n[End of the history.]")
+REMOTE_NOTE = ("This session runs on the server {server}, in the folder {dir} (over SSH): its files are there. Harness, "
+               "its `maxxing` command and the workspace files are on another machine.")
 ENGINE_REFUSED = ("{label} cannot do {why}, and Harness never runs it on another engine. Change this session's setting "
                   "(permission mode, plan mode, the agent's settings) or switch Harness to an engine that can "
                   "(Settings -> Engine).")
@@ -260,6 +263,7 @@ class Runner:
         self.thread = engines.DEFAULT                  # its thread key: `claude-code@openrouter` = not Claude's account
         self.sid = sid
         self.child: subprocess.Popen | None = None
+        self.remote: dict | None = None                # the topic runs on another server (remote_run.py)
         self.stop_flag = threading.Event()
         self.lock = threading.RLock()                  # re-entrant: signal handlers run on the main thread
         self.turn_id = ""                              # id of the turn in progress (meta turn_id)
@@ -552,14 +556,17 @@ class Runner:
         # one engine for the whole of Harness (Settings -> Engine); a gateway is Anthropic-compatible, so it runs
         # through Claude Code with the session's model id (the gateway's own catalogue)
         eng = engines.DEFAULT if gateway.is_gateway(self.provider) else engines.active(cfg)
+        own = (meta.get("model") or "").strip()
         if gateway.is_gateway(self.provider):
+            # a gateway turn stays on Claude Code: never hand it to another engine (fallback.py is for engines)
             model = (meta.get("model") or agent.get("model") or cfg.get("default_model") or "").strip()
         else:
             # the session's, else the agent's choice when it is one of this engine's models, else the engine's default
             # (a session chosen on another engine keeps its choice for when Harness comes back to that engine)
-            own = (meta.get("model") or "").strip()
             model = own if own and engines.model_fits(eng, own) else \
                 engines.resolve_model(eng, (agent.get("model") or "").strip(), cfg)
+            # an unattended turn that took over from an engine that stopped (fallback.py): the engine of its chain
+            eng, model = fallback.pick(item, eng, model, own, (agent.get("model") or "").strip(), cfg)
         if agent.get("manager") and not plan:           # the owner's conversation with an agent: like a session of
             # its topic, not the mode of its runs (the agent folder's path would give the agent's own mode back)
             mode = effective_mode({**meta, "permission_mode": "", "path": agents.topic_of(meta.get("path") or "")}, cfg)
@@ -617,6 +624,23 @@ class Runner:
             err = (ENGINE_REFUSED.format(label=engines.caps(eng)["label"], why=why) if why else
                    f"The model {model} cannot be reached: {unreachable}.")
             self.note(err, "error")
+            self._fallback(cfg, agent, item, eng, model, "", err, refused=True)
+            self._record(Attempt(rc=1, stderr=err), item)
+            return err
+        self.remote = None                              # a topic set to run on another server (remote_run.py)
+        try:
+            self.remote = remote_run.target(str(meta.get("path") or ""))
+            off = remote_run.unsupported(eng, mode, approvals=bool(approval) or ask, guard=bool(policy.guard),
+                                         sandbox=box or bool(agent.get("sandbox"))) if self.remote else ""
+            if self.remote:
+                self.remote["engine"] = eng
+        except remote_run.RemoteError as e:
+            off = str(e)
+        if off:                                         # never run here instead, nor there with less protection
+            where = (self.remote or {}).get("server", {}).get("name") or remote_run.setting(
+                str(meta.get("path") or "")).get("server", "")
+            err = f"This topic runs on the server {where}: {off}"
+            self.note(err, "error")
             self._record(Attempt(rc=1, stderr=err), item)
             return err
         self.engine, self.thread = eng, engines.thread_key(eng, model)
@@ -637,6 +661,13 @@ class Runner:
         self.proc_tokens = _turn_tokens(self.sid, web, dev)
         # the levels above: given with the turn unless the engine reads them itself
         memory = spawn.upper_memory(cwd, cfg.get("workspace") or "", self.driver.loads_upper_memory(cwd))
+        if self.remote:                                 # that folder has no CLAUDE.md nor memory: given with the turn,
+            memory = "\n\n".join(x for x in (                 # and Harness's MCP servers stay on this server
+                remote_run.context(cwd, cfg.get("workspace") or ""),
+                REMOTE_NOTE.format(server=self.remote["server"]["name"], dir=self.remote["dir"])) if x)
+            if web or dev:
+                self.note("The browser and the devices stay on the Harness server: not in a turn on another server.")
+            web = dev = ""
         if not agent and (mode == "default" or box):    # the topic's "Always allow" rules
             policy = policy.merged(C.Policy(allow=workspace_allowed(meta.get("path") or "")))
         # a report read by Jarvis may carry its own effort (jarvis.settings report_effort): this turn only
@@ -670,7 +701,7 @@ class Runner:
             """The turn as the engine's driver gets it (engines/contract.py)."""
             hint = "\n\n".join(x for x in (mcp.hint, spawn.CRON_SILENT if item.get("silent_ok") else "", copy,
                                            memory) if x)
-            system = "\n\n".join(x for x in (spawn.RECALL, agent.get("system_note"), hint,
+            system = "\n\n".join(x for x in (spawn.RECALL, spawn.LANGUAGE, agent.get("system_note"), hint,
                                              BROWSER_NOTE.format(tools=self.driver.mcp_tools(BROWSER_MCP)) if web
                                              else "", DEVICES_NOTE.format(tools=self.driver.mcp_tools(DEVICES_MCP))
                                              if dev else "") if x)
@@ -685,6 +716,11 @@ class Runner:
                 subagent_model=subagent_model(agent, cfg, model), compact_window=max(config.int_setting(cfg, "auto_compact_tokens"), 0) or None,
                 stream=STREAM_INPUT, policy=policy, env=env, keys=agent.get("keys") if agent else None,
                 agent=bool(agent))
+        if self.remote:                                 # nothing of this server's MCP or folders goes there
+            here = spec_of
+
+            def spec_of(mcp: mcp_auto.Plan, thread: str = csid, new: bool = fresh) -> C.TurnSpec:  # noqa: F811
+                return _replace(here(mcp, thread, new), mcp_configs=[], approval_tool="", add_dirs=[])
         spec = spec_of(mcp_plan)
         if meta.get("seed") and meta.get("fresh", True):   # first message after a compaction: it carries the summary
             item = {**item, "preface": "\n\n".join(p for p in (meta["seed"], item.get("preface") or "") if p)}
@@ -707,7 +743,7 @@ class Runner:
             self._switched_note(moved, before=True)
         acct = accounts.active_id(eng)                 # a process kept from before a switch still has the old account
         live = self.proc
-        launch = same(spec) + acct
+        launch = same(spec) + acct + json.dumps(self.remote, sort_keys=True, default=str)   # (a topic moved)
         core = (same(spec_of(mcp_auto.NO_PLAN)) + acct, bool(cfg.get("mcp_auto")))
         if handed and live is not None and self.proc_launch != launch and not item.get("steer"):
             lacks = mcp_auto.missing(self.proc_plan or mcp_plan, mcp_plan)
@@ -771,6 +807,11 @@ class Runner:
                              prev_est=0.0 if again else store.thread_estimated(meta, csid))
             a.fresh = again
             self._limit_hit(a, eng, switch=False)      # (only remembered: never a second switch for one message)
+        if not a.stopped and not a.handover and not (a.rc == 0 and (a.result or {}).get("ok", True)):
+            res = a.result or {}                       # stopped by its engine: the next one of the chain, if any
+            errs = res.get("errors") if isinstance(res.get("errors"), list) else []
+            self._fallback(cfg, agent, item, eng, model, a.final_text or str(res.get("final_text") or ""),
+                           "; ".join(str(e) for e in errs) or a.stderr)
         if approval:                                   # nobody can use an answer any more
             approval_mcp.expire(approvals_dir(), session=self.sid)
         if web:                                        # the browser is no longer this turn's
@@ -803,6 +844,27 @@ class Runner:
         if not plan:
             self._auto_compact(item, a, err, cfg)
         return err
+
+    # ---- engine fallback (fallback.py) ---------------------------------------------------------------------------
+    def _fallback(self, cfg: dict, agent: dict, item: dict, eng: str, model: str, text: str, error: str,
+                  refused: bool = False) -> None:
+        """An unattended turn stopped by its engine (usage limit, API error, or refused): when the session's chain
+        has another engine, the turn that carries on goes first in the queue (before the turn end is recorded:
+        whoever reads that end knows it, fallback.handed)."""
+        try:
+            nxt = fallback.plan(store.read(self.sid) or {}, cfg, agent, item, eng, model, text, error, refused)
+            if not nxt:
+                return
+            note = nxt["fallback"].pop("note", "")
+            with store.edit(self.sid) as m:
+                m["queue"] = [nxt] + (m.get("queue") or [])
+                m["fallback_after"] = self.turn_at     # this turn's end is not the last word (fallback.handed)
+            self.note(note, "warn")
+            from maxxing import feed
+            feed.post("Engine fallback", f"{(store.read(self.sid) or {}).get('title') or self.sid}: {note}",
+                      level="warning", source="engines", notify=False)
+        except Exception as e:                         # noqa: BLE001 - never fails a turn
+            self.note(f"Engine fallback: {e}"[:300], "warn")
 
     # ---- several subscription accounts (engines/accounts.py) -----------------------------------------------------
     def _switched_note(self, sw: dict, before: bool = False) -> None:
@@ -1046,6 +1108,12 @@ class Runner:
         if not spec.fresh:
             self.driver.release_thread(spec.thread, plan.env)   # what a killed process left on the thread
         a = Attempt(csid=spec.thread, prev_total=prev_total, prev_est=prev_est, t0=time.time())
+        if self.remote:                                # the same process, on the topic's server (remote_run.py)
+            try:
+                plan = remote_run.wrap(plan, self.remote, self.remote.get("engine") or "")
+            except remote_run.RemoteError as e:
+                a.stderr = str(e)
+                return a
         lock_fd = self.driver.hold(self.note)          # released with the process (_release), even after a steer
         oom_before = _oom_kills()
         try:
@@ -1821,26 +1889,42 @@ def history_text(sid: str, start: int, end: int, limit: int = CATCH_UP_MAX) -> s
     from maxxing.sessions import normalize
     if end <= start:
         return ""
+    head, need = limit // 4, -(-limit * 3 // 4)        # the same cut as text[-limit * 3 // 4:]
+    parts: collections.deque[str] = collections.deque()
+    size = -2                                          # length of "\n\n".join(parts)
+    cut = None                                         # past the limit: the beginning kept, `parts` holds the end
     try:
-        with open(store.log_path(sid), "rb") as f:
+        with open(store.log_path(sid), "rb") as f:     # line by line: a long missed slice is never all in memory
             f.seek(max(0, start))
-            raw = f.read(max(0, end - start))
+            left = max(0, end - start)
+            while left > 0:
+                raw = f.readline(left)
+                if not raw:
+                    break
+                left -= len(raw)
+                for ev in normalize.normalize_lines([raw.decode("utf-8", "replace")]):
+                    t, txt = ev.get("type"), ev.get("text")
+                    if t == "user" and ev.get("source") == "system":
+                        continue                       # Harness's own prompts (compaction summaries...)
+                    if t in ("user", "assistant", "voice_text") and isinstance(txt, str) and txt.strip():
+                        part = ("[ASSISTANT] " if t == "assistant" else "[USER] ") + txt.strip()[:8000]
+                    elif t == "tool_use":
+                        part = "[DID] " + " ".join(str(ev.get("summary") or ev.get("name") or "").split())[:240]
+                    elif t == "tool_result" and ev.get("is_error"):
+                        part = "[FAILED] " + " ".join(str(txt or "").split())[:300]
+                    else:
+                        continue
+                    parts.append(part)
+                    size += len(part) + 2
+                    if cut is None and size > limit:
+                        cut = "\n\n".join(parts)[:head]
+                    while cut is not None and len(parts) > 1 and size - len(parts[0]) - 2 >= need:
+                        size -= len(parts.popleft()) + 2
     except OSError:
         return ""
-    parts: list[str] = []
-    for ev in normalize.normalize_lines(raw.decode("utf-8", "replace").split("\n")):
-        t, txt = ev.get("type"), ev.get("text")
-        if t == "user" and ev.get("source") == "system":
-            continue                                   # Harness's own prompts (compaction summaries...)
-        if t in ("user", "assistant", "voice_text") and isinstance(txt, str) and txt.strip():
-            parts.append(("[ASSISTANT] " if t == "assistant" else "[USER] ") + txt.strip()[:8000])
-        elif t == "tool_use":
-            parts.append("[DID] " + " ".join(str(ev.get("summary") or ev.get("name") or "").split())[:240])
-        elif t == "tool_result" and ev.get("is_error"):
-            parts.append("[FAILED] " + " ".join(str(txt or "").split())[:300])
     text = "\n\n".join(parts)
-    if len(text) > limit:
-        text = text[:limit // 4] + "\n\n[... part of the history left out ...]\n\n" + text[-limit * 3 // 4:]
+    if cut is not None:
+        text = cut + "\n\n[... part of the history left out ...]\n\n" + text[-need:]
     return text
 
 

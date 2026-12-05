@@ -14,7 +14,7 @@ import os
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import bus, crons
 from ..security import require_auth
@@ -41,6 +41,8 @@ class CronIn(BaseModel):
     delete_after: Optional[bool] = None
     catch_up: Optional[bool] = None
     retries: Optional[int] = None
+    check: Optional[str] = None
+    fallback: Optional[list[str]] = Field(default=None, max_length=4)
 
 
 def _bad(e: crons.CronError) -> HTTPException:

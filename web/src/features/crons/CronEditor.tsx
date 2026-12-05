@@ -42,6 +42,10 @@ type Form = {
   permission_mode: CronPermissionMode
   /** Dollars per run, '' = no cap. */
   budget: string
+  /** Claude job: a shell command run first; exit 1 = nothing to do (no session, no cost). */
+  check: string
+  /** Claude job: engines that carry on when its engine stops ("codex, opencode:provider/model"); '' = the server's. */
+  fallback: string
   schedule: string
   /** Repeat on `schedule`, or run once at `once_at` ("YYYY-MM-DDTHH:MM" in the server's zone). */
   when: 'repeat' | 'once'
@@ -54,7 +58,7 @@ type Form = {
   timeout: string
   unit: TimeoutUnit
 }
-type Field = 'name' | 'command' | 'topic' | 'prompt' | 'schedule' | 'timeout' | 'budget' | 'form'
+type Field = 'name' | 'command' | 'topic' | 'prompt' | 'check' | 'fallback' | 'schedule' | 'timeout' | 'budget' | 'form'
 
 function initial(seed: EditorSeed, copyName: (n: string) => string, tz?: string): Form {
   if (seed.mode === 'new')
@@ -68,6 +72,8 @@ function initial(seed: EditorSeed, copyName: (n: string) => string, tz?: string)
       reuse_session: false,
       permission_mode: '',
       budget: '',
+      check: '',
+      fallback: '',
       schedule: '0 7 * * *',
       when: 'repeat',
       once_at: defaultOnceAt(tz),
@@ -91,6 +97,8 @@ function initial(seed: EditorSeed, copyName: (n: string) => string, tz?: string)
     reuse_session: j.reuse_session,
     permission_mode: j.permission_mode || '',
     budget: j.budget_usd ? String(j.budget_usd) : '',
+    check: j.check || '',
+    fallback: (j.fallback || []).join(', '),
     schedule: j.schedule || '0 7 * * *',
     when: j.once_at ? 'once' : 'repeat',
     once_at: j.once_at || defaultOnceAt(tz),
@@ -111,6 +119,8 @@ const CODE_FIELD: Record<string, Field> = {
   invalid_topic: 'topic',
   invalid_timeout: 'timeout',
   invalid_budget: 'budget',
+  invalid_check: 'check',
+  invalid_fallback: 'fallback',
   invalid: 'schedule',
   invalid_once: 'schedule',
 }
@@ -203,7 +213,7 @@ function EditorForm({ seed, onCancel, onSaved }: { seed: EditorSeed; onCancel: (
       timeout_s: Math.round(Number(f.timeout) * UNIT_S[f.unit]),
       ...(f.kind === 'shell'
         ? { command: f.command, retries: f.retries }
-        : { topic_path: f.topic_path || '', prompt: f.prompt, model: f.model, reuse_session: f.reuse_session, permission_mode: f.permission_mode, budget_usd: f.budget.trim() ? Number(f.budget) : 0 }),
+        : { topic_path: f.topic_path || '', prompt: f.prompt, model: f.model, reuse_session: f.reuse_session, permission_mode: f.permission_mode, budget_usd: f.budget.trim() ? Number(f.budget) : 0, check: f.check.trim(), fallback: f.fallback.split(',').map((x) => x.trim()).filter(Boolean) }),
     }
     save.mutate(
       { id: seed.mode === 'edit' ? seed.job.id : undefined, ...body },
@@ -269,6 +279,35 @@ function EditorForm({ seed, onCancel, onSaved }: { seed: EditorSeed; onCancel: (
               maxRows={14}
               placeholder={t('crons.promptPlaceholder')}
               data-testid="cron-prompt"
+            />
+          </FormField>
+          <FormField label={t('crons.field.check')} error={errors.check} hint={t('crons.checkHint')}>
+            <Textarea
+              value={presentation ? mask(f.check, 12) : f.check}
+              readOnly={presentation}
+              onChange={(e) => set('check', e.target.value)}
+              minRows={1}
+              maxRows={6}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder='test -n "$(ls inbox/)"'
+              className="font-mono text-[13px]"
+              data-testid="cron-check"
+            />
+          </FormField>
+          <FormField label={t('crons.field.fallback')} error={errors.fallback} hint={t('crons.fallbackHint')}>
+            <Input
+              value={f.fallback}
+              readOnly={presentation}
+              onChange={(e) => set('fallback', e.target.value)}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder="codex, opencode:openai/gpt-5.5"
+              className="font-mono text-[13px]"
+              maxLength={400}
+              data-testid="cron-fallback"
             />
           </FormField>
           <div className="grid gap-5 sm:grid-cols-2">

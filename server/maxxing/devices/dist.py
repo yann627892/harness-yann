@@ -13,8 +13,10 @@ import json
 import os
 import struct
 import tempfile
+import time
 import threading
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
 from . import DevicesError, home, store
@@ -38,23 +40,38 @@ def _lock_for(name: str) -> threading.Lock:
 
 
 _verified: dict[str, tuple] = {}                    # a cached file already hashed, while it stays the same file
+# A file written this recently is hashed again next time: a rewrite in place, of the same size, within the precision of
+# the file dates would otherwise look like the file already checked. Older than this, any later write changes its dates.
+FRESH_NS = 2_000_000_000
+
+
+def _file_key(st: os.stat_result) -> tuple:
+    """What tells a file already hashed: its size, both dates (`cp -p` keeps the date, not the change time), its inode."""
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _settled(st: os.stat_result) -> bool:
+    """Written long enough ago for its hash to be remembered (see FRESH_NS)."""
+    return time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) >= FRESH_NS
 
 
 def _cached_ok(cache: Path, want: str) -> bool:
-    """The cached app matches its checksum: hashed once (tens of MB), then known by its size, date and inode."""
+    """The cached app matches its checksum: hashed once (tens of MB), then known by its size, dates and inode."""
     try:
         st = cache.stat()
     except OSError:
         return False
     if not cache.is_file():
         return False
-    key = (st.st_size, st.st_mtime_ns, st.st_ino, want)
+    key = (*_file_key(st), want)
     if _verified.get(str(cache)) == key:
         return True
     with cache.open("rb") as f:
         ok = hashlib.file_digest(f, "sha256").hexdigest() == want
-    if ok:
+    if ok and _settled(st):
         _verified[str(cache)] = key
+    elif not ok:
+        _verified.pop(str(cache), None)
     return ok
 
 
@@ -67,6 +84,16 @@ def manifest() -> dict:
 
 
 def latest_version() -> str:
+    """The version this server hands out: the `VERSION` file of a local build (`MAXXING_LINK_BIN_DIR`), else the
+    manifest's."""
+    local = os.environ.get("MAXXING_LINK_BIN_DIR")
+    if local:
+        try:
+            v = (Path(local) / "VERSION").read_text().strip()
+            if v:
+                return v[:32]
+        except OSError:
+            pass
     return str(manifest().get("version") or "")
 
 
@@ -119,9 +146,49 @@ def app_file(target: str) -> Path:
             raise DevicesError(502, "download", f"Harness Link could not be downloaded: {str(e)[:200]}") from None
         if hashlib.sha256(r.content).hexdigest() != want:
             raise DevicesError(502, "checksum", "The downloaded app does not match its checksum")
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        _replace_bytes(cache, r.content)
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            _replace_bytes(cache, r.content)
+        except OSError as e:                            # disk full, folder not writable: said, not a raw 500
+            why = e.strerror or str(e)
+            raise DevicesError(507, "disk", f"Harness Link could not be saved on the server: {why}") from None
         return cache
+
+
+_hashed: dict[str, tuple] = {}                     # a local build already hashed, while it stays the same file
+
+
+def _sha256(fh: BinaryIO, path: Path) -> str:
+    """The SHA-256 of an open local build, remembered while it stays the same file (the rule of `_cached_ok`)."""
+    st = os.fstat(fh.fileno())
+    key = _file_key(st)
+    got = _hashed.get(str(path))
+    if got and got[0] == key:
+        return got[1]
+    fh.seek(0)
+    h = hashlib.file_digest(fh, "sha256").hexdigest()
+    fh.seek(0)
+    if _settled(st):
+        _hashed[str(path)] = (key, h)
+    else:
+        _hashed.pop(str(path), None)
+    return h
+
+
+def update_file(target: str) -> tuple[BinaryIO, str, str]:
+    """(the generic app opened, its version, its SHA-256) for a paired computer updating itself (blocking: may download
+    it). The hash is of the very file handed back: a build replaced meanwhile cannot send other bytes. The caller
+    closes it. Desktop only: a phone installs the APK through Android's installer."""
+    if target == "android" or target not in TARGETS:
+        raise DevicesError(404, "not_found", "no update for this system")
+    f = app_file(target)
+    want = "" if os.environ.get("MAXXING_LINK_BIN_DIR") else (manifest().get("files") or {}).get(TARGETS[target], "")
+    fh = f.open("rb")
+    try:
+        return fh, latest_version(), want or _sha256(fh, f)
+    except BaseException:
+        fh.close()
+        raise
 
 
 def trailer(server_url: str, code: str) -> bytes:

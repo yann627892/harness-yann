@@ -4,8 +4,11 @@
   maxxing agents run <agent> [text] [--data] start the agent now (text = its task; --data: the text is outside data)
   maxxing agents send <agent> <text>         from a turn: hand work to another agent (the text is framed as data;
                                              sender and depth come from the agent run of the turn)
+  maxxing agents ask <agent> "question" [--file PATH …] [--option LABEL …]   ask the owner to review a deliverable
+                                             (the agent on itself; the answer starts a new run); --list, --cancel ID
   maxxing agents on <agent> | off <agent>    switch an agent on or off
   maxxing agents create <p>/<t>/<a> --role … create an agent (what a session runs when the user asks for one)
+  maxxing agents check [<agent>] [--json]    readiness: keys, MCP servers, browser, paths of its role, recent runs
   maxxing agents show <agent>                its agent.json, role, triggers, cron jobs, webhook URLs (JSON)
   maxxing agents set <agent> FIELD=VALUE …   change its settings (in its own conversation, a safety setting waits for
                                              the owner's OK)
@@ -14,8 +17,16 @@
   maxxing agents webhook <agent> [--kind …]  add a webhook (a feed hook + a feed trigger on it); prints its URL
   maxxing agents watch <agent> --source …    add a feed trigger on existing events (a source, levels, words)
   maxxing agents after <agent> <other>       start <agent> on the result of each automatic run of <other>
+  maxxing agents need <agent> FIELD=VALUE … --why "…"   ask the owner for an access (a card; never applied here)
+  maxxing agents later <agent> 20m "check X" one run later with that instruction; --list, --cancel ID
   maxxing agents export <agent> [-o FILE]    the agent as a Claude Code agent file (.claude/agents/<name>.md)
   maxxing agents import FILE --topic <p>/<t> create an agent from a Claude Code agent file
+  maxxing agents teach <agent> "rule"        add a dated rule of the owner to its role (## Owner's rules or --section);
+                                             any session, or its own conversation; refused in its runs
+  maxxing agents propose-role <agent> FILE --why "reason"
+                                             a whole new role for the owner to apply or refuse (its runs: itself only)
+  maxxing agents role-history <agent>        the kept versions of its role
+  maxxing agents role-restore <agent> N      put version N back (owner only)
   maxxing agents sandbox-setup               install what the sandbox needs (root): bubblewrap, socat, AppArmor
   maxxing agents group list|show|create|update|say  agent groups (agent_rooms.py): a conversation of the owner with
                                              2-6 agents of one project (owner only: refused in agent turns)
@@ -47,6 +58,15 @@ def _configure(p) -> None:
     s = sub.add_parser("send", help="hand work to another agent (from inside a turn)")
     s.add_argument("agent")
     s.add_argument("text", nargs="+")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("ask", help="ask the owner to review a deliverable (the answer starts a new run of the agent)")
+    s.add_argument("agent")
+    s.add_argument("question", nargs="*", help="what the owner should look at and decide")
+    s.add_argument("--file", action="append", default=[], help="a file to show (repeat: up to 10)")
+    s.add_argument("--option", action="append", default=[], help="an answer button (repeat: up to 4; "
+                                                                  "default Approve / Redo)")
+    s.add_argument("--list", action="store_true", help="the requests waiting for the owner")
+    s.add_argument("--cancel", metavar="ID", default="", help="cancel a waiting request")
     s.add_argument("--json", action="store_true")
     for name, hlp in (("on", "switch an agent on"), ("off", "switch an agent off"),
                       ("silent", "the agent works without notifying you (no Telegram, alerts read, nothing unread)"),
@@ -86,6 +106,13 @@ def _configure(p) -> None:
     s.add_argument("--runs-per-hour", type=int, help="default 6, 0 = no limit")
     s.add_argument("--off", action="store_true", help="create it switched off")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("check", help="what would stop an agent's runs (keys, MCP servers, paths...): one or all")
+    s.add_argument("agent", nargs="?", default="")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--ignore", action="append", default=[], metavar="CODE[:SUBJECT]",
+                   help="stop reporting an item you know about (e.g. path_missing:/srv/x, role_long)")
+    s.add_argument("--unignore", action="append", default=[], metavar="CODE[:SUBJECT]",
+                   help="report it again")
     s = sub.add_parser("show", help="an agent's settings, role, triggers, cron jobs and webhook URLs (JSON)")
     s.add_argument("agent")
     s = sub.add_parser("export", help="the agent as a Claude Code agent file (.claude/agents/<name>.md)")
@@ -133,6 +160,19 @@ def _configure(p) -> None:
     s.add_argument("values", nargs="*", help='FIELD=VALUE (JSON values: approvals=true, domains=\'["example.com"]\', '
                                             'limits.usd_per_day=3, model=sonnet)')
     s.add_argument("--json", dest="fields", default="", help="the fields as one JSON object")
+    s = sub.add_parser("need", help="ask the owner for an access the agent misses (a key, a site, the browser...): "
+                                    "an Allow / Deny card, never applied by itself")
+    s.add_argument("agent")
+    s.add_argument("values", nargs="*", help="FIELD=VALUE: keys=NAME, domains=example.com, browser.enabled=true, "
+                                            "devices=dev_..., writable=/path, limits.usd_per_day=5 (lists: added)")
+    s.add_argument("--json", dest="fields", default="", help="the fields as one JSON object")
+    s.add_argument("--why", default="", help="what it is for (shown to the owner)")
+    s = sub.add_parser("later", help="one run of the agent later with an instruction (a follow-up); --list, --cancel")
+    s.add_argument("agent")
+    s.add_argument("words", nargs="*", help='DELAY "instruction": 15m, 2h, 1d (5 minutes to 7 days)')
+    s.add_argument("--list", action="store_true", help="its pending follow-ups")
+    s.add_argument("--cancel", default="", metavar="ID", help="cancel one")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("cron", help="add a schedule to an agent, or change / remove one of its schedules (--job)")
     s.add_argument("agent")
     s.add_argument("--schedule", default="", help='5-field cron in the time zone of Settings -> General, e.g. "0 8 * * 1"')
@@ -168,6 +208,23 @@ def _configure(p) -> None:
     s.add_argument("--match", default="", help="only results containing these words")
     s.add_argument("--prompt", default="", help="what to do with the result (default: per the role)")
     s.add_argument("--json", action="store_true")
+
+
+    s = sub.add_parser("teach", help="add a lasting rule or decision of the owner to an agent's role (dated, versioned)")
+    s.add_argument("agent")
+    s.add_argument("text", nargs="+", help="the rule or decision")
+    s.add_argument("--section", default="", help="the role's section (default: Owner's rules, created if missing)")
+    s = sub.add_parser("propose-role", help="propose a whole new role (CLAUDE.md) for the owner to apply or refuse")
+    s.add_argument("agent")
+    s.add_argument("file", help="the new CLAUDE.md, written in full")
+    s.add_argument("--why", required=True, help="why the role should change")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("role-history", help="the kept versions of an agent's role")
+    s.add_argument("agent")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("role-restore", help="put an older version of an agent's role back (owner only)")
+    s.add_argument("agent")
+    s.add_argument("version", type=int)
 
 
 def _fail(msg: str, code: int = 2) -> int:
@@ -538,6 +595,70 @@ def _set(path: str, a) -> int:
     return 0 if r["applied"] or r["asked"] else 2
 
 
+def _outside_turn() -> bool:
+    """This agent turn was started by outside text (a webhook, the feed, another agent...)."""
+    from . import agent_guard
+    meta = agent_guard.turn_meta()
+    env = os.environ if meta is None else (meta.get("env") or {})
+    return env.get("MAXXING_AGENT_OUTSIDE") == "1"
+
+
+def _need(path: str, a, turn: dict) -> int:
+    from . import agents
+    if not turn["path"]:
+        return _fail("`need` is the agent's request to its owner: the owner sets it directly with "
+                     "`maxxing agents set`.")
+    try:
+        fields = _values(a)
+    except ValueError as e:
+        return _fail(str(e))
+    why = a.why + (" (asked by a run started by outside text)" if _outside_turn() else "")
+    try:
+        r = agents.request_need(path, fields, why if a.why.strip() else "", session=turn["session"])
+    except agents.AgentError as e:
+        return _fail(e.message)
+    if r.get("error"):
+        return _fail(r["error"], 1)
+    if not r["asked"]:
+        print("Nothing to ask: you have this already (or it would only restrict you).")
+        return 0
+    if r.get("duplicate"):
+        print(f"Already asked, still waiting for the owner ({', '.join(r['asked'])}): not asked again. Go on with "
+              "the rest of your work.")
+    else:
+        print(f"Asked the owner ({', '.join(r['asked'])}); you will hear the answer at your next turn. Go on with "
+              "the rest of your work.")
+    return 0
+
+
+def _later(path: str, a, turn: dict) -> int:
+    from . import agents
+    try:
+        if a.list:
+            items = agents.later_list(path)
+            if a.json:
+                print(json.dumps({"followups": items}, ensure_ascii=False))
+            for x in [] if a.json else items:
+                print(f"{x['id']}  {agents._local(float(x['at']))}  {x['prompt'][:120]}")
+            if not items and not a.json:
+                print("No follow-up.")
+            return 0
+        if a.cancel:
+            if not agents.later_cancel(path, a.cancel.strip()):
+                return _fail(f"{a.cancel}: no such follow-up (`--list`)")
+            print(f"follow-up cancelled: {a.cancel}")
+            return 0
+        if len(a.words) < 2:
+            return _fail('maxxing agents later <agent> DELAY "instruction" (DELAY: 15m, 2h, 1d), or --list / --cancel ID')
+        x = agents.later_add(path, a.words[0], " ".join(a.words[1:]), by="agent" if turn["path"] else "owner",
+                             outside=bool(turn["path"]) and _outside_turn(), depth=turn["depth"] if turn["path"] else 0)
+    except agents.AgentError as e:
+        return _fail(e.message)
+    print(json.dumps(x, ensure_ascii=False) if a.json
+          else f"follow-up {x['id']}: a run at {agents._local(float(x['at']))} ({_zone()})")
+    return 0
+
+
 def _taken(before: dict, after: dict, key: str, value) -> bool:
     """Did `set` really apply this field? Changed by the update, or already at the value asked."""
     if key == "description":                           # kept in CLAUDE.md, not in agent.json
@@ -580,9 +701,46 @@ def _cron_job(path: str, a) -> int:
     return 0
 
 
+LEVEL_MARK = {"error": "x", "warning": "!", "info": "-"}
+
+
+def _check(a) -> int:
+    """`agents check [<agent>]` -> 0 ready, 1 problems (errors or warnings), 2 unknown agent."""
+    from . import agent_check, agent_guard, agents
+    own = agent_guard.agent_turn()["path"]
+    try:
+        paths = [resolve(a.agent)] if a.agent else [own] if own and agents.exists(own) else \
+            [x["path"] for x in agents.list_agents(counts=False)]
+    except ValueError as e:
+        return _fail(str(e))
+    if own and any(p != own for p in paths):          # an agent's turn: its own readiness only
+        return _fail("Refused: in an agent turn, `maxxing agents check` checks this agent only "
+                     f"(maxxing agents check {own}).")
+    if a.ignore or a.unignore:
+        if not a.agent:
+            return _fail("Name the agent: maxxing agents check <agent> --ignore CODE[:SUBJECT]")
+        if own:
+            return _fail("Refused: an agent does not silence its own checks. Say what should be ignored in your answer.")
+        now = agent_check.set_ignored(paths[0], a.ignore, a.unignore)
+        print("ignored: " + (", ".join(now) if now else "nothing"))
+    reports = [agent_check.check(p) for p in paths]
+    if a.json:
+        print(json.dumps(reports[0] if len(paths) == 1 and (a.agent or own) else reports, indent=2, ensure_ascii=False))
+    else:
+        for r in reports:
+            print(f"{r['path']}: " + ("ready" if r["ready"] else f"{r['problems']} problem{'s' * (r['problems'] != 1)}"))
+            for x in r["items"]:
+                print(f"  {LEVEL_MARK[x['level']]} {x['text']}")
+                if x["fix"]:
+                    print(f"      fix: {x['fix']}")
+        if not reports:
+            print("no agent")
+    return 0 if all(r["ready"] for r in reports) else 1
+
+
 def _handler(a) -> int:
     from . import agent_guard, agents
-    whole = {"list": _list, "create": _create, "templates": _templates, "import": _import, "group": _group,
+    whole = {"list": _list, "check": _check, "create": _create, "templates": _templates, "import": _import, "group": _group,
              "sandbox-setup": lambda _: _sandbox_setup()}
     if a.agents_cmd in whole:
         return whole[a.agents_cmd](a)
@@ -593,6 +751,16 @@ def _handler(a) -> int:
     turn = _turn()
     if turn.get("manager") and turn["path"] and turn["path"] != path and a.agents_cmd in agent_guard.AGENT_OWNER_ONLY:
         return _fail("Refused: the conversation with an agent changes that agent only.")
+    if a.agents_cmd in agent_guard.AGENT_SELF and turn["path"] and turn["path"] != path:
+        return _fail(f"Refused: `maxxing agents {a.agents_cmd}` in an agent turn works on that agent only.")
+    if a.agents_cmd == "need":
+        return _need(path, a, turn)
+    if a.agents_cmd == "later":
+        return _later(path, a, turn)
+    if a.agents_cmd == "ask":
+        return _ask(path, a, turn)
+    if a.agents_cmd in ROLE_CMDS:
+        return _role(path, a, turn)
     if a.agents_cmd in ("on", "off", "silent", "loud"):
         try:
             agents.update(path, {"enabled": a.agents_cmd == "on"} if a.agents_cmd in ("on", "off")
@@ -629,7 +797,7 @@ def _handler(a) -> int:
             role = ""
         print(json.dumps({**{k: d.get(k) for k in ("path", "display_name", "enabled", "model", "permission_mode",
                                                     "approvals", "trust_outside", "keys", "telegram", "silent", "sandbox", "domains",
-                                                    "writable", "rules", "subagent", "chat_model", "subagent_model", "browser", "devices", "limits",
+                                                    "writable", "rules", "subagent", "chat_model", "subagent_model", "fallback", "browser", "devices", "mcp", "limits",
                                                     "triggers")},
                           "claude_md": role, "crons": [{k: j.get(k) for k in ("id", "name", "schedule", "prompt", "enabled")}
                                                        for j in agents.cron_jobs(path)],
@@ -712,6 +880,116 @@ def _handler(a) -> int:
     if not agents.is_agent_path(sender):
         _jarvis_board(path, r, text, turn["depth"] + 1)
     return _print_fire(path, r, a.json)
+
+
+def _ask(path: str, a, turn: dict) -> int:
+    """`maxxing agents ask`: a review request of the agent (agent_reviews.py). In an agent turn, on itself only."""
+    from . import agent_reviews, agents
+    if turn.get("path") and turn["path"] != path:
+        return _fail("Refused: an agent asks for a review of its own work only (`maxxing agents ask <itself> …`).")
+    try:
+        if a.list:
+            items = agent_reviews.list_reviews(path, pending_only=True)
+            if a.json:
+                print(json.dumps(items, indent=2, ensure_ascii=False))
+            for r in [] if a.json else items:
+                print(f"{r['id']}  {' / '.join(r['options'])}  {' '.join(r['question'].split())[:80]}")
+            if not items and not a.json:
+                print("no review request waiting")
+            return 0
+        if a.cancel:
+            r = agent_reviews.cancel(path, a.cancel.strip())
+            print(json.dumps({"cancelled": r["id"]}) if a.json else f"cancelled {r['id']}")
+            return 0
+        question = " ".join(a.question).strip()
+        if not question:
+            return _fail("Say what the owner should look at: maxxing agents ask <agent> \"question\" [--file PATH]")
+        files = [os.path.abspath(f) for f in a.file]       # relative to where the command runs (the agent folder)
+        r = agent_reviews.ask(path, question, files, a.option, session=str(turn.get("session") or ""),
+                              agent_turn=bool(turn.get("path")))
+    except agents.AgentError as e:
+        return _fail(e.message)
+    if a.json:
+        print(json.dumps({"review": r["id"], "agent": path, "options": r["options"]}))
+    else:
+        print(f"review {r['id']} asked: the owner's answer starts a new run of {path}. End this run now.")
+    return 0
+
+
+ROLE_CMDS = ("teach", "propose-role", "role-history", "role-restore")
+
+
+def _proposal_text(file: str, path: str, turn: dict) -> str:
+    """The proposed role. In an agent turn, only a file of its folder or of the temp folder (this command runs with
+    the owner's rights)."""
+    import tempfile
+    from pathlib import Path
+    from . import agent_role, agents
+    f = Path(file).expanduser()
+    if turn["path"]:
+        real = Path(os.path.realpath(f))
+        roots = [Path(os.path.realpath(agents.folder(path))), Path(os.path.realpath(tempfile.gettempdir()))]
+        if not any(real == r or r in real.parents for r in roots):
+            raise ValueError(f"Refused: write the new role in your folder ({agents.folder(path)}) and give that file.")
+    try:
+        with open(f, "rb") as fh:
+            raw = fh.read(agent_role.PROPOSAL_MAX + 1)
+    except OSError as e:
+        raise ValueError(f"Cannot read {file}: {e.strerror or e}") from None
+    if len(raw) > agent_role.PROPOSAL_MAX:
+        raise ValueError(f"A role is at most {agent_role.PROPOSAL_MAX // 1024} KB: make it shorter.")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _role(path: str, a, turn: dict) -> int:
+    """teach / propose-role / role-history / role-restore (agent_role.py). Its runs only propose, on itself; its
+    conversation teaches itself (agent_guard.AGENT_MANAGER); restoring is the owner's."""
+    from . import agent_role
+    me = turn["path"]
+    try:
+        if a.agents_cmd == "teach":
+            if me and not (turn.get("manager") and me == path):
+                return _fail("Refused: `maxxing agents teach` is the owner's (a session, or the agent's conversation "
+                             "on itself). To change your role, use `maxxing agents propose-role`.")
+            r = agent_role.teach(path, " ".join(a.text), a.section or None,
+                                 by="conversation" if me else "owner")
+            print(f"taught ({r['section']}): {r['rule']}" + (f" - previous role kept as version {r['version']}"
+                                                             if r["version"] else ""))
+            return 0
+        if a.agents_cmd == "propose-role":
+            if me and me != path:
+                return _fail("Refused: an agent proposes a role for itself only.")
+            try:
+                text = _proposal_text(a.file, path, turn)
+            except ValueError as e:
+                return _fail(str(e))
+            r = agent_role.propose(path, text, a.why, session=turn.get("session") or "",
+                                   by="run" if me and not turn.get("manager") else "conversation" if me else "owner")
+            if a.json:
+                print(json.dumps(r))
+            else:
+                print(f"role proposed (+{r['plus']} / -{r['minus']} lines): it waits for the owner's Apply or Refuse"
+                      + (" (it replaces the proposal that was waiting)" if r["replaced"] else ""))
+            return 0
+        if a.agents_cmd == "role-history":
+            h = agent_role.history(path)
+            if a.json:
+                print(json.dumps(h))
+            elif not h:
+                print("no earlier version of this role")
+            else:
+                import time as _t
+                for x in h:
+                    print(f"{x['version']:>4}  {_t.strftime('%Y-%m-%d %H:%M', _t.localtime(x.get('at') or 0))}  "
+                          f"{x['chars']:>6} chars  {x.get('by') or ''}: {x.get('why') or ''}"[:200])
+            return 0
+        if me:                                          # role-restore
+            return _fail("Refused: restoring a role is the owner's (the agent page, or a session).")
+        r = agent_role.restore(path, a.version)
+        print(f"version {a.version} restored (the role it replaced is version {r['version']})")
+        return 0
+    except agent_role.RoleError as e:
+        return _fail(e.message)
 
 
 def _jarvis_board(path: str, r: dict, text: str, hops: int) -> None:

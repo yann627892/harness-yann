@@ -43,7 +43,7 @@ class FakeOllama(BaseHTTPRequestHandler):
             caps = {"nomic-embed-text:latest": ["embedding"]}.get(body.get("model"), ["completion", "tools"])
             return self._json({"capabilities": caps})
         SEEN.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization"),
-                     "key": self.headers.get("x-api-key")})
+                     "key": self.headers.get("x-api-key"), "host": self.headers.get("Host")})
         if self.path == "/v1/chat/completions" and body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -468,3 +468,71 @@ def test_a_session_installs_the_voice_of_harness_from_the_shell(client, monkeypa
     assert cli.main(["voice", "tts-install", "nope"]) == 2 and "unknown voice" in capsys.readouterr().err
     monkeypatch.setattr(tts, "install", lambda v: tts._install.update(state="done") or {"voices": v or ["fr_FR-tom-medium"]})
     assert cli.main(["voice", "tts-install"]) == 0 and "fr_FR-tom-medium" in capsys.readouterr().out
+
+
+class FakeOddDevice(BaseHTTPRequestHandler):
+    """A device's model server that answers JSON that is not an object."""
+    body = b"[1]"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    do_GET = do_POST = _send
+
+
+@pytest.mark.parametrize("body", [b"[1]", b'"x"', b"3"])
+def test_a_device_answering_odd_json_never_hides_the_other_models(ollama, monkeypatch, body):
+    """(ver or {}).get on a list raised AttributeError inside the gather: the whole discovery failed, the Local models
+    page was a 500 and no model was served while that device was online."""
+    import asyncio
+    import httpx
+    FakeOddDevice.body = body
+    odd = ThreadingHTTPServer(("127.0.0.1", 0), FakeOddDevice)
+    threading.Thread(target=odd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{odd.server_port}"
+    devs = [{"device": "dev_0123abcd", "name": "laptop", "server": s, "source": f"laptop · {s}", "base": base}
+            for s in ("ollama", "localai")]
+
+    async def device_servers():
+        return devs
+    monkeypatch.setattr(lm, "device_servers", device_servers)
+    monkeypatch.setattr(lm, "client", lambda timeout, found=None: httpx.AsyncClient(timeout=timeout))
+    try:
+        data = asyncio.run(lm.discover(fresh=True))
+    finally:
+        odd.shutdown()
+        lm.forget()
+    assert [m for m in data["models"] if m["server"] == "ollama" and not m["id"].startswith("laptop/")]
+    assert [s["ok"] for s in data["servers"] if s.get("device")] == [False, False]
+
+
+def test_a_model_of_a_device_gone_offline_never_goes_to_the_system_dns(on, monkeypatch):
+    """A device's model still in the 5 s list but its computer offline: no transport was mounted, so the request went to
+    http://device-<id>-<port>.invalid through the system resolver (the id leaked, a search domain could answer)."""
+    import socket
+    on.get("/api/local-models")
+    key = on.get("/api/local-models/key").json()["value"]
+    m = {"id": "laptop/llama3", "server": "ollama", "base": "http://device-dev_0123abcd-11434.invalid",
+         "device": "dev_0123abcd", "upstream": "llama3"}
+
+    async def route(model):
+        return m if model == "laptop/llama3" else None
+
+    async def device_servers():
+        return []
+    resolved = []
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: resolved.append(host) or real(host, *a, **k))
+    monkeypatch.setattr(lm, "route", route)
+    monkeypatch.setattr(lm, "device_servers", device_servers)
+    r = _anon(on).post("/api/local-models/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                       json={"model": "laptop/llama3", "messages": []})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "device_offline"
+    assert not [h for h in resolved if "invalid" in str(h)]

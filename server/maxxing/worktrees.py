@@ -87,14 +87,15 @@ def prefs(repo: Path | str) -> dict:
     prefix = str(p.get("prefix") if p.get("prefix") is not None else DEFAULT_PREFIX).strip().strip("/")
     return {"prefix": prefix, "prepare": str(p.get("prepare") or ""), "copy_env": bool(p.get("copy_env")),
             # edited by hand: "gate": "false" never holds the merges, a non-text "verify" is never run as a command
-            "verify": p["verify"] if isinstance(p.get("verify"), str) else "", "gate": p.get("gate") is True}
+            "verify": p["verify"] if isinstance(p.get("verify"), str) else "", "gate": p.get("gate") is True,
+            "automerge": p.get("automerge") is True}
 
 
 def set_prefs(repo: Path | str, **kw) -> dict:
     with _lock:
         d = _all_prefs()
         cur = _entry(d, repo)
-        for k in ("prefix", "prepare", "copy_env", "verify", "gate"):
+        for k in ("prefix", "prepare", "copy_env", "verify", "gate", "automerge"):
             if kw.get(k) is not None:
                 cur[k] = kw[k]
         d[str(repo)] = cur
@@ -561,7 +562,10 @@ def status(meta: dict) -> dict:
 
 
 def _clean_or_raise(folder: Path) -> None:
-    if codediff.dirty(folder):
+    """Nothing to lose in the copy: untracked caches its tests left (verify.CACHES, a repository without a
+    .gitignore) are not work."""
+    from . import verify
+    if not verify.clean(folder):
         raise GitError(409, "uncommitted", "commit or discard the changes of the copy first")
 
 
@@ -637,8 +641,9 @@ def remove(meta: dict, force: bool = False, delete_branch: bool = True, merged_s
             moved = codediff.repo_head(folder)["branch"]
         except GitError:
             pass
-        codediff._git(repo, "worktree", "remove", *(["--force"] if force else []), str(folder), write=True,
-                      timeout=codediff.WRITE_TIMEOUT)
+        # --force also when only caches are left (checked just above): git refuses any untracked file
+        codediff._git(repo, "worktree", "remove", *(["--force"] if force or codediff.dirty(folder) else []),
+                      str(folder), write=True, timeout=codediff.WRITE_TIMEOUT)
     codediff._run(repo, "worktree", "prune", check=False, write=True)
     kept = None
     merged_sha = _commit_sha(repo, merged_sha)

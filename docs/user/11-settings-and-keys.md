@@ -12,7 +12,7 @@ blocks):
 | Block | Section | What you find |
 |---|---|---|
 | **General** | **General** | language (English, French, Spanish, German, Simplified Chinese or Japanese - see [Language](#language)), time zone, **App** (install it on this computer or phone, below), the getting started guide and the tutorial |
-| | **Appearance** | saved in this browser, in three cards. **Theme**: *Solid* (the default: plain colors) or *Glass* (the bars, menus and dialogs become see-through over a soft backdrop in your accent color; off when your system asks for less transparency), and the themes Harness installed for you next to them ([Themes](39-themes.md); **Ask Harness** for a new one), each shown as a small preview. **Options of the theme**: mode (dark, light or system), accent color (the logo takes it too), background (neutral or tinted with the accent), interface font (23, grouped by style: modern, with character, rounded, serif, easy to read, monospace) and code font (11; a font other than the default loads the first time you pick it) - the last mode, accent and background you pick also color the sign-in page and any browser that never chose one (new phone, private window). **Layout**: density, **layout** of this device (*Auto*: the touch layout on phones and tablets, the sidebar on computers; *Touch*; *Desktop* when the screen is wide enough), the first screen of the touch layout (*Last session* or *Dashboard*) |
+| | **Appearance** | saved in this browser, in four cards. **Layout**, first: *Auto*, *Desktop* (the sidebar), *Windows* (every page in a window, see below) or *Touch*, each with a small drawing. **Theme**: *Solid* (the default: plain colors) or *Glass* (the bars, menus and dialogs become see-through over a soft backdrop in your accent color; off when your system asks for less transparency), and the themes Harness installed for you next to them ([Themes](39-themes.md); **Ask Harness** for a new one), each shown as a small preview. **Options of the theme**: mode (dark, light or system), accent color (the logo takes it too), background (neutral or tinted with the accent), interface font (23, grouped by style: modern, with character, rounded, serif, easy to read, monospace) and code font (11; a font other than the default loads the first time you pick it) - the last mode, accent and background you pick also color the sign-in page and any browser that never chose one (new phone, private window). **Layout**: density, **layout** of this device (*Auto*: the touch layout on phones and tablets, the sidebar on computers; *Touch*; *Desktop* when the screen is wide enough), the first screen of the touch layout (*Last session* or *Dashboard*) |
 | | **Profile** | your pseudo, a **photo** (kept on this server, shown instead of the color and emoji, also to your Team contacts), color and emoji (picked from a searchable list) for messages, notifications and Team, with a preview; **Stay in touch**: the optional e-mail, news and anonymous counter (see [License](license)) |
 | | **Security** | **Protections** (what protects this server, and what is left to turn on), change the password, **Two-step sign-in** (Telegram, an authenticator app, recovery codes), **Privacy**: the presentation mode by default (new browsers start with your data masked), **Signed-in devices** (the browsers signed in, **Disconnect**, **Disconnect all the others**), sign out; **What the sessions may do** (every engine): protect the secrets, the permission mode - see [Security](security#sign-in) |
 | | **Features** | every page of the sidebar: the ones always there, the optional ones with their switch, the options of the sessions under Sessions (below) |
@@ -25,7 +25,7 @@ blocks):
 | | **Keys** | your secrets vault (below) |
 | | **Browser** | the Harness Browser, once turned on in Features: your own browser, its profiles and connections - see [Harness Browser](browser) |
 | | **Devices** | your computers and phones running Harness Link, once turned on in Features - see [Devices](devices) |
-| | **Usage** | **Daily budget**: a ceiling in dollars per day for the whole server (0 = none), counted at the price Claude Code reports for each turn (on a subscription: what the same turns would cost with an API key). A [notification](feed) at 80 %, an alert when it is reached; from then on the scheduled prompt jobs and the agents' triggers wait for the next day (skipped, with the reason), while your own messages, your messages to an agent and **Run now** still run. Switch on **The daily budget also stops my messages** (off by default) and they stop too once the budget is reached: a message in a session (web, Telegram, `maxxing sessions send`), the first message of a new session, **Run now** and a message to an agent are refused until tomorrow, with a message that says how to lift it (raise the budget or switch the option off; the owner can always do that here). The card shows what today cost so far. **Alerts** (see [below](#usage-alerts)). **Start again after the usage limit** (on by default): a scheduled job or an agent run stopped by the usage limit of your Claude plan starts again by itself once the limit resets, plus a delay (60 seconds by default); **My sessions too** (off by default) does the same for a turn of one of your sessions, in the same session (a message you send before then cancels it). Then Claude plan usage (5-hour window, week) and the plan name (Pro, Max, Ultra): the same figures as the bars at the bottom of the sidebar, read from the last Claude answer; a verified **Ultra** account has no 5-hour limit, so only the week is shown; **Show plan usage** (on for new installs) shows them here and adds the dashboard widget (experimental: it may also ask Anthropic directly when no answer came for 10 minutes); the credits left of your OpenRouter key once selected in Providers (the sidebar entry of an engine paid through OpenRouter opens this page too); tokens and cost per engine (the other engines have no subscription limits, their cost is the provider's), tokens and cost per project, topic, **agent** and session (**CSV** / **JSON** under the table download every row of the grouping shown, **Per day** the daily chart; `maxxing usage export`), tokens per day, how fast turns start (Claude Code ready / first answer, median of recent turns) |
+| | **Usage** | **Daily budget**: a ceiling in dollars per day for the whole server (0 = none), counted at the price Claude Code reports for each turn (on a subscription: what the same turns would cost with an API key). A [notification](feed) at 80 %, an alert when it is reached; from then on the scheduled prompt jobs and the agents' triggers wait for the next day (skipped, with the reason), while your own messages, your messages to an agent and **Run now** still run. Switch on **The daily budget also stops my messages** (off by default) and they stop too once the budget is reached: a message in a session (web, Telegram, `maxxing sessions send`), the first message of a new session, **Run now** and a message to an agent are refused until tomorrow, with a message that says how to lift it (raise the budget or switch the option off; the owner can always do that here). The card shows what today cost so far. **Alerts** (see [below](#usage-alerts)). **Start again after the usage limit** (on by default): a scheduled job or an agent run stopped by the usage limit of your Claude plan starts again by itself once the limit resets, plus a delay (60 seconds by default); **My sessions too** (off by default) does the same for a turn of one of your sessions, in the same session (a message you send before then cancels it). Then Claude plan usage (5-hour window, week) and the plan name (Pro, Max, Ultra): the same figures as the bars at the bottom of the sidebar, read from the last Claude answer; a verified **Ultra** account has no 5-hour limit, so only the week is shown; **Show plan usage** (on for new installs) shows them here (experimental: it may also ask Anthropic directly when no answer came for 10 minutes); the dashboard's **Server and usage** card shows them whenever they are known; the credits left of your OpenRouter key once selected in Providers (the sidebar entry of an engine paid through OpenRouter opens this page too); tokens and cost per engine (the other engines have no subscription limits, their cost is the provider's), tokens and cost per project, topic, **agent** and session (**CSV** / **JSON** under the table download every row of the grouping shown, **Per day** the daily chart; `maxxing usage export`), tokens per day, how fast turns start (Claude Code ready / first answer, median of recent turns) |
 | **Automate** | **Crons** | the scheduled jobs: list, run now, history, editor (see [Crons](crons)); old `/crons` links open it |
 | | **Webhooks** | every URL that a service calls on this server (Stripe, Shopify, GitHub, a form, a phone Shortcut, n8n...): what each one does, its last calls, test, replay, new URL, secret; also the webhooks that post to the notifications feed and the ones of agents. Made by asking Harness - see [Webhooks](webhooks) |
 | | **Events** | when something happens in Harness (a notification, an agent run that ends, a cron that fails), do one thing without AI - see [Events](events) |
@@ -208,6 +208,39 @@ full screen on a phone). Two places: **Install app** in the ⊞ menu on a phone,
 - The App card shows a **QR code** of the address: scan it with the phone, sign in, then add it to the home screen.
 - Installing needs the **https** address (domain access). Through Tailscale (`http://100.x.y.z:8787`) browsers do
   not offer it.
+
+### Every page in a window
+
+Settings -> Appearance -> **Layout** (the first choice of the page) -> **Windows** turns the interface into a desktop: the sidebar gives way to a
+**dock** at the bottom (the same pages, in your order, with their counters, then your pinned extension pages and
+Settings) and every page opens in its own **window**, so several stay on screen at once: your sessions beside your
+agents, Files beside Tasks.
+- **Windows**: drag one by its title bar, resize it by an edge or a corner. Dragged against the left or right edge
+  it takes that half of the screen, against the top the whole screen (a frame shows where it will land); double-click
+  the title bar for the same. The buttons of the title bar minimize, maximize and close. A window you leave keeps
+  its page as it was: what you were typing, where you had scrolled.
+- **Dock**: a click opens a page, brings its window to the front, or puts it away when it is already in front (a dot
+  marks the pages that are open).
+- **Top bar**: the project spaces, the search and the commands (Ctrl K, from any window), the update button, the
+  server at a glance (processor, memory, disk and your Claude usage, always on screen; a click opens the full status:
+  health, light / dark, presentation mode, Help) and the widgets of the desktop.
+- **Project spaces**: *All*, then one button per project. Your windows stay where they are when you change
+  space: what they show follows the project (the sessions list and the sessions you had open in that project, the
+  agents, the tasks; Files goes to its folder). A dot on a project means one of its sessions is unread or running. Opening a session of
+  another project (a notification, a search result) takes you to that project's space. In a project's space the
+  open sessions are not shared with your other devices; they are again in *All*.
+- **Folders**: the desktop shows your projects as folders, and in a project's space its topics. A double-click opens
+  the folder in Files; a right click offers the project's space, the topic's sessions or a new session in it.
+- **Widgets**: the squares button of the top bar puts any widget of the dashboard on the desktop. Move one by its
+  title, resize it by its bottom right corner, take it off with its cross. They are the dashboard's own widgets, kept
+  for every browser of this server; a widget hidden on the dashboard can still sit on the desktop.
+- A link that leads to another page (a notification, a widget of the dashboard, a result of the search) opens that
+  page's window. The address bar follows the window in front, and the desktop comes back as you left it after a
+  reload.
+
+Saved in this browser, like the rest of Appearance: your phone keeps the touch layout, and *Auto* or *Desktop* brings
+the sidebar back. It is only a layout: the pages are the same, nothing loads again when a window opens, and every
+extension and setting works the same in its window.
 
 ### On a phone or a tablet
 
@@ -401,6 +434,13 @@ Store API keys and tokens your projects need (for example `OPENAI_API_KEY`, `SHO
 From scripts and sessions: `maxxing keys list|get|set|delete` (the value of `set` is read from stdin) -
 a script that renews a token writes the new value back this way. Scripts read keys from the
 environment (`os.environ["NAME"]`), never from a file of their own.
+
+**Check a key.** A key may get a **check command** (Edit -> *Check command*, or
+`maxxing keys check-set NAME "command"`; `""` removes it): a shell command run with the key as `$NAME`, 30 s at most,
+exit code 0 = the key still works (a token not revoked, a sign-in cookie not expired). The server runs it once a day;
+the list shows a dot and when it ran. A failure posts one notification (source *keys*) naming the agents that use the
+key; the next success ends it. `maxxing keys check [NAME]` (or *Check now* in the key's menu) runs it at once. Its
+output is kept to 300 characters, the value hidden. An agent's turn can neither set nor run a check.
 
 Write only the key *name* in memory files ("Shop API: key `SHOP_TOKEN`"). Extensions read keys with
 `ctx["secret"]("NAME")`.
