@@ -225,8 +225,9 @@ def _base_models(eid: str, cfg: dict) -> list[dict]:
     """The engine's own models (its provider's list), before the favourites."""
     if eid == engines.DEFAULT:
         from ..sessions import service
+        # fork: a gateway model keeps the credential side it runs on (service.models() tags each id)
         return [{"id": m["id"], "label": m.get("label"), "context_window": m.get("context_window"),
-                 "provider": "", "base": True} for m in service.models()]
+                 "provider": m.get("provider") or "", "base": True} for m in service.models()]
     st = engines.settings_of(cfg, eid)
     own = [m for m in (st["model"], st["small_model"]) if m]
     mod = engines.module(eid)
@@ -241,10 +242,13 @@ def chat_models(eid: str) -> dict:
     out, seen = [], set()
     for m in _base_models(eid, cfg) + [{"id": f, "provider": engines.provider_of(f) or "", "base": False}
                                        for f in st["favorites"]]:
-        if m["id"] in seen or not engines.model_fits(eid, m["id"]):
+        gw = str(m.get("provider") or "").startswith("gateway:")
+        # a fork gateway serves its own catalogue (OpenCode Zen/Go ids, OpenRouter's prefixed ids): it is the
+        # engine's provider, not one of `engines.CAPS[eid]["via"]`
+        if m["id"] in seen or (not gw and not engines.model_fits(eid, m["id"])):
             continue
         seen.add(m["id"])
-        m["missing"] = providers.missing_for(cfg, eid, m["id"])   # a provider without its key: shown, not usable
+        m["missing"] = "" if gw else providers.missing_for(cfg, eid, m["id"])   # a gateway carries its own key
         m["free"] = m["id"].endswith(":free") or m["id"].endswith("/free")
         out.append(m)
     return {"engine": eid, "label": engines.caps(eid)["label"], "default": st["model"], "models": out}

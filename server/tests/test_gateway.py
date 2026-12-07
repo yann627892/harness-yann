@@ -282,6 +282,14 @@ def test_models_list_tags_each_side(client, mx):
     assert models and all(m["provider"] == "anthropic" for m in models)
 
 
+def test_the_chat_model_list_keeps_the_gateway_of_each_model(client, mx):
+    """The composer picks a model AND its credential: /api/engines/models must not erase `provider`."""
+    client.post("/api/claude/auth", json={"kind": "gateway", "value": ZEN_KEY, "provider": "openrouter"})
+    chat = client.get("/api/engines/models", params={"engine": "claude-code"}).json()
+    tags = {m["id"]: m["provider"] for m in chat["models"]}
+    assert tags["anthropic/claude-sonnet-5.5"] == "gateway:openrouter"
+
+
 def test_delete_removes_one_side(client, mx):
     client.post("/api/claude/auth", json={"kind": "api_key", "value": "sk-ant-api-0123456789"})
     client.post("/api/claude/auth", json={"kind": "gateway", "value": ZEN_KEY, "provider": "zen"})
