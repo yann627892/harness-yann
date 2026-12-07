@@ -284,9 +284,12 @@ def invalidate_cache() -> None:
         _cache["at"] = 0.0
 
 
-def _issue(level: str, code: str, text: str, ref: str = "") -> dict:
-    """`ref` tells apart two issues whose texts match once the numbers are left out (two jobs with the same name)."""
-    return {"level": level, "code": code, "text": text, **({"ref": ref} if ref else {})}
+def _issue(level: str, code: str, text: str, ref: str = "", detail: str = "") -> dict:
+    """`text`: one short sentence (the card, the feed title). `detail`: the rest - a raw error, what to do - shown
+    folded under the card and as the feed body; it is not part of the issue's id. `ref` tells apart two issues whose
+    texts match once the numbers are left out (two jobs with the same name)."""
+    return {"level": level, "code": code, "text": text, **({"ref": ref} if ref else {}),
+            **({"detail": detail} if detail else {})}
 
 
 # ---- issues marked as seen ------------------------------------------------------------------
@@ -377,7 +380,7 @@ def sync_feed() -> int:
         ev = feed.find(ref)
         if ev is None:
             if not i["seen"]:
-                feed.post(i["text"], "", "error" if i["level"] == "error" else "warning", FEED_SOURCE,
+                feed.post(i["text"], i.get("detail", ""), "error" if i["level"] == "error" else "warning", FEED_SOURCE,
                           "/settings/system", ref=ref, actions=SEEN_ACTION)
                 n += 1
         elif i["seen"] and not ev["read"]:
@@ -388,6 +391,28 @@ def sync_feed() -> int:
         if ev.get("ref") and ev["ref"] not in live:
             feed.update(ev["id"], resolve=True, resolution="Fixed")
     return n
+
+
+TRANSIENT = ("activating", "deactivating", "reloading", "refreshing")
+TRANSIENT_S = 120                   # a restart takes seconds; a service still starting after this is stuck (restart loop)
+TRANSIENT_GAP_S = 90                # not seen between two states for this long (the alerts pass runs every 30 s): a new one
+_transient: dict[str, tuple[float, float]] = {}   # service -> (since when this process sees it between two states, last seen)
+
+
+def _down_for_real(name: str, state: str, now: float | None = None) -> bool:
+    """A service caught in the middle of a restart or a reload is not down: report it only once it stays inactive or
+    failed, or stays between two states for TRANSIENT_S (a unit that restarts in a loop is "activating" forever). Two
+    short restarts seen by passes far apart are two transitions, not one long one. The server sees itself
+    "deactivating" while it restarts: the next process starts with no memory of it."""
+    now = time.time() if now is None else now
+    if state not in TRANSIENT:
+        _transient.pop(name, None)
+        return True
+    since, seen = _transient.get(name, (now, now))
+    if now - seen > TRANSIENT_GAP_S:
+        since = now
+    _transient[name] = (since, now)
+    return now - since >= TRANSIENT_S
 
 
 def _collect() -> dict:
@@ -403,7 +428,9 @@ def _collect() -> dict:
     infos = _systemctl_show_all(watched)
     for name in watched:
         st = _state(name, infos.get(name, {}))
-        if st and st["enabled"] and not st["active"]:
+        if st and st["active"]:
+            _transient.pop(name, None)
+        if st and st["enabled"] and not st["active"] and _down_for_real(name, st["state"]):
             issues.append(_issue("error", "service_down", f"Service {st['label']} is {st['state'] or 'inactive'}"))
     for r in failed_crons():
         issues.append(_issue("warn", "cron_failed", f"Scheduled job \"{r.get('name', r.get('cron_id'))}\" failed "
@@ -419,13 +446,14 @@ def _collect() -> dict:
     auth = bool(acct["ok"])
     ast = {"error": (acct["error"] if not auth else None), "checked_at": acct.get("checked_at")}
     if not auth and not acct["method"]:
-        issues.append(_issue("error", "claude_auth", f"{name} is not connected (Settings > Engine): {acct['error']}"))
+        issues.append(_issue("error", "claude_auth", f"{name} is not connected",
+                             detail=f"Settings > Engine. {(acct['error'] or '')[:300]}".strip()))
     elif not auth:
-        issues.append(_issue("error", "claude_auth", f"{name} sign-in expired - sign in again in Settings > Engine"
-                             + (f" ({acct['error'][:200]})" if acct["error"] else "")))
+        issues.append(_issue("error", "claude_auth", f"{name} sign-in expired",
+                             detail="Sign in again in Settings > Engine." + (f" {acct['error'][:300]}" if acct["error"] else "")))
     elif acct["ends"]:
-        issues.append(_issue("warn", "claude_login_ends", f"The {name} sign-in of this server ends on {acct['ends']}: "
-                             "sign in again or paste a long-lived token in Settings > Engine"))
+        issues.append(_issue("warn", "claude_login_ends", f"{name} sign-in ends on {acct['ends']}",
+                             detail="Sign in again or paste a long-lived token in Settings > Engine."))
     age_h = None
     if backup_configured():
         last = last_backup()
@@ -438,15 +466,16 @@ def _collect() -> dict:
             elif last.get("ok") is False:
                 issues.append(_issue("warn", "backup_failed", "The last memory backup failed"))
     from . import cpu                             # processor full for a while: programs wait (CPU priorities)
-    pressure = cpu.pressure()
-    high_s = cpu.note_pressure(pressure)
+    pressure = cpu.pressure()                     # the machine's (shown); what waits for real: felt (the alert)
+    felt = cpu.felt_pressure()
+    high_s = cpu.note_pressure(felt)
     if high_s >= cpu.ALERT_S:
         top = cpu.snapshot()["top"]
-        issues.append(_issue("warn", "cpu_pressure", f"The processor has been full for {int(high_s // 60)} min: "
-                             "programs wait their turn" + (f" - most of it: {top[0]['label']}" if top else "")))
+        issues.append(_issue("warn", "cpu_pressure", f"Processor full for {int(high_s // 60)} min",
+                             detail="Sessions, agents or the UI wait their turn." + (f" Most of it: {top[0]['label']}." if top else "")))
     _apply_seen(issues)
     return {"ok": not issues, "issues": issues, "cpu_pct": cpu_pct(), "load": loadavg(), "mem": mem,
-            "cpu_pressure": pressure, "cpu_waiting": bool(pressure and pressure["avg10"] >= cpu.WAITING_PCT),
+            "cpu_pressure": pressure, "cpu_waiting": bool(felt and felt["avg10"] >= cpu.WAITING_PCT),
             "disk": dsk, "uptime_s": uptime_s(), "claude_auth": auth, "claude_auth_error": ast.get("error"),
             "claude_checked_at": ast.get("checked_at"), "backup_age_h": age_h,
             "failed_logins_1h": fails, "at": time.time()}

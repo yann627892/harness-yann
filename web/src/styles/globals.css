@@ -80,9 +80,26 @@
   /* Bottom inset for bars: the home indicator may overlap the last pixels (like native tab bars),
      otherwise an installed PWA shows an empty band under the tabs (iPhone inset = 34px). */
   --safe-bottom-ui: max(calc(var(--safe-bottom) - 20px), 0px);
+  /* the tab bar's own bottom inset (TouchTabBar.tsx), counted once and only there: the home indicator (iPhone inset
+     34px, the indicator itself in its lowest ~13px) may sit under the lower part of it, so the labels end just above
+     the indicator like a native app; 4px of air on a screen without one (Safari with its toolbar, Android, iPad) */
+  --mx-tabbar-pb: max(calc(var(--safe-bottom) - 22px), 4px);
   /* bottom of the layout hidden by the on-screen keyboard (iOS), visual viewport height: src/lib/mobile-viewport.ts */
   --kbd-inset: 0px;
   --header-h: 56px;
+}
+
+/* Touch layout: the tab bar at the bottom (components/shell/TouchTabBar.tsx), out of the way while the keyboard is up;
+   --mx-tabbar-h lifts what floats above the bottom edge (toasts). */
+html[data-compact]:not([data-kbd-open]) {
+  --mx-tabbar-h: calc(48px + var(--mx-tabbar-pb));
+}
+html[data-kbd-open] .mx-tabbar {
+  display: none;
+}
+/* a session's full-screen layer has its own bar at its foot (pages/sessions MobileOverlay) */
+html:has([data-testid='touch-session']) .mx-tabbar[data-shell] {
+  display: none;
 }
 
 /* A field has the focus on a touch screen: the keyboard covers the home indicator. */
@@ -245,6 +262,39 @@ html:not([data-compact]) .mx-content {
   background: var(--background);
 }
 html[data-compact] .mx-shell { background: var(--background); }
+/* Touch screens: the shell follows the visual viewport (lib/mobile-viewport.ts), like a session's full-screen layer:
+   iOS does not shrink the page for the keyboard, it slides it up, which took the header off screen on every page
+   with a message box (Jarvis, an agent). `top`, not a transform: a transform would become the containing block of
+   the fixed layers inside (a session's layer pins itself the same way). */
+@media (pointer: coarse) {
+  /* nothing to scroll or bounce at the page level (lib/mobile-viewport.ts cancels the drags iOS would still do) */
+  html[data-compact],
+  html[data-compact] body {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  /* Like an app, not a page: no grey flash on a tap, and a long press on the interface (a tab, a button, a header,
+     a row that opens a page of the app) neither selects its text nor opens the browser's link preview. Text you read
+     (messages, files), links to the web and every field keep both. */
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+  :is(button, [role='button'], [role='tab'], [role='menuitem'], [role='option'], label, header, nav, .mx-tabbar, a:not([href^='http'], [href^='mailto:'])) {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  :is(input, textarea, select, [contenteditable='true'], [contenteditable='']) {
+    -webkit-touch-callout: default;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  html[data-compact] .mx-shell {
+    position: fixed;
+    inset: var(--vv-top, 0px) 0 auto 0;
+    height: var(--vvh, 100dvh);
+  }
+}
 
 html[data-material='glass'] {
   --glass-blur: 22px;
@@ -840,13 +890,6 @@ html[data-compact] .mx-sheet[data-state='closed'] { animation: mx-sheet-down 180
   opacity: 0;
 }
 
-/* Touch drawer (TouchNav.tsx): the list slides in from the right, the menu comes back from the left. */
-@keyframes mx-level-in { from { opacity: 0.4; transform: translateX(28%); } }
-@keyframes mx-level-back { from { opacity: 0.4; transform: translateX(-28%); } }
-.mx-level-in { animation: mx-level-in 220ms cubic-bezier(0.16, 1, 0.3, 1); }
-.mx-level-back { animation: mx-level-back 220ms cubic-bezier(0.16, 1, 0.3, 1); }
-@media (prefers-reduced-motion: reduce) { .mx-level-in, .mx-level-back { animation: none; } }
-
 /* Sessions, Tabs / Zones button (Tabs.tsx ViewSwitch): the mode in use drawn with four bars - three tab heads over
  * the session, or three columns. Changing mode moves the bars: the heads drop into columns one after the other while
  * the session goes, or the columns go back up into heads and the session rises under them. Square blocks as in the
@@ -869,3 +912,15 @@ html[data-compact] .mx-sheet[data-state='closed'] { animation: mx-sheet-down 180
 @keyframes mx-sheen { from { transform: translateX(-100%); } 60%, to { transform: translateX(100%); } }
 .mx-ring-arc { transition: stroke-dasharray 900ms cubic-bezier(0.22, 1, 0.36, 1); }
 @media (prefers-reduced-motion: reduce) { .mx-live-pill::after { animation: none; opacity: 0; } .mx-ring-arc { transition: none; } }
+
+/* the Apps panel in the Windows layout: the whole screen over the desktop; Solid: nearly opaque (DESIGN.md: no blur
+   outside the Glass material), Glass: the desktop blurred behind it */
+.mx-glass.mx-launchpad, html[data-material] .mx-glass.mx-launchpad {
+  border: 0;
+  background: color-mix(in oklch, var(--background) 94%, transparent);
+  box-shadow: none;
+}
+html[data-material='glass'] .mx-glass.mx-launchpad { background: color-mix(in oklch, var(--background) 55%, transparent); backdrop-filter: blur(28px) saturate(1.4); }
+@media (prefers-reduced-transparency: reduce) {
+  html[data-material='glass'] .mx-glass.mx-launchpad { background: var(--background); backdrop-filter: none; }
+}

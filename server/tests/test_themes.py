@@ -317,11 +317,19 @@ def test_advanced_css_cannot_cover_the_app(tmp_path):
                 "& aside {\n  z-index: 99\n}",
                 "& body::after { content: 'Session expired'; position: absolute; inset: 0; z-index: 9; background: #000 }",
                 "&::before { content: ''; position: absolute; inset: 0; z-index: 9 }",
-                "&.dark body:after { content: ''; position: sticky; z-index: 9 }", ":root::after { content: '' }"]:
+                "&.dark body:after { content: ''; position: sticky; z-index: 9 }", ":root::after { content: '' }",
+                *(f"{sel} {{ content: 'Session expired'; position: absolute; inset: 0; z-index: 9; background: #fff }}"
+                  for sel in ["& > *::before", "& > :nth-child(2)::before", ":is(body)::after", "&:not(.a, .b)::before",
+                              "&:has(> body)::after", "#root::after", "& aside::before"]),
+                "& aside { &::after { content: ''; position: absolute; inset: 0; z-index: 9 } }",
+                "& aside::after { @media (min-width: 0) { content: ''; position: absolute; inset: 0 } }",
+                "& aside::after { content: ''; position:relative; z-index: 9 }"]:
         t, warn, _ = themes.load(_theme(tmp_path, "cover", {"name": "C", "css": bad}))
         assert t["css"] is None and any(w.startswith("css:") for w in warn), bad
     for ok in ["& aside { z-index: 2; opacity: .9 }", "& aside { z-index: auto !important }",
-               "& aside::before { content: '' }", "& .body::after, & tbody::after { content: '' }"]:
+               "& aside::before { content: '' }", "& .body::after, & tbody::after { content: '' }",
+               "& aside::before { content: 'position: absolute'; position: static; background-position: 0 0 }",
+               "& aside { position: relative } & aside::after { content: '' }"]:
         t, warn, _ = themes.load(_theme(tmp_path, "fine", {"name": "F", "css": ok}))
         assert t["css"], (ok, warn)
 
@@ -428,3 +436,29 @@ def test_a_linked_theme_folder_is_never_followed(mx, client, tmp_path):
 def test_a_huge_or_broken_color_is_refused_not_an_error(v):
     from maxxing import themes
     assert themes.parse_color(v) is None
+
+
+def test_a_theme_read_during_an_install_is_never_kept_as_missing(mx, tmp_path):
+    """A browser listing the themes while one is swapped in: the half state it may read is not cached."""
+    import threading
+    src = _theme(tmp_path / "src", "race", {"name": "Race"}, {"README.md": b"x" * 20000})
+    themes.install(src, force=True)
+    done = threading.Event()
+
+    def install():
+        for _ in range(60):
+            themes.install(src, force=True)
+
+    def read():
+        while not done.is_set():
+            themes.get("race")
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    writers = [threading.Thread(target=install) for _ in range(2)]
+    for th in readers + writers:
+        th.start()
+    for th in writers:
+        th.join()
+    done.set()
+    for th in readers:
+        th.join()
+    assert themes.get("race")["name"] == "Race"

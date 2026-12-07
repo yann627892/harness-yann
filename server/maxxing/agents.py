@@ -43,7 +43,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from . import agent_cost, config
+from . import agent_cost, avatars, config
 
 log = logging.getLogger("maxxing.agents")
 
@@ -56,29 +56,53 @@ MAX_PER_TOPIC = 20
 # The pixel-art character drawn by the UI (web/src/features/agents/Avatar.tsx): every part is one of these names.
 # `color` = its outfit, one of the UI accent colours; a new agent wears its project's (project_color).
 AVATAR = {
-    "color": ("blue", "clay", "violet", "green", "amber", "rose"),
-    "skin": ("light", "tan", "brown", "dark", "olive"),
-    "hair": ("none", "short", "spiky", "long", "curly", "bun", "afro", "ponytail", "mohawk", "buzz", "bobcut", "braids", "pigtails", "spacebuns", "swept", "frog", "bigbrain", "chad"),
-    "hair_color": ("black", "brown", "blond", "red", "white"),
-    "face": ("smile", "happy", "focused", "sleepy", "wink", "surprised", "grin", "cheeky", "calm"),
-    "accessory": ("none", "glasses", "headphones", "cap", "crown", "antenna"),
+    "color": ("blue", "clay", "violet", "green", "amber", "rose", "mint", "sky", "indigo", "pink", "graphite", "cream"),
+    "skin": ("light", "tan", "brown", "dark", "olive", "pale", "deep", "green", "blue", "purple", "grey"),
+    "hair": ("none", "short", "spiky", "long", "curly", "bun", "afro", "ponytail", "mohawk", "buzz", "bobcut", "braids", "pigtails", "spacebuns", "swept", "wavy", "undercut", "topknot"),
+    "hair_color": ("black", "brown", "blond", "red", "white", "grey", "pink", "blue", "green", "purple"),
+    "face": ("smile", "happy", "focused", "sleepy", "wink", "surprised", "grin", "cheeky", "calm", "angry", "cool"),
+    "accessory": ("none", "glasses", "headphones", "cap", "crown", "antenna", "tophat", "bow", "halo", "flower", "mustache", "beard"),
+    # a special character replaces the whole head: a built-in one, or one made on this server (avatars.py: any id of
+    # <workspace>/avatars kept as is, drawn as the agent's own head while the file is missing)
+    "special": ("none", "frog", "bigbrain", "chad"),
 }
-# Special characters, chosen as a hair style (they replace the whole head): never picked at random.
+# What a project or an agent without a saved look gets by default: the first choices only (the UI accents for the
+# colour), so adding choices never changes the colour of a project or the face of an existing agent.
+_SEED = {"color": 6, "skin": 5, "hair": 15, "hair_color": 5, "face": 9, "accessory": 6, "special": 1}
+PROJECT_COLORS = AVATAR["color"][:_SEED["color"]]
+# The special characters were hair styles until 2.1.0: such a hair becomes `special` (see _clean_avatar).
 SPECIAL_HAIR = ("frog", "bigbrain", "chad")
 # Random characters (cmd_agents, the UI's randomAvatar): 4 in 5 have a matte or lightly matte skin.
 MATTE_SKINS = ("olive", "tan")
 MATTE_SHARE = 0.8
 
 
+# Hair colours a random character never gets (still free to pick): = FANCY_HAIR in pixels.ts.
+FANCY_HAIR = ("pink", "blue", "green", "purple")
+# Alien and robot skins: never given at random (= FANCY_SKINS in pixels.ts).
+FANCY_SKINS = ("green", "blue", "purple", "grey")
+
+
+def random_avatar(project: str) -> dict:
+    """A random character in the project's outfit colour (= randomAvatar() in pixels.ts): no special head, no fancy
+    hair colour, one in two without an accessory."""
+    import random
+    out = {k: random.choice([o for o in v if k != "hair_color" or o not in FANCY_HAIR]) for k, v in AVATAR.items()}
+    out["special"] = "none"
+    if random.random() < 0.5:
+        out["accessory"] = "none"
+    return {**out, "skin": random_skin(), "color": project_color(project)}
+
+
 def random_skin() -> str:
     import random
     if random.random() < MATTE_SHARE:
         return random.choice(MATTE_SKINS)
-    return random.choice([s for s in AVATAR["skin"] if s not in MATTE_SKINS])
+    return random.choice([s for s in AVATAR["skin"] if s not in MATTE_SKINS and s not in FANCY_SKINS])
 
 
 DEFAULT_AVATAR = {"color": "blue", "skin": "light", "hair": "short", "hair_color": "brown", "face": "smile",
-                  "accessory": "none"}
+                  "accessory": "none", "special": "none"}
 # Characters saved by the first drawings (before 04/11, never released): what each old value becomes.
 _OLD_AVATAR = {
     "color": {"teal": "green", "orange": "clay", "slate": "blue"},
@@ -205,7 +229,7 @@ def project_color(project: str) -> str:
     h = 0x811C9DC5
     for ch in project:
         h = ((h ^ ord(ch)) * 0x01000193) & 0xFFFFFFFF
-    return AVATAR["color"][h % len(AVATAR["color"])]
+    return PROJECT_COLORS[h % len(PROJECT_COLORS)]
 
 
 # ---- the layout of the Agents page (<state>/agents/layout.json) -----------------------------------
@@ -325,11 +349,16 @@ def _clean_avatar(a: Any, seed: str = "") -> dict:
     a = a if isinstance(a, dict) else {}
     old = {"face": a.get("eyes"), "accessory": "glasses" if a.get("eyes") == "glasses" else a.get("hat")}
     out = {}
+    if a.get("hair") in SPECIAL_HAIR and a.get("special") in (None, "none"):     # saved before 2.1.0
+        a = {**a, "special": a["hair"], "hair": None}
     for k, opts in AVATAR.items():
         v = a.get(k) if k in a else old.get(k)
+        if k == "special" and isinstance(v, str) and v not in opts and avatars.is_id(v):
+            out[k] = v                                  # a character of <workspace>/avatars (present or not)
+            continue
         v = v if v in opts else (_OLD_AVATAR.get(k, {}).get(v) if isinstance(v, str) else None)
         if v is None and seed:
-            opts = tuple(o for o in opts if o not in SPECIAL_HAIR)
+            opts = opts[:_SEED[k]]
             v = opts[int(hashlib.sha1(f"{seed}:{k}".encode()).hexdigest(), 16) % len(opts)]
         out[k] = v or DEFAULT_AVATAR[k]
     return out
@@ -2299,6 +2328,16 @@ def mark_seen(path: str, errors: bool = False) -> None:
             log.exception("agent %s: alerts read", path)
     _invalidate_thread(path)
     tidy(path)
+
+
+def failure_read(path: str, at: float) -> None:
+    """Its "run failed" notification was read (feed, Telegram): the runs that failed up to `at` stop showing as failed
+    on its card (`failed_seen`); the thread keeps them failed, a newer failure shows again."""
+    if not exists(path) or not math.isfinite(at) or at <= float(_read_state(path).get("errors_seen_at") or 0):
+        return
+    with _edit_state(path) as st:
+        st["errors_seen_at"] = max(at, float(st.get("errors_seen_at") or 0))
+    _invalidate_thread(path)
 
 
 KEEP_UNREAD = 5     # finished sessions nobody read yet that stay listed (older ones: in the thread's To read)

@@ -123,8 +123,8 @@ served by it (running turns survive, they live in their own units).
 This installation is the user's own copy: they may change anything, including the product itself (on
 this server - the public product is not theirs to change, and they do not need it to be). Never answer
 "I can't modify Harness Maxxing", "ask the authors" or "an update would erase it": find the way, in this order:
-0. **A setting**: Settings -> Appearance (theme, colours, fonts, layout; a new theme: skill `maxxing-theme`), Features (which pages, their order in
-   the sidebar), Widgets and Pages, the dashboard's Edit layout. Point to it before writing anything.
+0. **A setting**: Settings -> Appearance (theme, colours, fonts, layout; a new theme: skill `maxxing-theme`), Features (which pages are on), the Apps
+   panel (which pages show in the sidebar, their order, groups and icons), Widgets and Pages, the dashboard's Edit layout. Point to it before writing anything.
 1. **Extension** (`{{WORKSPACE}}/extensions/`, skill `maxxing-extension`): widgets - Card or free
    HTML (games, canvas) -, pages, their API. Untouched by updates.
 2. **Workspace instead of code**: a topic's `CLAUDE.md`, a cron, a skill in `.claude/skills/`.
@@ -190,6 +190,7 @@ under the answer: diff, Undo a file, commit, push, pull request); a branch and a
 | `maxxing-mail` | the user's inbox (read, sort, draft replies with `maxxing mail`), or an agent that handles a mailbox |
 | `maxxing-mcp` | add, connect or remove an MCP server (a service's tools for Claude), for every session or one topic |
 | `maxxing-theme` | a theme (other colours, a brand's look, a wallpaper behind the glass), install one from Community, a theme that looks wrong |
+| `maxxing-avatar` | a special character for the agents (a robot, an animal, a mascot... instead of the head), asked from the + of Name and look -> Special |
 | `maxxing-devices` | Claude does something on the user's computer or phone (Harness Link), adds a device, a device is offline, view only or on the wrong screen |
 | `maxxing-local-models` | a local, free or private model (Ollama, LocalAI images), an API key for the models of this server, a script or job that uses one |
 | `maxxing-browser` | Claude opens a site, signs in or fills in a form (Harness Browser), its tools are missing, a page is refused or a connection is down |

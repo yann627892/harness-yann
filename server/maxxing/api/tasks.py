@@ -162,6 +162,8 @@ def _norm_task(t: dict) -> dict:
     out["created"] = _num(out.get("created"), now)
     out["updated"] = _num(out.get("updated"), out["created"])
     out["done_at"] = _num(out.get("done_at"), None)
+    if "waiting_since" in out:                         # read as a number by taskflow.advance: never text by hand
+        out["waiting_since"] = _num(out.get("waiting_since"), None)
     # the session that does the task and where its code is (taskflow.py); a hand-written value of another shape is dropped
     out["session"] = out.get("session") if isinstance(out.get("session"), str) and out["session"] else None
     out["work"] = out.get("work") if isinstance(out.get("work"), dict) and out["session"] else None
@@ -170,6 +172,18 @@ def _norm_task(t: dict) -> dict:
     out["after"] = list(dict.fromkeys(x for x in after if isinstance(x, str) and x and x != out["id"]))[:AFTER_MAX] \
         if isinstance(after, list) else []
     out["chain"] = bool(out.get("chain")) and not out["session"]
+    # the proposed split (taskflow.split_*): items of the shape the sheet and split_accept read, `after` backwards only
+    sp = out.get("split")
+    if sp is not None and not isinstance(sp, dict):
+        out["split"] = None
+    elif sp is not None and "items" in sp:
+        items = sp["items"] if isinstance(sp["items"], list) else []
+        items = [x for x in items if isinstance(x, dict)]
+        out["split"] = {**sp, "items": [
+            {**x, "title": str(x.get("title") or ""), "notes": str(x.get("notes") or ""),
+             "after": [a for a in (x.get("after") if isinstance(x.get("after"), list) else [])
+                       if isinstance(a, int) and not isinstance(a, bool) and 0 <= a < i]}
+            for i, x in enumerate(items)]}
     try:
         out["order"] = float(out.get("order") or 0)
         if not math.isfinite(out["order"]):

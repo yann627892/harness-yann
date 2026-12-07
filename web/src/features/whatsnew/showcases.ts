@@ -28,6 +28,8 @@ const SHOWCASES: Record<string, TourStep[]> = {
   agents: [{ id: 'agents', targets: [], title: 'show.agents.title', body: 'show.agents.body', route: (c) => (c.pathname === '/settings/features' ? null : '/settings/features') }],
   browser: [{ id: 'browser', targets: ['browser-feature'], title: 'show.browser.title', body: 'show.browser.body', route: (c) => (c.pathname === '/settings/features' ? null : '/settings/features') }],
   'agent-groups': [{ id: 'agent-groups', targets: ['group-new'], title: 'show.agentGroups.title', body: 'show.agentGroups.body', route: (c) => (c.pathname === '/agents' ? null : '/agents') }],
+  mailserver: [{ id: 'mailserver', targets: [], title: 'show.mailserver.title', body: 'show.mailserver.body', route: (c) => (c.pathname === '/mail/server' ? null : '/mail/server') }],
+  apps: [{ id: 'apps', targets: ['nav-apps'], title: 'show.apps.title', body: 'show.apps.body' }],
   cpu: [{ id: 'cpu', targets: ['health'], title: 'show.cpu.title', body: 'show.cpu.body' }],
   code: [{ id: 'code', targets: [], title: 'show.code.title', body: 'show.code.body', route: (c) => (c.pathname === '/settings/features' ? null : '/settings/features') }],
   infra: [{ id: 'infra', targets: [], title: 'show.infra.title', body: 'show.infra.body', route: (c) => (c.pathname === '/settings/features' ? null : '/settings/features') }],
@@ -46,7 +48,8 @@ const SHOWCASES: Record<string, TourStep[]> = {
   devices: [{ id: 'devices', targets: ['devices-feature'], title: 'show.devices.title', body: 'show.devices.body', route: (c) => (c.pathname === '/settings/features' ? null : '/settings/features') }],
   'mobile-header': [{ id: 'mobile-header', targets: [], title: 'show.mobileHeader.title', body: 'show.mobileHeader.body' }],
   webhooks: [{ id: 'webhooks', targets: ['webhooks-new'], title: 'show.webhooks.title', body: 'show.webhooks.body', route: (c) => (c.pathname === '/settings/webhooks' ? null : '/settings/webhooks') }],
-  'touch-nav': [{ id: 'touch-nav', targets: ['touch-sessions', 'nav'], title: 'show.touchNav.title', body: 'show.touchNav.body', before: (c) => c.mobile && useTouchNav.getState().setPanel(null) }],
+  'touch-nav': [{ id: 'touch-nav', targets: ['touch-tabbar', 'nav'], title: 'show.touchNav.title', body: 'show.touchNav.body', before: (c) => c.mobile && useTouchNav.getState().setPanel(null) }],
+  'tab-bar': [{ id: 'tab-bar', targets: ['touch-tabbar'], title: 'show.tabBar.title', body: 'show.tabBar.body', before: (c) => c.mobile && useTouchNav.getState().setPanel(null) }],
 }
 
 const SHOW_HREF = '#show:'

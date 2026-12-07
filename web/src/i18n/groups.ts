@@ -7,7 +7,7 @@ export const GROUPS = {
   settings: [
     'mcp', 'system', 'stats', 'keys', 'memory', 'trash', 'features', 'security', 'profile', 'fonts', 'accent',
     'density', 'tint', 'backup', 'import', 'telegram', 'packs', 'license', 'register', 'cdef',
-    'keyfiles', 'about', 'appearance', 'layout', 'skills', 'emoji', 'cconn', 'push', 'pkg',
+    'keyfiles', 'about', 'appearance', 'layout', 'skills', 'emoji', 'cconn', 'push', 'pkg', 'msg',
   ],
   auth: ['onb', 'setup', 'login', 'pw', 'twofa'],
   // the desktop of the Windows layout (Settings -> Appearance -> Layout): loaded with it
@@ -44,6 +44,10 @@ export const GROUPS = {
   where: ['where'],
   show: ['show'],
   feedback: ['feedback'],
+  // the Screenshot tool (sidebar button, off by default): with its overlay
+  shot: ['shot'],
+  // the Apps panel (the Apps row of the sidebar): on its first opening
+  apps: ['apps'],
   // Maxxing mode (beta, off by default): its texts load only once its controls show
   maxxing: ['maxxing'],
   // dragging content from one session into another: loaded when a drag starts

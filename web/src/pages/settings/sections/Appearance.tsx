@@ -11,7 +11,9 @@ import { ACCENTS, resolveTheme, useUI, type Accent, type Density, type Layout, t
 import { cn } from '@/lib/utils'
 import { FONT_GROUPS, loadFontPreview, MONO_FONTS, SANS_FONTS, type FontGroup } from '@/lib/fonts'
 import { useT, type TKey } from '@/i18n'
-import { Button, Segmented, Switch, Tooltip } from '@/components/ui'
+import { Button, Segmented, Select, Switch, Tooltip } from '@/components/ui'
+import { useShallow } from 'zustand/react/shallow'
+import { FLAT_SORTS, useSessionsUI, type FlatSort } from '@/pages/sessions/store'
 import { SettingRow } from '@/features/common'
 import { SettingsCard, SectionStack } from './ui'
 import { ProjectColorsRows } from '@/features/pcolor'
@@ -419,6 +421,28 @@ export function AppearanceSection() {
           </SettingRow>
         </div>
       </SettingsCard>
+
+      <SessionListCard />
     </SectionStack>
+  )
+}
+
+/** The sessions sidebar's view (was its Display menu): grouping, how projects show, the sort, the blocks on top. */
+function SessionListCard() {
+  const t = useT()
+  const v = useSessionsUI(
+    useShallow((s) => ({
+      flatSort: s.flatSort,
+      setFlatSort: s.setFlatSort,
+    })),
+  )
+  return (
+    <SettingsCard title={t('appearance.sessionList')} description={t('appearance.sessionListDesc')}>
+      <div className="divide-y">
+        <SettingRow label={t('appearance.sessionsSort')} description={t('appearance.sessionsSortDesc')}>
+          <Select value={v.flatSort} onValueChange={(x) => v.setFlatSort(x as FlatSort)} options={FLAT_SORTS.map((f) => ({ value: f, label: t(`sessions.sort.${f}` as const) }))} className="h-8 w-44" aria-label={t('appearance.sessionsSort')} />
+        </SettingRow>
+      </div>
+    </SettingsCard>
   )
 }

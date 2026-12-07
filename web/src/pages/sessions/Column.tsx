@@ -57,7 +57,6 @@ import type { ClaudeProvider, Effort, SentMention, Session } from '@/lib/types'
 import {
   Button,
   confirm,
-  Checkbox,
   Input,
   Label,
   Sensitive,
@@ -74,6 +73,7 @@ import {
 import { Combobox } from '@/components/ui/combobox'
 import { endingCut, forgetLog, getLog, loadEarlier, loadLog, seedEmptyLog, useLogSelect, useSessionLog, useSessionStream } from './log'
 import { PlanChip, PlanNotice } from './Plan'
+import { TopicPicker } from './TopicPicker'
 import { ApprovalCards } from './Approvals'
 import { SessionBrowserBar } from '@/features/browser/SessionBrowser'
 import { SessionDevicesBar } from '@/features/devices/SessionDevices'
@@ -106,7 +106,6 @@ import type { TermPlace } from '@/features/terminal/TermDrawer'
 import { absTopicDir, fileQuote, findAgent, fmtCost, placeOptions, topicLabel, topicPathOf } from './util'
 import { AgentAvatarIcon } from '@/features/agents/Avatar'
 import { CONTENT_MIME, contentDragLeave, contentDragOver, contentDrop, useContentDrag, type Dropped } from './contentDrag'
-import { useHasPushDevice } from '@/features/notify/push'
 
 export type ColumnVariant = 'column' | 'solo' | 'mobile'
 export { MIN_W }
@@ -148,7 +147,8 @@ function ColumnShell({ col, index, count, variant, place, children }: { col: Col
   const size = place?.n ?? 1
   const groupKey = place?.top ?? col.key
   // beside the whole strip column: the line runs along every session of it, not only the one under the pointer
-  const beside = useSessionsUI((s) => (s.dropBeside?.top === groupKey ? s.dropBeside.side : null))
+  // (not along the dragged session itself: it leaves that column, the line marks where the others stay)
+  const beside = useSessionsUI((s) => (s.dropBeside?.top === groupKey && s.dragging !== col.key ? s.dropBeside.side : null))
   // widened by hand to read: the conversation and the composer use the whole width (otherwise 860 px at most)
   // a half column fixes every width of the strip (index.tsx template): no resize handle, no hand width
   const halfShown = useSessionsUI((s) => s.cols.some((c) => c.half))
@@ -162,14 +162,22 @@ function ColumnShell({ col, index, count, variant, place, children }: { col: Col
       aria-label={`Column ${index + 1}`}
       onFocusCapture={() => isCol && focus(col.key)}
       onPointerDownCapture={() => isCol && focus(col.key)}
+      // a dragenter left alone makes Chromium refuse the drop on the lower session of a stack: accept it here too
+      onDragEnter={(e) => isCol && isColDrag(e) && !(useSessionsUI.getState().dragging === col.key && size < 2) && e.preventDefault()}
       onDragOver={(e) => {
         if (!isCol || !isColDrag(e)) return
+        const ui = useSessionsUI.getState()
+        const self = ui.dragging === col.key
+        // a session alone, over itself: nowhere to go (no line, no drop)
+        if (self && size < 2) {
+          if (ui.dropBeside?.top === groupKey) ui.setDropBeside(null)
+          return
+        }
         e.preventDefault()
         const r = ref.current!.getBoundingClientRect()
-        const ui = useSessionsUI.getState()
         // upper third of a stack's top session / lower third of its last one: stack above / under it, while the
-        // column holds fewer than MAX_STACK
-        const room = size < MAX_STACK
+        // column holds fewer than MAX_STACK (never over the dragged session itself)
+        const room = size < MAX_STACK && !self
         const v = room && rank === size - 1 && e.clientY > r.top + r.height * 0.66 ? 'below' : room && rank === 0 && e.clientY < r.top + r.height * 0.34 ? 'above' : null
         ui.setDropStack(v ? { key: col.key, side: v } : null)
         ui.setDropBeside(v ? null : { top: groupKey, side: e.clientX < r.left + r.width / 2 ? 'left' : 'right' })
@@ -188,7 +196,15 @@ function ColumnShell({ col, index, count, variant, place, children }: { col: Col
         const side = dropSide ?? (ui.dropBeside?.top === groupKey ? ui.dropBeside.side : null)
         ui.setDropStack(null)
         ui.setDropBeside(null)
-        if (!key || key === col.key) return
+        if (!key) return
+        if (key === col.key) {
+          // over itself in a stack: out of it, beside the sessions left there
+          const cols = ui.cols
+          const [start, end] = groupAt(cols, cols.findIndex((c) => c.key === key))
+          const other = cols.slice(start, end + 1).find((c) => c.key !== key)
+          if (other) ui.moveBeside(key, other.key, side === 'left' ? 'left' : 'right')
+          return
+        }
         if (side === 'below') return ui.stack(key, col.key)
         if (side === 'above') return ui.stackAbove(key, col.key)
         // beside the whole strip column (a stack stays a stack)
@@ -883,6 +899,8 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
               composer.current?.quote(fileQuote(path))
               composer.current?.focus()
             }}
+            onSend={(file) => setSendQuote(fileQuote(file))}
+            onNew={path ? (file) => onFork({ text: '', quotes: [fileQuote(file)], attachments: [] }) : undefined}
           />
         )}
         {!notFound && aside.aside && <AsidePanel aside={aside.aside} onClose={aside.close} />}
@@ -1316,12 +1334,10 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
   const [provider, setProvider] = React.useState<'' | ClaudeProvider>('')
   const [effort, setEffort] = React.useState<Effort | ''>('')
   const [planMode, setPlanMode] = React.useState(false)
-  const [push, setPush] = React.useState(true)
-  const phones = useHasPushDevice()
   const copy = useNewCopy(col.path, hasTask(`new:${col.path}`))
   const eng = useActiveEngine()
   const planOk = !eng.caps || eng.caps.plan_mode
-  const newCommands = useSlashCommands(col.path, { model, onModel: setModel, effort, onEffort: setEffort, plan: planMode, onPlan: planOk ? () => setPlanMode((p) => !p) : undefined, planOff: planOk ? undefined : t('engoff.notWith', { engine: eng.caps?.label || eng.id }) })
+  const newCommands = useSlashCommands(col.path, { model, onModel: setModel, effort, onEffort: setEffort, plan: planMode, onPlan: planOk ? () => setPlanMode((p) => !p) : undefined, planOff: planOk ? undefined : t('engoff.notWith', { engine: eng.caps?.label || eng.id }), copy: copy.want, onCopy: copy.available ? () => copy.toggle(!copy.want) : undefined })
   const composer = React.useRef<ComposerHandle>(null)
   const drop = useFileDrop(col.key, null, composer)
   const mask = useMask()
@@ -1351,7 +1367,7 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
   // The first message (or voice note) creates the session, which then takes the column.
   const start = async (body: { message?: string; client_id?: string; attachments?: string[]; voice?: string }, pending: Parameters<ReturnType<typeof usePending.getState>['add']>[1]) => {
     try {
-      const s = await create.mutateAsync({ path: col.path, title: title.trim() || undefined, model: model || undefined, provider: provider || undefined, effort: (eng.caps?.effort.length !== 0 && effort) || undefined, plan_mode: (planOk && planMode) || undefined, push: push ? undefined : false, worktree: copy.value, ...body })
+      const s = await create.mutateAsync({ path: col.path, title: title.trim() || undefined, model: model || undefined, provider: provider || undefined, effort: (eng.caps?.effort.length !== 0 && effort) || undefined, plan_mode: (planOk && planMode) || undefined, worktree: copy.value, ...body })
       made.current = s.id
       const task = takeTask(`new:${col.path}`, body.message || '')
       if (task) void api.post(`/api/tasks/${seg(task)}/session`, { session: s.id }).catch(() => undefined)   // the task follows this session
@@ -1442,7 +1458,7 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
           <div className="mx-auto grid w-full max-w-[560px] gap-4 px-4 py-6">
             <div className="grid gap-1.5">
               <Label htmlFor={`topic-${col.key}`}>{t('sessions.new.topic')}</Label>
-              <Combobox id={`topic-${col.key}`} value={col.path} onChange={(v) => setNewPath(col.key, v)} options={options} placeholder={t('sessions.new.pickTopic')} />
+              <TopicPicker id={`topic-${col.key}`} ws={ws} value={col.path} onChange={(v) => setNewPath(col.key, v)} fmt={(l) => mask(l, 10)} />
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor={`title-${col.key}`}>
@@ -1450,29 +1466,8 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
               </Label>
               <Input id={`title-${col.key}`} value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('sessions.new.titlePlaceholder')} maxLength={120} autoComplete="off" />
             </div>
-            <div className="grid gap-1.5">
-              <span className="text-sm font-medium">{t('sessions.model.label')}</span>
-              <div>
-                <ModelPicker chosen={model} effort={effort} onChange={(m, p) => { setModel(m); setProvider(p || '') }} onEffort={setEffort} />
-              </div>
-            </div>
-            {/* no plan mode with the active engine: greyed with the reason, never hidden */}
-            <label htmlFor={`plan-${col.key}`} className={cn('flex items-start gap-2.5 rounded-lg border px-3 py-2.5 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/[0.06]', planOk ? 'cursor-pointer' : 'cursor-not-allowed opacity-60')}>
-              <Checkbox id={`plan-${col.key}`} checked={planOk && planMode} onCheckedChange={(v) => setPlanMode(v === true)} disabled={!planOk} className="mt-0.5" />
-              <span className="grid gap-0.5 leading-tight">
-                <span className="flex items-center gap-1.5 text-sm font-medium">
-                  <ListChecks className="size-3.5 text-primary" /> {t('plan.newLabel')}
-                </span>
-                <span className="text-xs text-muted-foreground">{planOk ? t('plan.newHint') : t('engoff.notWith', { engine: eng.caps?.label || eng.id })}</span>
-              </span>
-            </label>
-            {phones && (
-              <label htmlFor={`push-${col.key}`} className="flex cursor-pointer items-center gap-2.5 px-1 text-sm">
-                <Checkbox id={`push-${col.key}`} checked={push} onCheckedChange={(v) => setPush(v === true)} />
-                {t('sessions.options.push')}
-              </label>
-            )}
-            <NewCopy c={copy} title={title} id={`copy-${col.key}`} />
+            {/* the separate copy (`/worktree`) shows its options once on */}
+            {copy.want && <NewCopy c={copy} title={title} id={`copy-${col.key}`} />}
             <p className="text-[13px] text-muted-foreground">{t('sessions.new.hint')}</p>
           </div>
         </div>
@@ -1488,6 +1483,25 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
           onSendVoice={onSendVoice}
           autoFocus={variant !== 'mobile'}
           placeholder={planMode ? t('plan.placeholder') : t('sessions.new.placeholder')}
+          toolbar={
+            <>
+              <ModelPicker chosen={model} chosenProvider={provider || undefined} onChange={(m, p) => { setModel(m); setProvider(p || '') }} effort={effort} onEffort={setEffort} />
+              {/* plan mode (`/plan`) shows once on, as in a session: a click turns it off */}
+              {planOk && planMode && (
+                <Tooltip content={t('plan.chipTip')}>
+                  <button
+                    type="button"
+                    aria-label={t('plan.chip')}
+                    onClick={() => setPlanMode(false)}
+                    data-testid="new-plan"
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-primary/12 px-2 text-xs font-medium whitespace-nowrap text-primary transition-colors outline-none hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-10"
+                  >
+                    <ListChecks className="size-3.5" /> <span className="@max-sm:hidden">{t('plan.chip')}</span>
+                  </button>
+                </Tooltip>
+              )}
+            </>
+          }
         />
         {drop.overlay}
       </div>

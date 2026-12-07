@@ -216,6 +216,8 @@ Remotion, the Whisper models, Garage). As root.
 | `maxxing infra server add NAME HOST [--user U] [--port N] [--key K] [--note T] [--label L] [--force]` | read another server over SSH with a key you already have (`server rename NAME LABEL`, `server remove NAME`, `server list`) |
 | `maxxing infra remote TOPIC [SERVER FOLDER] [--credentials] [--check] [--off]` | run a topic's sessions on another server of Infra over SSH (Claude Code there, in FOLDER); without SERVER: show it; `--off`: back on this server |
 | `maxxing infra domain add NAME` / `domain remove NAME` / `domain list` | domains added by hand (any registrar) |
+| `maxxing infra docker status` / `docker install [--restart]` | Docker on this server: installed from Docker's signed repository, with safe defaults (ports on 127.0.0.1 unless a file says otherwise, rotated logs); `--restart` applies the defaults to a Docker already running (restarts its containers) |
+| `maxxing infra app add NAME --compose FILE [--host H] [--dns] [--port N] [--project P] [--env K=V] [--secret K] [--allow-socket]` | run a Docker app the standard way: the compose file is checked (`app check FILE`), copied to `/srv/apps/NAME/`, started, and served at its own address; `--secret K` generates a value kept in Keys as `APP_<NAME>_<K>`. `app list`, `app status|logs|start|stop|restart NAME`, `app page NAME [--off]` (a page of Harness showing it), `app remove NAME [--purge]` (data kept unless `--purge`) |
 | `maxxing infra annotate ID [--project P] [--note T] [--hide\|--show]` | attach a resource to a project, note it, hide it |
 
 Scripts read keys from the environment (`os.environ["NAME"]`, `$NAME`); a script that renews a token
@@ -335,6 +337,14 @@ one action). Harness creates them from a session; the definition is JSON (see th
 | `maxxing mail write [--to A,B] [--cc ..] [--bcc ..] [-s SUBJECT] [--reply UID\|--reply-all UID\|--forward UID] [--attach FILE]... [--send] < body.txt` | write a message: saved as a **draft** for you to check and send, or sent with `--send` |
 | `maxxing mail refresh [-a A]` | check the mailboxes now (new mail starts the agents watching them; from an agent's run: asks the server for a check) |
 | `maxxing mail outbox [-a A]` | messages written by agents waiting for your OK (an agent sees its own) |
+| `maxxing mailserver status [--json]` | your own mail server: services, receiving, how mail is sent, domains and their DNS |
+| `maxxing mailserver install DOMAIN [--host mail.DOMAIN] [--replace]` | install it for a domain (Debian / Ubuntu, as root); `--replace` takes over mail programs already there |
+| `maxxing mailserver dns DOMAIN [--publish]` | the DNS records of a domain as a zone file; `--publish` adds them on Cloudflare |
+| `maxxing mailserver check [DOMAIN]` | check now: the DNS of a domain, or everything with sending and receiving |
+| `maxxing mailserver refresh` | point to the certificate Caddy renewed and write the configuration again after an upgrade of Dovecot or Harness (run every day by itself) |
+| `maxxing mailserver box list\|add\|remove\|password ADDRESS [--name NAME] [--no-page] [--show-password] [--purge]` | mailboxes (a password on stdin, else generated and kept in Keys - printed when the mailbox is not on the E-mail page); `add --name` = its display name, `add --no-page` = not added to the E-mail page, `remove --purge` = its mail too |
+| `maxxing mailserver alias list\|set SOURCE TARGET[,TARGET]\|remove SOURCE` | aliases and forwards (`@example.com` = every other address) |
+| `maxxing mailserver domain add\|remove NAME`, `logs [--tail N] [--raw]`, `uninstall --yes [--purge]` | more domains, the mail log (one line per message: received, sent, waiting, failed, refused; `--raw` = the system log), stop the server (the mail stays unless `--purge`) |
 | `printf %s "$PW" \| maxxing mail add ADDRESS [--imap HOST[:PORT]] [--smtp HOST[:PORT]]` | add a mailbox (password on stdin) |
 
 `ACCOUNT` = id or address (default: the first mailbox). See [E-mail](32-mail.md).

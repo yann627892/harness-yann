@@ -5,31 +5,40 @@
 //
 // Map rows: 16 characters = the row as is; 8 characters = the left half, mirrored (faces stay symmetric).
 // '.' = nothing; the other letters are colour roles resolved by `palette()` below.
-import type { AgentAvatar } from '@/lib/types'
+import type { AgentAvatar, CustomSpecial } from '@/lib/types'
 import { ACCENT_HEX } from '@/lib/accent'
 
 export const GRID = 16
 
 /** = agents.AVATAR on the server (same names, same order). */
 export const AVATAR_OPTIONS = {
-  color: ['blue', 'clay', 'violet', 'green', 'amber', 'rose'],
-  skin: ['light', 'tan', 'brown', 'dark', 'olive'],
-  hair: ['none', 'short', 'spiky', 'long', 'curly', 'bun', 'afro', 'ponytail', 'mohawk', 'buzz', 'bobcut', 'braids', 'pigtails', 'spacebuns', 'swept', 'frog', 'bigbrain', 'chad'],
-  hair_color: ['black', 'brown', 'blond', 'red', 'white'],
-  face: ['smile', 'happy', 'focused', 'sleepy', 'wink', 'surprised', 'grin', 'cheeky', 'calm'],
-  accessory: ['none', 'glasses', 'headphones', 'cap', 'crown', 'antenna'],
+  color: ['blue', 'clay', 'violet', 'green', 'amber', 'rose', 'mint', 'sky', 'indigo', 'pink', 'graphite', 'cream'],
+  skin: ['light', 'tan', 'brown', 'dark', 'olive', 'pale', 'deep', 'green', 'blue', 'purple', 'grey'],
+  hair: ['none', 'short', 'spiky', 'long', 'curly', 'bun', 'afro', 'ponytail', 'mohawk', 'buzz', 'bobcut', 'braids', 'pigtails', 'spacebuns', 'swept', 'wavy', 'undercut', 'topknot'],
+  hair_color: ['black', 'brown', 'blond', 'red', 'white', 'grey', 'pink', 'blue', 'green', 'purple'],
+  face: ['smile', 'happy', 'focused', 'sleepy', 'wink', 'surprised', 'grin', 'cheeky', 'calm', 'angry', 'cool'],
+  accessory: ['none', 'glasses', 'headphones', 'cap', 'crown', 'antenna', 'tophat', 'bow', 'halo', 'flower', 'mustache', 'beard'],
+  /** a character that replaces the whole head; also any id of the characters made on this server (registerSpecials) */
+  special: ['none', 'frog', 'bigbrain', 'chad'],
 } as const
+/** The first 6 outfit colours = the UI accents: the only ones a project gets by default (projectColor), so adding
+ *  colours never changes the colour of an existing project. */
+export const PROJECT_COLORS = AVATAR_OPTIONS.color.slice(0, 6)
+/** Hair colours a random character never gets (still free to pick). */
+const FANCY_HAIR = ['pink', 'blue', 'green', 'purple']
 export type AvatarPart = keyof typeof AVATAR_OPTIONS
 export const AVATAR_PARTS = Object.keys(AVATAR_OPTIONS) as AvatarPart[]
-export const DEFAULT_AVATAR: AgentAvatar = { color: 'blue', skin: 'light', hair: 'short', hair_color: 'brown', face: 'smile', accessory: 'none' }
+export const DEFAULT_AVATAR: AgentAvatar = { color: 'blue', skin: 'light', hair: 'short', hair_color: 'brown', face: 'smile', accessory: 'none', special: 'none' }
 
 /** Outfit = the UI accent colours (lib/accent.ts, bright step), its collar a darker shade of it. */
-export const OUTFIT: Record<string, string> = ACCENT_HEX.dark
-export const SKIN: Record<string, string> = { light: '#ffdcc2', tan: '#e8ad7e', brown: '#b0744a', dark: '#7a4b2e', olive: '#f2c196' }
+export const OUTFIT: Record<string, string> = { ...ACCENT_HEX.dark, mint: '#2fc4a2', sky: '#3cb8f0', indigo: '#7274f6', pink: '#f068b2', graphite: '#5b6070', cream: '#e6dcc4' }
+export const SKIN: Record<string, string> = { light: '#ffdcc2', tan: '#e8ad7e', brown: '#b0744a', dark: '#7a4b2e', olive: '#f2c196', pale: '#fff0e6', deep: '#5a3622', green: '#8fd46e', blue: '#86b4f4', purple: '#b99cf0', grey: '#b3b7c2' }
+/** Alien and robot skins: shown apart in the editor, never given at random. */
+export const FANCY_SKINS = ['green', 'blue', 'purple', 'grey']
 /** Random characters: 4 in 5 have a matte or lightly matte skin, the others any of the rest. */
 export const MATTE_SKINS = ['olive', 'tan'] as const
 export const MATTE_SHARE = 0.8
-export const HAIR: Record<string, string> = { black: '#3a3444', brown: '#7c4a29', blond: '#ecc457', red: '#cc5a32', white: '#e6e6ee' }
+export const HAIR: Record<string, string> = { black: '#3a3444', brown: '#7c4a29', blond: '#ecc457', red: '#cc5a32', white: '#e6e6ee', grey: '#9a98a8', pink: '#f49ac4', blue: '#4f8ff7', green: '#4dbd70', purple: '#9b6be0' }
 const INK = '#1d1924'
 
 type Layer = { y: number; rows: string[] }
@@ -58,6 +67,9 @@ const HAIR_FRONT: Record<string, Layer> = {
   braids: L(2, '.....hhh', '....hhhh', '...hhhhh', '...hhh.h', '...h....'),
   pigtails: L(2, '.....hhh', '....hhhh', '...hhhhh', '...hhhhh', '...h....'),
   spacebuns: L(0, '..hh....', '.hhhh...', '.hhhhhhh', '...hhhhh', '...hhhhh', '...h....'),
+  wavy: L(2, '.....hhh', '....hhhh', '...hhhhh', '..hhhhhh', '..h.....', '..hh....', '...h....', '..hh....', '..h.....'),
+  undercut: L(1, '.....hhh', '....hhhh', '...hhhhh', '...jhhhh', '...j....'),
+  topknot: L(0, '......hh', '......hh', '.......h', '....hhhh', '...hhhhh', '...h....'),
   swept: L(2, '.....hhhhhh.....', '....hhhhhhhh....', '...hhhhhhhhhh...', '...hhhhhhh..h...', '...h........h...', '...h............'),
 }
 const HAIR_BACK: Record<string, Layer> = {
@@ -77,11 +89,14 @@ const HAIR_DARK: Record<string, [number, number][]> = {
   pigtails: [[2, 4], [13, 4]],
   spacebuns: [[2, 1], [13, 1]],
   swept: [[9, 3], [7, 5]],
+  wavy: [[4, 4], [11, 4], [2, 7], [13, 7]],
+  topknot: [[7, 2], [8, 2]],
 }
 
-// ---- special characters: picked as a hair style, they replace the whole head (hair, face and accessory are not
-// drawn; the outfit, the breath, the blink, the glance and the sleep stay). Never picked at random. ----
-type Special = { body: Layer; bust?: Layer; eyes: Layer; blink: Layer; asleep: Layer }
+// ---- special characters: they replace the whole head (hair, face and accessory are not drawn; the outfit, the
+// breath, the blink, the glance and the sleep stay). Never picked at random. Built in here, or made on this server
+// (<workspace>/avatars, avatars.py: same layers, its own colours), registered by registerSpecials. ----
+type Special = { body: Layer; bust?: Layer; eyes: Layer; blink?: Layer; asleep: Layer; colors?: Record<string, string> }
 export const SPECIALS: Record<string, Special> = {
   // a round green frog: eyes on top of the head, a wide smile, a light chin
   frog: {
@@ -107,6 +122,33 @@ export const SPECIALS: Record<string, Special> = {
   },
 }
 
+const CUSTOM = new Map<string, Special>()
+let customKey = ''
+let customVersion = 0
+const listeners = new Set<() => void>()
+/** The characters made on this server (GET /api/agents/specials): faces wearing one redraw when they arrive. */
+export function registerSpecials(list: CustomSpecial[]) {
+  const key = JSON.stringify(list)
+  if (key === customKey) return
+  customKey = key
+  CUSTOM.clear()
+  for (const c of list)
+    CUSTOM.set(c.id, { body: c.body, bust: c.bust, eyes: c.eyes, blink: c.blink, asleep: c.asleep || c.blink || c.eyes, colors: c.colors })
+  customVersion++
+  cache.clear()
+  partCache.clear()
+  for (const l of listeners) l()
+}
+export const subscribeSpecials = (l: () => void) => (listeners.add(l), () => void listeners.delete(l))
+export const specialsVersion = () => customVersion
+/** A built-in character (own keys only: SPECIALS['constructor'] would be Object). */
+const builtIn = (id: string): Special | undefined => (Object.hasOwn(SPECIALS, id) ? SPECIALS[id] : undefined)
+/** The special character of a face: built in, made on this server, or none (also for an id whose file is gone). */
+export const specialOf = (id: string | undefined): Special | undefined => (!id || id === 'none' ? undefined : builtIn(id) || CUSTOM.get(id))
+/** A face wearing a character made on this server (not built in). */
+export const isCustomSpecial = (id: string | undefined) => !!id && id !== 'none' && !builtIn(id)
+export const customSpecials = () => [...CUSTOM.keys()]
+
 // ---- faces: eyes (rows 6-8, hidden by the blink) and mouth (rows 9-11): a free row between them, and between
 // the eyes and the fringe (checked for every face x hair) ----
 const EYES: Record<string, Layer> = {
@@ -119,6 +161,8 @@ const EYES: Record<string, Layer> = {
   grin: L(7, '.....k..', '.....k..'),
   cheeky: L(7, '.....k..', '....k.k.'),
   calm: L(7, '....k.k.', '.....k..'),
+  angry: L(6, '...k....', '....kk..', '.....k..'),
+  cool: L(7, '...kkkkk', '....kkk.'),
 }
 const MOUTHS: Record<string, Layer> = {
   smile: L(10, '......k.', '.......k'),
@@ -130,6 +174,8 @@ const MOUTHS: Record<string, Layer> = {
   grin: L(10, '.....kkk', '......ww'),
   cheeky: L(10, '......kkkk......', '........rr......'),
   calm: L(10, '......kk'),
+  angry: L(10, '......kk', '.....k..'),
+  cool: L(10, '.......k', '......kk'),
 }
 /** the eyes closed, for the blink (none for the faces whose eyes are closed already) */
 const BLINK: Record<string, Layer> = {
@@ -138,6 +184,9 @@ const BLINK: Record<string, Layer> = {
   wink: L(8, '....kk....kk....'),
   surprised: L(8, '....kk..'),
   grin: L(8, '....kk..'),
+  angry: L(8, '....kk..'),
+  // sunglasses: nothing changes when it blinks
+  cool: L(7, '...kkkkk', '....kkk.'),
 }
 /** the eyes of a character asleep (an agent that is off) */
 const ASLEEP = L(8, '....kk..')
@@ -149,9 +198,16 @@ const ACCESSORY: Record<string, Layer> = {
   cap: L(1, '.....aaa', '....aaaa', '....aaaw', '...aaaaa', '..AAAAAA'),
   crown: L(0, '.....y.y', '.....yyy', '.....yyr'),
   antenna: L(0, '..........aa....', '..........aa....', '..........g.....'),
+  tophat: L(0, '.....ggg', '.....ggg', '.....aaa', '...ggggg'),
+  bow: L(1, '..........aa.aa.', '...........aAa..', '..........aa.aa.'),
+  halo: L(0, '....yyyy'),
+  flower: L(2, '............m...', '...........mym..', '............m...'),
+  mustache: L(9, '......jj', '.....j..'),
+  // above the neck: it nods with the head
+  beard: L(9, '...h....', '...hh...', '....hhh.'),
 }
 /** accessories that hide the hair above this row */
-const COVER: Record<string, number> = { cap: 6 }
+const COVER: Record<string, number> = { cap: 6, tophat: 4 }
 
 const rowOf = (r: string) => (r.length === GRID ? r : r + [...r].reverse().join(''))
 
@@ -173,11 +229,15 @@ function darken(hex: string, amount: number): string {
 }
 
 function palette(a: AgentAvatar): Record<string, string> {
+  return { ...basePalette(a), ...specialOf(a.special)?.colors }
+}
+function basePalette(a: AgentAvatar): Record<string, string> {
   const c = OUTFIT[a.color]
   const s = SKIN[a.skin]
   return {
     o: INK, k: INK, w: '#ffffff', r: '#e5484d', g: '#3f3a4a', G: '#6f6a7c',
-    s, b: a.skin === 'dark' || a.skin === 'brown' ? '#d97b7b' : '#f7a7a7',
+    // the cheeks: pink on human skins, a deeper shade of the skin on alien ones
+    s, b: FANCY_SKINS.includes(a.skin) ? darken(s, 0.16) : a.skin === 'dark' || a.skin === 'brown' || a.skin === 'deep' ? '#d97b7b' : '#f7a7a7',
     h: HAIR[a.hair_color], j: darken(HAIR[a.hair_color], 0.25),
     c, C: darken(c, 0.28), a: c, A: darken(c, 0.28),
     y: '#f5c518', Y: '#c99a06',
@@ -210,19 +270,33 @@ function grey(hex: string): string {
   return `#${l.toString(16).padStart(2, '0').repeat(3)}`
 }
 
+/** Ink ('o') in every empty cell next to a filled one (4 neighbours). */
+function outline(g: (string | null)[]) {
+  const filled = g.slice()
+  const at = (x: number, y: number) => x >= 0 && x < GRID && y >= 0 && y < GRID && !!filled[y * GRID + x]
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++) if (!filled[y * GRID + x] && (at(x + 1, y) || at(x - 1, y) || at(x, y + 1) || at(x, y - 1))) g[y * GRID + x] = 'o'
+}
+
 const cache = new Map<string, Pixels>()
+
+function mainLetter(l: Layer): string {
+  const n = new Map<string, number>()
+  for (const r of l.rows) for (const c of rowOf(r)) if (c !== '.' && c !== 'k') n.set(c, (n.get(c) || 0) + 1)
+  return [...n].sort((x, y) => y[1] - x[1])[0]?.[0] || 's'
+}
 
 /** The runs of pixels (one <rect> each) of a character; `sleep` closes its eyes and greys it (an agent that is
  *  off). Cached: lists draw the same faces often. */
 export function pixelsOf(a: AgentAvatar, sleep = false): Pixels {
-  const key = `${AVATAR_PARTS.map((k) => a[k]).join('.')}:${sleep ? 1 : 0}`
+  const key = `${AVATAR_PARTS.map((k) => a[k]).join('.')}:${sleep ? 1 : 0}:${customVersion}`
   const hit = cache.get(key)
   if (hit) return hit
   const pal = palette(a)
   if (sleep) for (const k in pal) if (k !== 'o' && k !== 'k') pal[k] = grey(pal[k])
   const blank = (): (string | null)[] => Array(GRID * GRID).fill(null)
   const g = blank()
-  const sp = SPECIALS[a.hair]
+  const sp = specialOf(a.special)
   // closed eyes on row 8 sit under the bottom of the frame (wiped below): with glasses, one row up, inside the lenses
   const inGlasses = (l: Layer | undefined) => (l && a.accessory === 'glasses' && l.y === 8 ? { ...l, y: 7 } : l)
   const eyes = blank()
@@ -243,21 +317,20 @@ export function pixelsOf(a: AgentAvatar, sleep = false): Pixels {
     paint(eyes, inGlasses(sleep ? ASLEEP : EYES[a.face]))
     paint(g, ACCESSORY[a.accessory])
   }
-  // How far the eyes can glance: every open-eye pixel must land on skin or an eye white (the blink stays in place).
+  // How far the eyes can glance: every open-eye pixel must land on skin or an eye white (the blink stays in place);
+  // on a special character, also on its main colour (the most used letter of its head).
+  const onFace = ['s', 'b', 'w', 'f', ...(sp ? [mainLetter(sp.body)] : [])]
   const glance = (dx: number) => {
     for (let i = 0; i < eyes.length; i++) {
       if (!eyes[i]) continue
       const x = (i % GRID) + dx
-      if (x < 0 || x >= GRID || !['s', 'b', 'w', 'f'].includes(g[i + dx] || '') || (g[i] === 'w' && g[i + dx] !== 'w')) return 0
+      if (x < 0 || x >= GRID || !onFace.includes(g[i + dx] || '') || (g[i] === 'w' && g[i + dx] !== 'w')) return 0
     }
     return 1
   }
   const look: [number, number] = [glance(-1), glance(1)]
   // Ink outline around the silhouette (4 neighbours), so the character reads on any background.
-  const filled = g.slice()
-  const at = (x: number, y: number) => x >= 0 && x < GRID && y >= 0 && y < GRID && !!filled[y * GRID + x]
-  for (let y = 0; y < GRID; y++)
-    for (let x = 0; x < GRID; x++) if (!filled[y * GRID + x] && (at(x + 1, y) || at(x - 1, y) || at(x, y + 1) || at(x, y - 1))) g[y * GRID + x] = 'o'
+  outline(g)
   const blink = blank()
   if (!sleep) paint(blink, sp ? sp.blink : inGlasses(BLINK[a.face]))
   // the outline only fills empty cells: the glasses' cells are the same as before it
@@ -276,13 +349,16 @@ export function avatarSvg(a: AgentAvatar, sleep = false): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${GRID} ${GRID}" shape-rendering="crispEdges">${rects}</svg>`
 }
 
+const ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 const pick = (part: AvatarPart, v: string | undefined): string =>
-  (AVATAR_OPTIONS[part] as readonly string[]).includes(v || '') ? v! : DEFAULT_AVATAR[part]
+  (AVATAR_OPTIONS[part] as readonly string[]).includes(v || '') || (part === 'special' && ID_RE.test(v || '')) ? v! : DEFAULT_AVATAR[part]!
 
 /** Every part checked (an unknown value falls back to the default). */
 export function normalize(a?: Partial<AgentAvatar> | null): AgentAvatar {
   const out = {} as AgentAvatar
-  for (const k of AVATAR_PARTS) out[k] = pick(k, a?.[k])
+  // saved before 2.1.0: the special characters were hair styles
+  const old = a?.hair && builtIn(a.hair) && (!a.special || a.special === 'none') ? { ...a, special: a.hair, hair: undefined } : a
+  for (const k of AVATAR_PARTS) out[k] = pick(k, old?.[k])
   return out
 }
 
@@ -290,7 +366,7 @@ export function normalize(a?: Partial<AgentAvatar> | null): AgentAvatar {
 export function projectColor(project: string): string {
   let h = 0x811c9dc5
   for (let i = 0; i < project.length; i++) h = Math.imul(h ^ project.charCodeAt(i), 0x01000193) >>> 0
-  return AVATAR_OPTIONS.color[h % AVATAR_OPTIONS.color.length]
+  return PROJECT_COLORS[h % PROJECT_COLORS.length]
 }
 
 /** A random character; `color` = its outfit (its project's: useProjectColorOf in layout.tsx). Accessories stay rare
@@ -299,11 +375,67 @@ export function randomAvatar(color?: string): AgentAvatar {
   const r = <K extends AvatarPart>(k: K): string => AVATAR_OPTIONS[k][Math.floor(Math.random() * AVATAR_OPTIONS[k].length)]
   const out = {} as AgentAvatar
   for (const k of AVATAR_PARTS) out[k] = r(k)
-  while (SPECIALS[out.hair]) out.hair = r('hair')
-  const others = AVATAR_OPTIONS.skin.filter((s) => !(MATTE_SKINS as readonly string[]).includes(s))
+  out.special = 'none'
+  while (FANCY_HAIR.includes(out.hair_color)) out.hair_color = r('hair_color')
+  const others = AVATAR_OPTIONS.skin.filter((s) => !(MATTE_SKINS as readonly string[]).includes(s) && !FANCY_SKINS.includes(s))
   const pool: readonly string[] = Math.random() < MATTE_SHARE ? MATTE_SKINS : others
   out.skin = pool[Math.floor(Math.random() * pool.length)]
   if (Math.random() < 0.5) out.accessory = 'none'
   if (color) out.color = color
+  return out
+}
+
+/** One part drawn alone, for the picker (AvatarEditor): `runs` = the part, outlined; `ghost` = the head it sits on,
+ *  drawn faint by the caller; `box` = [x, y, size] of the square to show (the part cropped, 1 pixel of margin).
+ *  Hair: the hair alone; face: the face area of the head; accessory: the accessory alone; special: its whole head.
+ *  `none` = only the ghost. Hair, accessories and specials keep the frame of the whole head. */
+export type PartPixels = { runs: Run[]; ghost: Run[]; box: [number, number, number] }
+const partCache = new Map<string, PartPixels>()
+export function partPixels(part: 'hair' | 'face' | 'accessory' | 'special', opt: string, a: AgentAvatar): PartPixels {
+  const key = `${part}:${opt}:${a.skin}.${a.hair_color}.${a.color}:${customVersion}`
+  const hit = partCache.get(key)
+  if (hit) return hit
+  const pal = palette({ ...a, [part]: opt })
+  const blank = (): (string | null)[] => Array(GRID * GRID).fill(null)
+  const g = blank()
+  const ghost = blank()
+  const sp = part === 'special' ? specialOf(opt) : undefined
+  if (sp) (paint(g, sp.body), paint(g, sp.eyes))
+  else if (part === 'special') paint(ghost, HEAD)
+  else if (part === 'hair') {
+    paint(ghost, HEAD)
+    paint(g, HAIR_BACK[opt])
+    paint(g, HAIR_FRONT[opt])
+    for (const [x, y] of HAIR_DARK[opt] || []) if (g[y * GRID + x] === 'h') g[y * GRID + x] = 'j'
+  } else if (part === 'face') {
+    paint(g, HEAD)
+    paint(g, BLUSH)
+    paint(g, MOUTHS[opt])
+    paint(g, EYES[opt])
+  } else {
+    paint(ghost, HEAD)
+    paint(g, ACCESSORY[opt])
+  }
+  const empty = g.every((c) => !c)
+  if (part !== 'face') outline(g)
+  // the face: only the rows of the face (brows to chin), the rest of the head is not the part
+  if (part === 'face') for (let i = 0; i < g.length; i++) if (i < 5 * GRID || i >= 12 * GRID) g[i] = null
+  // hair and accessories: the whole head, the same frame on every tile (sizes compare); the face: cropped
+  const box = part === 'accessory' ? ([1, -1, 14] as [number, number, number]) : part !== 'face' ? ([0, -1, GRID] as [number, number, number]) : (() => {
+    const src = empty ? ghost : g
+    let x0 = GRID, y0 = GRID, x1 = -1, y1 = -1
+    src.forEach((c, i) => {
+      if (!c) return
+      const x = i % GRID, y = Math.floor(i / GRID)
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y)
+    })
+    const size = Math.max(7, Math.min(GRID, Math.max(x1 - x0, y1 - y0) + 3))
+    const fit = (lo: number, hi: number) => Math.max(0, Math.min(GRID - size, Math.round((lo + hi + 1) / 2 - size / 2)))
+    return [fit(x0, x1), fit(y0, y1), size] as [number, number, number]
+  })()
+  // the ghost only where the part leaves room
+  for (let i = 0; i < ghost.length; i++) if (g[i]) ghost[i] = null
+  const out = { runs: runs(g, pal), ghost: runs(ghost.map((c) => (c ? 'G' : null)), pal), box }
+  partCache.set(key, out)
   return out
 }

@@ -28,9 +28,8 @@ os.environ["MAXXING_SHORT_TITLES"] = "0"           # no background title call (t
 os.environ["MAXXING_SEARCH_LOOP"] = "0"            # no background index refresh racing the tests (a query refreshes)
 os.environ["MAXXING_PRWATCH_LOOP"] = "0"           # no pull request watch in the background (tests call prwatch.scan)
 # run from a Claude session started by Harness: its turn variables would pass through to the fake `claude`
-for _var in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-             "MAXXING_SESSION"):                   # the session of the turn running the tests: never theirs
-    os.environ.pop(_var, None)
+for _var in [v for v in os.environ if v.startswith(("CLAUDE_CODE_", "ANTHROPIC_"))] + ["MAXXING_SESSION"]:
+    os.environ.pop(_var, None)                     # sub-agent model, sign-in, the session of the turn: never theirs
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -53,13 +52,20 @@ def _never_the_real_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(cleanup, "_sh", lambda cmd, timeout=120, **_: "")    # never vacuum the real journal / apt cache
     monkeypatch.setattr(cleanup, "APT_CACHE", fake / "apt-archives")
     monkeypatch.setattr(cleanup, "JOURNAL_DIRS", (fake / "journal",))     # never read the real journal
-    monkeypatch.setattr(cleanup, "_last", {"at": 0.0, "parts": None})   # a scan of another test's disk
+    monkeypatch.setattr(cleanup, "_last", {"at": 0.0, "parts": None, "gen": 0})   # a scan of another test's disk
     monkeypatch.setattr(cpu, "SLICE_DIR", fake / "systemd-system")      # the CPU priority slices (uninstall removes them)
     monkeypatch.setattr(deps, "LINK_DIR", fake / "usr-local-bin")
     monkeypatch.setattr(deps, "root_home", lambda: fake / "root-home")
     monkeypatch.setattr(cmd_core, "F2B_JAIL", fake / "fail2ban" / "harness-maxxing.local")
     monkeypatch.setattr(cmd_core, "CADDY_ADMIN_DROPIN", fake / "caddy.service.d" / "harness-maxxing-admin.conf")
     monkeypatch.setattr(cmd_core, "FSTAB", fake / "fstab")
+    monkeypatch.setenv("MAXXING_APPS_DIR", str(fake / "srv-apps"))             # Docker apps (infra/docker.py)
+    monkeypatch.setenv("MAXXING_DOCKER_BIN", str(fake / "no-docker"))
+    monkeypatch.setenv("MAXXING_DOCKER_DAEMON_JSON", str(fake / "docker-daemon.json"))
+    monkeypatch.setenv("MAXXING_MAILSERVER_DIR", str(fake / "mail-server"))       # the mail server (mailserver/)
+    monkeypatch.setenv("MAXXING_MAILSERVER_ETC", str(fake / "mail-etc"))
+    monkeypatch.setenv("MAXXING_MAILSERVER_DRY", "1")
+    monkeypatch.setenv("MAXXING_CADDY_CERTS", str(fake / "caddy-certs"))
     from maxxing import memory_review       # no model call for a memory review after the agent runs of other tests
     monkeypatch.setattr(memory_review, "_ask", lambda system, payload, model: ({}, 0.0, "off in tests"))
 

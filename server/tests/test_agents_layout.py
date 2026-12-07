@@ -18,7 +18,7 @@ def test_store_tolerant_read_and_unknown_fields(mx):
     assert agents.load_layout() == {"projects": [], "colors": {}, "agents": {}}
     f.write_text("{nope")                                               # damaged = empty
     assert agents.load_layout()["projects"] == []
-    f.write_text(json.dumps({"projects": ["acme", "Bad Name", "acme", 3, "zeta"], "colors": {"acme": "rose", "zeta": "pink"},
+    f.write_text(json.dumps({"projects": ["acme", "Bad Name", "acme", 3, "zeta"], "colors": {"acme": "rose", "zeta": "neon"},
                              "agents": {"acme": [A, "projects/other/topics/x/agents/y", A, B], "zeta": "x"}, "future": 1}))
     lay = agents.load_layout()
     assert lay["projects"] == ["acme", "zeta"] and lay["colors"] == {"acme": "rose"}
@@ -35,7 +35,7 @@ def test_endpoints_validate(client, topic):
     assert r.status_code == 200, r.text
     assert r.json() == {"projects": ["acme", "general"], "colors": {"acme": "violet"}, "agents": {"acme": [B, A]}}
     assert client.get("/api/agents/layout").json()["agents"] == {"acme": [B, A]}
-    for bad in ([1], {"projects": "acme"}, {"projects": ["../x"]}, {"colors": {"acme": "pink"}}, {"colors": []},
+    for bad in ([1], {"projects": "acme"}, {"projects": ["../x"]}, {"colors": {"acme": "neon"}}, {"colors": []},
                 {"agents": {"acme": ["projects/other/topics/x/agents/y"]}}, {"agents": {"acme": "x"}}, {"projects": ["acme\n"]},
                 {"projects": [f"p{i}" for i in range(agents.MAX_LAYOUT_PROJECTS + 1)]}):
         r = client.put("/api/agents/layout", json=bad)

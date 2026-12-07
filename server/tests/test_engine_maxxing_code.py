@@ -134,3 +134,192 @@ def test_its_providers_are_key_providers_harness_lists():
     ids = {p["id"] for p in providers.KEY_PROVIDERS}
     assert set(mc.PROVIDERS) <= ids
     assert {p["id"] for p in providers.for_engine("maxxing-code")} == set(mc.PROVIDERS)
+
+
+# ---- at the level of Claude Code: pictures, effort, inject, sub-agents, approvals, questions, plan mode -----------
+def _approval_file(mx, timeout: int = 30) -> tuple[Path, Path]:
+    """The MCP config of Harness's approval server (as runner.approval_config writes it) and its folder."""
+    folder = mx["tmp"] / "approvals"
+    f = mx["tmp"] / "approval.json"
+    f.write_text(json.dumps({"mcpServers": {"maxxing-approval": {
+        "type": "stdio", "command": sys.executable, "args": ["-I", "approval_mcp.py"],
+        "env": {"MAXXING_APPROVAL_DIR": str(folder), "MAXXING_SESSION": "s", "MAXXING_AGENT_PATH": "",
+                "MAXXING_APPROVAL_TIMEOUT": str(timeout)}}}}))
+    return f, folder
+
+
+def _answering(folder: Path, status: str, message: str = ""):
+    """A thread that answers the first approval request written in `folder` like the user's Allow / Deny; the
+    request it saw is kept in the returned list."""
+    import threading
+    import time
+    seen: list = []
+
+    def run() -> None:
+        end = time.time() + 60
+        while time.time() < end:
+            for f in folder.glob("*.json") if folder.is_dir() else []:
+                d = json.loads(f.read_text() or "{}")
+                if d.get("status") == "pending":
+                    seen.append(d)
+                    f.write_text(json.dumps({**d, "status": status, "message": message}))
+                    return
+            time.sleep(0.1)
+    threading.Thread(target=run, daemon=True).start()
+    return seen
+
+
+def test_attached_pictures_go_as_image_blocks_only_from_the_turns_folder(mx):
+    (mx["ws"] / "attachments").mkdir()
+    pic = mx["ws"] / "attachments" / "shot.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    out = mx["tmp"] / "elsewhere.jpg"
+    out.write_bytes(b"\xff\xd8\xfffake")
+    text = f"what is it?\n\nAttached files:\n- {pic}\n- {out}\n- {mx['ws'] / 'notes.txt'}"
+    evs, call, _ = _run(mx, text)
+    assert evs[-1]["ok"] and call["blocks"] == ["text", "image"] and call["images"] == ["image/png"]
+    _, call, _ = _run(mx, "no pictures", thread="t-2")
+    assert call["blocks"] == ["text"]
+
+
+def test_the_effort_goes_with_the_session(mx):
+    _, call, _ = _run(mx, "hello", effort="max")
+    assert call["meta"]["maxxing-code"]["effort"] == "max"
+    _, call, _ = _run(mx, "hello", thread="t-2", effort="xhigh")      # a level it does not have: the nearest
+    assert call["meta"]["maxxing-code"]["effort"] == "high"
+    _, call, _ = _run(mx, "hello", thread="t-3")
+    assert "effort" not in call["meta"]["maxxing-code"]
+    assert mc.CAPS["effort"] == ["low", "medium", "high", "max"]
+
+
+def test_a_message_written_during_the_turn_is_added_to_it(mx):
+    import time
+    store = mx["tmp"] / "fake-mxcode"
+    store.mkdir(exist_ok=True)
+    start = contract.cmd_start(contract.TurnSpec(session="s", cwd=str(mx["ws"]), thread="t-i", stream=True,
+                                                 model="openrouter/test/model"))
+    env = {**os.environ, "MAXXING_STATE": str(mx["state"]), "OPENROUTER_API_KEY": "sk-or-turn",
+           "MAXXING_CODE_BIN": str(TESTS / "fake_maxxing_code.py"), "FAKE_MXCODE_DIR": str(store)}
+    p = subprocess.Popen([sys.executable, "-m", "maxxing.engines", "maxxing-code"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=mx["ws"], env=env)
+    p.stdin.write(start + contract.cmd_message("WAIT for more"))
+    p.stdin.flush()
+    end = time.time() + 30
+    while not (store / "calls.jsonl").exists() and time.time() < end:
+        time.sleep(0.05)
+    p.stdin.write(contract.cmd_message("and paint it blue"))
+    p.stdin.flush()
+    out, err = p.communicate(timeout=60)
+    evs = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
+    assert [e["type"] for e in evs].count("result") == 1 and evs[-1]["ok"], (evs, err)
+    assert [e["text"] for e in evs if e["type"] == "assistant"] == ["Done, with: and paint it blue"]
+    calls = [json.loads(x) for x in (store / "calls.jsonl").read_text().splitlines()]
+    assert len({c["prompt"] for c in calls}) == 1                         # one turn: no second prompt of its own
+
+
+def test_the_topics_agents_become_its_sub_agent_types(mx):
+    subs = {"reviewer": {"description": "Reviewer: reads\nthe diff", "prompt": "Review the change.",
+                         "tools": ["Read", "Grep", "Bash(git diff:*)", "mcp__x__y"], "model": "openrouter/a/b"},
+            "writer": {"description": "Writer", "prompt": "Write.", "model": "sonnet"}}
+    _, call, _ = _run(mx, "hello", subagents=subs)
+    agents = Path(call["home"]) / "agents"
+    r = (agents / "reviewer.md").read_text()
+    assert r.startswith("---\nname: reviewer\ndescription: Reviewer: reads the diff\n")
+    assert "tools: read, grep, glob, bash\n" in r and "model: openrouter/a/b\n" in r and r.endswith("Review the change.\n")
+    assert "model:" not in (agents / "writer.md").read_text() and "tools:" not in (agents / "writer.md").read_text()
+    _run(mx, "again", fresh=False)                                       # turned off since: gone
+    assert not agents.exists()
+
+
+def test_mode_ask_asks_the_user_through_harness_approvals(mx):
+    cfg, folder = _approval_file(mx)
+    seen = _answering(folder, "allow")
+    evs, call, p = _run(mx, "TOOL please", mode="default", approval_tool="mcp__maxxing-approval__approve",
+                        mcp_configs=[str(cfg)])
+    assert call["meta"]["maxxing-code"]["mode"] == "default" and call["asked"] and call["allowed"] is True, p.stderr
+    assert (mx["ws"] / "fake.txt").exists() and evs[-1]["ok"]
+    assert seen[0]["tool"] == "write" and seen[0]["tool_kind"] == "write" and seen[0]["session"] == "s"
+    assert not any(s.get("name") == "maxxing-approval" for s in call["servers"])    # never one of its tools
+    (mx["ws"] / "fake.txt").unlink()
+    _answering(folder, "deny", "not now")
+    _, call, _ = _run(mx, "TOOL please", thread="t-2", mode="default", approval_tool="mcp__maxxing-approval__approve",
+                      mcp_configs=[str(cfg)])
+    assert call["allowed"] is False and not (mx["ws"] / "fake.txt").exists()
+
+
+def test_a_mode_that_asks_without_anybody_to_answer_refuses(mx, monkeypatch):
+    monkeypatch.setenv("MAXXING_SANDBOX_WRITABLE", str(mx["tmp"] / "fake-mxcode"))      # its calls, from the walls
+    _, call, _ = _run(mx, "TOOL please", mode="acceptEdits")
+    assert call["meta"]["maxxing-code"]["mode"] == "accept-edits" and call["allowed"] is False
+    evs, call, p = _run(mx, "TOOL please", thread="t-2", mode="acceptEdits",
+                      policy=contract.Policy(walled=True, write=[str(mx["ws"])]))
+    assert call["meta"]["maxxing-code"]["mode"] == "bypass", (evs, p.stderr)              # inside Harness's walls: asks nothing
+
+
+def test_pre_allowed_tools_are_written_as_its_allow_rules_but_never_in_plan_mode(mx):
+    _, call, _ = _run(mx, "hello", mode="default", tools_free=["Bash(npm test:*)", "mcp(maxxing-browser)"],
+                      policy=contract.Policy(allow=["edit(src/**)"]))
+    perms = json.loads(call["files"]["settings.json"])["permissions"]
+    assert perms["allow"] == ["Bash(npm test:*)", "mcp__maxxing-browser", "Edit(src/**)"]
+    _, call, _ = _run(mx, "hello", thread="t-2", mode="plan", tools_free=["Bash(npm test:*)"])
+    assert "allow" not in json.loads(call["files"]["settings.json"])["permissions"]
+
+
+def test_a_question_is_asked_and_the_answer_named_in_the_reason_is_picked(mx):
+    cfg, folder = _approval_file(mx)
+    seen = _answering(folder, "deny", "blue")
+    evs, call, _ = _run(mx, "ASK me", mode="default", approval_tool="mcp__maxxing-approval__approve",
+                        mcp_configs=[str(cfg)])
+    assert call["question"] == {"outcome": "selected", "optionId": "answer-1"} and evs[-1]["ok"]
+    assert seen[0]["tool_kind"] == "ask_user" and seen[0]["input"]["options"] == ["Red", "Blue"]
+    assert seen[0]["input"]["question"] == "Which one?"
+
+
+def test_a_plan_mode_turn_ends_with_its_plan_as_the_answer(mx):
+    evs, call, _ = _run(mx, "PLAN it", mode="plan")
+    assert call["meta"]["maxxing-code"]["mode"] == "plan" and call["plan"] == {"outcome": "cancelled"}
+    res = evs[-1]
+    assert res["ok"] and res["stop_reason"] != "interrupted"
+    assert "1. Do it" in [e["text"] for e in evs if e["type"] == "assistant"]
+    assert any(e["type"] == "tool_use" and e["kind"] == "plan" for e in evs)
+
+
+def test_its_row_is_at_the_level_of_claude_code():
+    from maxxing import engines
+    mine, claude = engines.caps("maxxing-code"), engines.caps("claude-code")
+    for k in ("inject", "aside", "plan_mode", "approvals", "images", "subagents", "ask_user", "steer", "resume"):
+        assert mine[k] == claude[k] is True, k
+    assert set(mine["modes"]) == set(claude["modes"])
+    for m in ("default", "acceptEdits", "plan"):
+        assert engines.unsupported("maxxing-code", mode=m) == ""
+    assert engines.unsupported("maxxing-code", plan=True, approvals=True) == ""
+
+
+def test_a_side_question_reads_a_copy_of_the_thread_and_writes_nothing_to_it(mx, monkeypatch):
+    monkeypatch.setenv("MAXXING_CODE_BIN", str(TESTS / "fake_maxxing_code.py"))
+    store = mx["tmp"] / "fake-mxcode"
+    monkeypatch.setenv("FAKE_MXCODE_DIR", str(store))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-turn")
+    _run(mx, "hello", thread="t-s")
+    home = mx["state"] / "engines" / "maxxing-code" / "homes" / "t-s"
+    before = {f.name: f.read_text() for f in (home / "sessions").iterdir()}
+    from maxxing import engines
+    res = engines.driver("maxxing-code").fork_ask("t-s", "what did I say?", cwd=str(mx["ws"]),
+                                                  model="openrouter/test/model", timeout=60)
+    assert res["ok"] and res["text"] == "Fake mxcode answer to: what did I say?", res
+    assert res["cost"] == 0.0015
+    fork = json.loads((store / "forks.jsonl").read_text().splitlines()[-1])
+    assert fork["from"] + ".json" in before and fork["home"] != str(home)              # forked in a home of its own
+    call = json.loads((store / "calls.jsonl").read_text().splitlines()[-1])
+    assert call["meta"]["maxxing-code"]["mode"] == "plan" and call["cwd"] == str(mx["ws"])
+    assert {f.name: f.read_text() for f in (home / "sessions").iterdir()} == before     # the thread untouched
+    assert not Path(fork["home"]).exists()                                  # nothing kept
+    gone = engines.driver("maxxing-code").fork_ask("t-none", "x", cwd=str(mx["ws"]), timeout=60)
+    assert not gone["ok"] and engines.driver("maxxing-code").start_failure(1, gone["error"], []) == "thread_lost"
+
+
+def test_a_side_question_on_a_version_that_cannot_fork_says_to_update(mx, monkeypatch):
+    from maxxing import engines
+    monkeypatch.setattr(mc, "version_of_binary", lambda: "0.5.1")
+    res = engines.driver("maxxing-code").fork_ask("t-1", "x", cwd=str(mx["ws"]))
+    assert not res["ok"] and "0.6.0" in res["error"] and "maxxing-code update" in res["error"]

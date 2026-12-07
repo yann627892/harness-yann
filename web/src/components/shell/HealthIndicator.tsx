@@ -77,7 +77,7 @@ function IssueList({ issues }: { issues: Health['issues'] }) {
           {issues.map((i) => (
             <li key={i.id || i.code} className={cn('group flex items-start gap-2 text-[13px]', i.seen && 'text-muted-foreground')}>
               {i.seen ? <Check className="mt-0.5 size-3.5 shrink-0" /> : i.level === 'error' ? <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-destructive" /> : i.level === 'warn' ? <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" /> : <Info className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />}
-              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{i.text}</span>
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={i.detail}>{i.text}</span>
               {i.id && (
                 <Tooltip content={i.seen ? t('health.unsee') : t('health.seenHint')}>
                   <button
@@ -146,7 +146,7 @@ const alertHover = {
 
 /** The bottom of the sidebar: CPU / RAM / disk, then the Claude quota under them.
  *  - Folded bar: three tiny meters (icon + short bar) and the health dot, then the Claude ring (the sparkle as a faint watermark inside).
- *  - Unfolded / pinned: the status line (a short sentence with its dot, `mood.ts`: "All good", "Running hot! CPU at
+ *  - Unfolded / pinned: the status line (a short sentence with its dot, `mood.ts`: "All good", "CPU at
  *    92%", a problem in its alert colour; two lines at most) over CPU / RAM /
  *    disk in three columns, then the ring with "Claude quota · Max" and "5 h 47 % · Week 12 %".
  *  Each part keeps the same height folded or not, so nothing above it moves when the bar unfolds. The health line (folded:
@@ -154,7 +154,7 @@ const alertHover = {
  *  a problem is open it opens the problems window (`IssuesDialog`) instead,
  *  the meters to Settings -> System, the Claude entry to Settings -> Stats. Under it, the theme and
  *  presentation mode (`SidebarLook`). Same elements folded or not, so the keyboard focus survives folding. */
-export function StatusBlock({ collapsed, lead, tail }: { collapsed?: boolean; /** unfolded: Settings, the first icon of the last line */ lead?: React.ReactNode; /** unfolded: Help, at its end */ tail?: React.ReactNode }) {
+export function StatusBlock({ collapsed, lead, tail }: { collapsed?: boolean; /** unfolded: Apps, the first icon of the last line */ lead?: React.ReactNode; /** unfolded: Help and Settings, at its end */ tail?: React.ReactNode }) {
   const t = useT()
   const s = useStatusLine()
   const rows = useHealthRows()
@@ -297,10 +297,10 @@ export function StatusBlock({ collapsed, lead, tail }: { collapsed?: boolean; /*
   )
 }
 
-/** The very bottom of the sidebar, under the Claude quota. Unfolded, one line of four icons in the middle (names in
- *  tooltips): Settings (`lead`, a page), a sun / moon that switches between light and dark (it shows the theme on
+/** The very bottom of the sidebar, under the Claude quota. Unfolded, one line of icons in the middle (names in
+ *  tooltips): Apps (`lead`), a sun / moon that switches between light and dark (it shows the theme on
  *  screen; "System" stays in Settings -> Appearance), the eye of presentation mode (crossed out and tinted while on)
- *  and Help (`tail`). Folded: the sun / moon and the eye one under the other
+ *  then Help and Settings (`tail`). Folded: the sun / moon and the eye one under the other
  *  (Help and Settings keep their rows above). */
 function SidebarLook({ collapsed, lead, tail }: { collapsed?: boolean; lead?: React.ReactNode; tail?: React.ReactNode }) {
   const t = useT()
@@ -465,6 +465,14 @@ function IssuesDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
         </span>
         <div className="grid min-w-0 flex-1 gap-2">
           <p className="pt-1.5 text-sm leading-snug [overflow-wrap:anywhere]">{i.text}</p>
+          {i.detail && (
+            <details data-testid="issue-detail" className="group -mt-1 text-xs text-muted-foreground">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="size-3 transition-transform group-open:rotate-90" /> {t('health.more')}
+              </summary>
+              <p className="mt-1 leading-snug [overflow-wrap:anywhere]">{i.detail}</p>
+            </details>
+          )}
           <div className="flex flex-wrap gap-2">
             {to && !i.seen && (
               <Button asChild size="sm" variant="outline" onClick={() => onOpenChange(false)}>

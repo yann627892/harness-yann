@@ -331,10 +331,12 @@ _NOT_A_REQUEST = ("(ref IS NULL OR NOT (" + " OR ".join(f"ref LIKE '{p}%'" for p
 
 
 def agent_alerts(path: str) -> int:
-    """Open, unread alerts about this agent other than its requests (those are its `waiting` count)."""
+    """Open, unread problems of this agent (warning or error: a failed run, a limit reached, a broken agent.json) other
+    than its requests (those are its `waiting` count). Notices (a memory bullet added, its schedules changed) are info:
+    they stay in the feed but are not a problem, so no red badge."""
     with _conn() as c:
         return c.execute("SELECT COUNT(*) FROM events WHERE agent=? AND resolved IS NULL AND read=0 AND "
-                         + _NOT_A_REQUEST, (path,)).fetchone()[0]
+                         "level IN ('warning', 'error') AND " + _NOT_A_REQUEST, (path,)).fetchone()[0]
 
 
 def read_agent_alerts(path: str) -> int:
@@ -437,12 +439,19 @@ def act(event_id: int, action: str, by: str = "web") -> dict:
         bus.invalidate("feed")
         if changed and ev.get("ref") and by != "telegram":       # Telegram edits its own message after the tap
             _alert_out(get(event_id) or ev, new=False)            # its Seen button goes
+        if changed:
+            _agent_failures_read([get(event_id) or ev])
     return get(event_id) or ev
 
 
 def _alert_out(ev: dict, new: bool) -> bool:
     """Hand an alert to Telegram's `post_alert` / `update_alert` when that bridge has them (in a thread: never blocks
-    the caller). False when it does not: the caller keeps the older way."""
+    the caller). False when it does not: the caller keeps the older way. The other messaging apps get it too."""
+    try:
+        from .messaging import notify as mx
+        mx.feed_alert({**ev, "telegram": _alert_rule(ev)}, new)
+    except Exception:  # noqa: BLE001 - the other apps are optional
+        log.exception("feed: messaging alert failed")
     try:
         from .telegram import gateway
     except Exception:  # noqa: BLE001 - Telegram is optional
@@ -671,11 +680,24 @@ def mark_read(ids: list[int] | None = None, source: str | None = None, everythin
                                            "AND resolved IS NULL" + where, args)]
             c.execute("UPDATE events SET read=1 WHERE read=0" + where, args)
     bus.invalidate("feed")
-    for i in out:
-        ev = get(i)
-        if ev:
-            _alert_out(ev, new=False)
+    read = [ev for ev in map(get, out) if ev]
+    for ev in read:
+        _alert_out(ev, new=False)
+    _agent_failures_read(read)
     return unread_count()
+
+
+def _agent_failures_read(events: list[dict]) -> None:
+    """An agent's "run failed" alert read here (Seen, opened, Mark all as read): its card stops showing that run as
+    failed too, up to the alert's date (a newer failure shows again). The run stays failed in its history."""
+    for ev in events:
+        ref = ev.get("ref") or ""
+        if ref.startswith("agent:") and ref.endswith("#failed") and isinstance(ev.get("at"), (int, float)):
+            try:
+                from . import agents
+                agents.failure_read(ref[len("agent:"):-len("#failed")], float(ev["at"]))
+            except Exception:  # noqa: BLE001 - reading a notification never fails on the agent
+                log.exception("feed: agent failure read %s", ref)
 
 
 def delete(event_id: int) -> None:
@@ -768,6 +790,12 @@ def _to_telegram(ev: dict) -> None:
         r = rule_for(ev["source"], ev["level"], s)
         if r == "off":
             return
+        try:
+            from .messaging import notify as mx
+            body = (ev.get("body") or "").strip()
+            mx.report("alerts", f"**{ev.get('title') or ''}**" + (f"\n{body[:700]}" if body else ""), silent=(r != "loud"))
+        except Exception:  # noqa: BLE001
+            log.exception("feed: messaging post failed")
         from .telegram import gateway
         gateway.feed_notify(ev, loud=(r == "loud"))
     except Exception:  # noqa: BLE001 - Telegram is optional

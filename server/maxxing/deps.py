@@ -18,6 +18,7 @@ import sys
 import platform
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -52,7 +53,22 @@ def load() -> dict[str, dict]:
     comps = {k: v for k, v in data.items() if isinstance(v, dict)}
     if "garage" in comps:
         comps["garage"] = {**comps["garage"], **_garage_pins()}
+    if "signal-cli" in comps:
+        comps["signal-cli"] = {**comps["signal-cli"], **_signal_pins()}
     return comps
+
+
+def _signal_pins() -> dict:
+    """signal-cli is downloaded by the Signal app of Settings -> Messaging: its pins stay there (one source of truth)."""
+    try:
+        from .messaging.channels import signal
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, Any] = {"version": signal.SIGNAL_CLI_VERSION,
+                           "url": signal.SIGNAL_CLI_URL.replace("{v}", "{version}"), "arch": {"x86_64": "x86_64"}}
+    if isinstance(signal.SIGNAL_CLI_SHA256, dict):
+        out["sha256"] = dict(signal.SIGNAL_CLI_SHA256)
+    return out
 
 
 def _garage_pins() -> dict:
@@ -137,7 +153,15 @@ def read_record() -> dict:
         rec = json.loads(record_path().read_text())
     except (OSError, ValueError, RecursionError):        # RecursionError: 100000 "["
         return {}
-    return rec if isinstance(rec, dict) else {}
+    if not isinstance(rec, dict):
+        return {}
+    # A damaged entry (written by hand, by an old version) is kept as empty, so readers can use .get() and .items()
+    for name, entry in rec.items():
+        if not isinstance(entry, dict):
+            rec[name] = {}
+        elif not isinstance(entry.get("files", {}), dict):
+            entry["files"] = {}
+    return rec
 
 
 def write_record(name: str, entry: dict | None) -> None:
@@ -459,6 +483,16 @@ def installed(name: str) -> dict:
         models = sorted(p.name for p in d.iterdir() if (p / "model.bin").is_file()) if d.is_dir() else []
         if models:
             out.update(version=", ".join(models), where=str(d))
+    elif name == "signal-cli":
+        cur = expand(c["path"]) / "current"
+        if (cur / "signal-cli").is_file():
+            out.update(version=cur.resolve().name, where=str(cur.resolve()))
+    elif name == "whatsapp-web":
+        f = expand(c["path"]) / "node_modules" / "@whiskeysockets" / "baileys" / "package.json"
+        try:
+            out.update(version=json.loads(f.read_text()).get("version"), where=str(f.parent.parent.parent.parent))
+        except (OSError, ValueError):
+            pass
     elif name == "garage":
         p = expand(c["path"])
         if p.exists():
@@ -604,7 +638,7 @@ def verify(names: list[str] | None = None, versions: dict[str, str | None] | Non
             try:
                 if _known_sha(Path(path), shas) != want:
                     problems.append(f"{path} changed since it was installed (sha256)")
-            except OSError:
+            except (OSError, ValueError):              # ValueError: a damaged record (a NUL in the path)
                 problems.append(f"{path} is missing")
         if name == "garage" and c.get("sha256"):
             try:
@@ -616,6 +650,13 @@ def verify(names: list[str] | None = None, versions: dict[str, str | None] | Non
             fpr = keyring_fingerprint(Path(c["keyring"]))
             if fpr and fpr != c["key_fingerprint"]:
                 problems.append(f"apt key {fpr} is not Caddy's pinned key {c['key_fingerprint']}")
+        if name == "whatsapp-web":
+            try:                                       # a failed `npm ci` removes the lockfile, node_modules stay
+                same = (expand(c["path"]) / "package-lock.json").read_bytes() == lock_path(c).read_bytes()
+            except OSError:
+                same = False
+            if not same:
+                problems.append("installed from another lockfile (restart WhatsApp in Settings -> Messaging)")
         if name == "remotion":
             mf = expand(c["path"]) / "node_modules" / ".package-lock.json"
             if (rec.get(name) or {}).get("lock") not in (None, lock_hash(c)):
@@ -821,6 +862,13 @@ def _up_node(c: dict, explicit: bool = False) -> tuple[str, str]:
             if code != 0 or out.strip() != f"v{c['version']}":
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise DepError(f"the downloaded Node.js does not run ({out.strip()[:100]})")
+            # a folder of this version without bin/node (a removal that stopped half way): os.replace cannot
+            # replace a folder that is not empty, every update would fail on it
+            if os.path.lexists(final):
+                if final.is_dir() and not final.is_symlink():
+                    shutil.rmtree(final)
+                else:
+                    final.unlink()
             os.replace(tmp, final)
     if vtuple(c["version"]) < node_required():
         raise DepError(f"Node.js {c['version']} is older than the {'.'.join(map(str, node_required()))} the lockfiles need")
@@ -897,7 +945,7 @@ def _scrapling_wrappers(venv: Path) -> None:
     for name, (what, target) in texts.items():
         dest = LINK_DIR / name
         body = (f"#!/bin/bash\n# Harness Maxxing wrapper: {what} (written by `maxxing deps update`)\n"
-                f"export PLAYWRIGHT_BROWSERS_PATH={browsers_dir()}\nexec {target} \"$@\"\n")
+                f"export PLAYWRIGHT_BROWSERS_PATH={shlex.quote(str(browsers_dir()))}\nexec {shlex.quote(str(target))} \"$@\"\n")
         tmp = dest.with_name(f".{name}.new")
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(body)
@@ -1102,13 +1150,19 @@ def _up_garage(c: dict, explicit: bool = False) -> tuple[str, str]:
     return "updated", c["version"]
 
 
+def _up_messaging(c: dict, explicit: bool = False) -> tuple[str, str]:
+    """signal-cli / the WhatsApp bridge: installed and moved to their pins by their app (Settings -> Messaging) when it
+    starts; nothing to do here while that app is not used."""
+    return "skipped", "installed by its messaging app when it starts (Settings -> Messaging -> restart)"
+
+
 def _up_noop(c: dict, explicit: bool = False) -> tuple[str, str]:
     return "skipped", "system package (security updates: unattended-upgrades)"
 
 
 _UPDATERS = {"uv": _up_uv, "python": _up_python, "node": _up_node, "claude": _up_claude, "caddy": _up_noop,
              "scrapling": _up_scrapling, "chromium": _up_chromium, "remotion": _up_remotion, "whisper": _up_whisper,
-             "garage": _up_garage}
+             "garage": _up_garage, "signal-cli": _up_messaging, "whatsapp-web": _up_messaging}
 
 
 # ---- remove ----------------------------------------------------------------------------------------------------

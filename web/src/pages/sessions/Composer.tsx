@@ -12,7 +12,7 @@ import { busyEnd, busyStart } from '@/lib/busy'
 import { joinDraft, onAppendDraft } from '@/lib/drafts'
 import { cancelUpload, moveUploads, onUploads, startUpload, uploadsOf } from './uploads'
 import type { MentionTarget, QueueItem, SentMention } from '@/lib/types'
-import { baseName, findPaths, isImage, noteOf, ownText, quotedFile, quotesMarkdown, thumbUrl } from './util'
+import { baseName, findPaths, isImage, noteOf, ownText, QUOTE_BAR, quotedFile, quotesMarkdown, thumbUrl } from './util'
 import { QuotedFile } from './QuotedFile'
 import { useOpenPreview } from './FilePreview'
 import { useSettings } from '@/lib/queries'
@@ -258,13 +258,15 @@ export const Composer = React.forwardRef<ComposerHandle, {
   // A message comes back here (text first, then what was already typed; its quotes and attachments too), cursor at the end.
   const bringBack = React.useCallback((s: Seed) => {
     if (s.text) setPrompt((cur) => [s.text, cur.trim()].filter(Boolean).join('\n\n'))
-    if (s.quotes.length) setQuotes((cur) => [...s.quotes.filter((q) => !cur.includes(q)), ...cur])
-    if (s.notes && Object.keys(s.notes).length) setNotes((cur) => ({ ...s.notes, ...cur }))
+    if (s.append) s.quotes.forEach(quote)
+    else if (s.quotes.length) setQuotes((cur) => [...s.quotes.filter((q) => !cur.includes(q)), ...cur])
+    if (s.notes && Object.keys(s.notes).length) setNotes((cur) => (s.append ? { ...cur, ...s.notes } : { ...s.notes, ...cur }))
     if (s.attachments.length)
       setAtts((a) => [
         ...a,
         ...s.attachments.filter((p) => !a.some((x) => x.path === p)).map((p) => fromDraftAtt({ path: p, name: p.split('/').pop() || p, size: 0 })),
       ])
+    if (s.append) return // the document it was quoted from stays in front
     requestAnimationFrame(() => {
       const el = ta.current
       if (el) {
@@ -272,7 +274,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
         el.setSelectionRange(el.value.length, el.value.length)
       }
     })
-  }, [])
+  }, [quote])
   // Files given from outside (shared to the installed app): attached as soon as this composer is there.
   React.useEffect(() => {
     const take = (e?: Event) => {
@@ -859,11 +861,11 @@ export const Composer = React.forwardRef<ComposerHandle, {
           >
             <div className="group/quote flex items-start gap-1">
               {quotedFile(shownQuote) ? (
-                <div className="min-w-0 flex-1 border-l-2 border-primary/60 pl-2">
+                <div className={cn('min-w-0 flex-1 pl-2', QUOTE_BAR)}>
                   <QuotedFile path={quotedFile(shownQuote)!} className="pr-2" />
                 </div>
               ) : (
-                <blockquote className="line-clamp-3 min-w-0 flex-1 border-l-2 border-primary/60 pl-3 text-[15px] leading-relaxed break-words whitespace-pre-wrap text-foreground/85">
+                <blockquote className={cn('line-clamp-3 min-w-0 flex-1 pl-3 text-[15px] leading-relaxed break-words whitespace-pre-wrap text-foreground/85', QUOTE_BAR)}>
                   <Sensitive length={16}>{shownQuote}</Sensitive>
                 </blockquote>
               )}

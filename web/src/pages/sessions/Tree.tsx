@@ -1,6 +1,6 @@
 // Left pane: project → topic → sessions, with live badges, the All / Running / Unread chips, folding (persisted),
 // per-topic "+", context menus (rename / delete / new topic…) and an archived fold per topic.
-// Grouped by project (tree or drill-down, one level at a time) or by session (sessions only, most used first, each
+// Grouped by project (a foldable tree) or by session (sessions only, most used first, each
 // labelled project › topic); optional Favorites / Recent blocks on top. The header is the same on a computer and
 // on a phone: All / Running / Unread chips, one view menu holding every display choice (no filter field: Ctrl K).
 import { useFocusProject } from '@/features/desktop/focus'
@@ -12,16 +12,11 @@ import {
   Archive,
   CopyX,
   PanelsTopLeft,
-  ArrowDownAZ,
   Bot,
-  CalendarClock,
-  Flame,
-  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   Clock,
-  Columns3,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -30,7 +25,6 @@ import {
   List,
   Mail,
   MailOpen,
-  ListTree,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -95,12 +89,9 @@ import {
   DialogHeader,
   DialogTitle,
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -125,13 +116,14 @@ import { clearSelection, pickAll, pickRange, setAnchor, useSessionSelection, wit
 // the browser settings of a project or a topic (Settings -> Features -> browser on): loaded when its dialog opens
 const BrowserPanel = React.lazy(() => import('@/features/browser/BrowserPanel').then((m) => ({ default: m.BrowserPanel })))
 const RemotePanel = React.lazy(() => import('@/features/infra/RemotePanel').then((m) => ({ default: m.RemotePanel })))
-import { FLAT_SORTS, RECENT_COUNTS, saveDraft, saveQuotes, TREE_MODES, useSessionsUI, type FlatSort, type ListBy, type TreeMode } from './store'
+import { saveDraft, saveQuotes, useSessionsUI, type FlatSort, type SessionShow } from './store'
 import { absTopicDir, modelLabel, topicLabel } from './util'
 
 const SESSIONS_SHOWN = 8
 /** While filtering, topics open by themselves: still cap their rows so a broad match does not mount thousands at once. */
 const SESSIONS_SHOWN_FILTERED = 30
 const FLAT_SHOWN = 60
+const RECENT_SHOWN = 20
 /** "Open all" of a badge filter opens at most this many columns. */
 const SHOW_OPEN_MAX = 6
 
@@ -184,7 +176,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
   // The list's search (the 🔍 of its head): sessions whose title or folder has the words, unfolded like a filter.
   const q = (query || '').trim().toLowerCase()
   const shows = React.useCallback(
-    (s: Session) => (!show || (show === 'running' ? s.state === 'running' : !!s.unread)) && (!q || s.title.toLowerCase().includes(q) || s.path.toLowerCase().includes(q)),
+    (s: Session) => (!show || show === 'recent' || (show === 'running' ? s.state === 'running' : show === 'favorites' ? !!s.favorite : !!s.unread)) && (!q || s.title.toLowerCase().includes(q) || s.path.toLowerCase().includes(q)),
     [show, q],
   )
   const narrowing = !!show || !!q
@@ -212,7 +204,6 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
 
   const allProjects = ws.data?.projects
   const projects = React.useMemo(() => (focus ? (allProjects || []).filter((p) => p.name === focus) : allProjects || []), [allProjects, focus])
-  const mode = useSessionsUI((s) => s.treeMode)
   const expanded = useSessionsUI((s) => s.expanded)
   const setExpanded = useSessionsUI((s) => s.setExpanded)
   // Something is open (a project is unfolded by default) -> the footer button folds everything;
@@ -265,12 +256,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
       sessions={liveData || []}
       onNew={touch ? (newHere === null ? undefined : () => onNewSession(newHere)) : undefined}
       menu={
-        projects.length > 0 && (
-          <ViewMenu
-            fold={!narrowing && listBy === 'project' && mode === 'tree' ? { anyFolded, onFold: () => foldAll(anyFolded) } : null}
-            onNewProject={() => setDialog({ kind: 'project' })}
-          />
-        )
+        projects.length > 0 && !narrowing && listBy === 'project' && <FoldButton anyFolded={anyFolded} onFold={() => foldAll(anyFolded)} />
       }
     />
   )
@@ -279,7 +265,7 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
     <nav aria-label={t('sessions.tree.label')} data-tour="tree" className={cn('flex min-h-0 flex-col', className)}>
       {header}
       <ColorPickerHost />
-      {narrowing && !touch && shown.length > 1 && (
+      {narrowing && show !== 'recent' && !touch && shown.length > 1 && (
         <div className="mx-2 mb-1 flex shrink-0 items-center gap-1.5 px-1 text-xs text-muted-foreground animate-in" role="status">
           <span className="tabular-nums">{t('sessions.tree.shownCount', { count: shown.length })}</span>
           <Button
@@ -317,27 +303,26 @@ export function SessionTree({ onOpenSession, onNewSession, activePath, openIds, 
           />
         ) : (
           <>
-            {!narrowing && <TopBlocks sessions={liveData || []} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} labelOf={labelOf} />}
-            {listBy === 'session' && !narrowing ? (
+            {show ? (
+              // A chip: only those sessions, one list (Favorites A -> Z; the others the latest first; Recent 20 at a time)
+              <FlatView
+                sessions={(liveData || []).filter(shows)}
+                openIds={openIds}
+                focusedId={focusedId}
+                onOpen={onOpenSession}
+                labelOf={labelOf}
+                sort={show === 'favorites' ? 'name' : 'recent'}
+                step={show === 'recent' ? RECENT_SHOWN : undefined}
+                empty={t(show === 'favorites' ? 'sessions.tree.noneFavorites' : show === 'running' ? 'sessions.tree.noneRunning' : show === 'unread' ? 'sessions.tree.noneUnread' : 'sessions.flat.empty')}
+                favs={show === 'favorites'}
+              />
+            ) : listBy === 'session' && !narrowing ? (
               <FlatView
                 sessions={liveData || []}
                 openIds={openIds}
                 focusedId={focusedId}
                 onOpen={onOpenSession}
                 labelOf={labelOf}
-              />
-            ) : mode === 'drill' && !narrowing ? (
-              <DrillView
-                projects={projects}
-                byPath={byPath}
-                archivedByPath={archivedByPath}
-                rootSessions={rootSessions}
-                openIds={openIds}
-                focusedId={focusedId}
-                onOpenSession={onOpenSession}
-                onNewSession={onNewSession}
-                onDialog={setDialog}
-                rootDirOf={(path) => absTopicDir(ws.data, path)}
               />
             ) : (
           <>
@@ -415,8 +400,8 @@ function ListHeader({
 }: {
   touch?: boolean
   head?: (actions: React.ReactNode) => React.ReactNode
-  show: 'running' | 'unread' | null
-  onShow: (s: 'running' | 'unread' | null) => void
+  show: SessionShow | null
+  onShow: (s: SessionShow | null) => void
   sessions: Session[]
   onNew?: () => void
   menu: React.ReactNode
@@ -425,6 +410,11 @@ function ListHeader({
   const running = sessions.filter((s) => s.state === 'running').length
   const unread = sessions.filter((s) => s.unread).length
   const markAll = useMarkAllRead()
+  const flat = useSessionsUI((s) => s.listBy === 'session')
+  const setListBy = useSessionsUI((s) => s.setListBy)
+  // One chip is lit at a time: All = the tree with no filter; a filter chip shows one list of those sessions
+  const flatOn = flat && !show
+  const allOn = !show && !flat
   const chip = (on: boolean) =>
     cn(
       'flex items-center font-medium whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring',
@@ -463,8 +453,19 @@ function ListHeader({
             data-testid="tree-filter"
             data-hscroll-ok={touch ? undefined : true}
           >
-            <button type="button" className={cn(chip(!show), 'px-2.5')} aria-pressed={!show} onClick={() => onShow(null)} aria-label={t('sessions.filter.all')} title={t('sessions.filter.all')} data-testid="chip-all">
+            <button type="button" className={cn(chip(allOn), 'px-2.5')} aria-pressed={allOn} onClick={() => { onShow(null); setListBy('project') }} aria-label={t('sessions.filter.all')} title={t('sessions.filter.all')} data-testid="chip-all">
               <Layers className="size-3.5" />
+            </button>
+            {/* the list as one list of sessions (no projects or topics), on or off; its sort is in Settings -> Appearance */}
+            <button type="button" className={cn(chip(flatOn), 'px-2.5')} aria-pressed={flatOn} onClick={() => { if (show) onShow(null); setListBy(flatOn ? 'project' : 'session') }} aria-label={t('sessions.view.sessions')} title={t('sessions.view.sessions')} data-testid="chip-sessions-only">
+              <List className="size-3.5" />
+            </button>
+            {/* only the starred sessions / only the latest ones (20, then See more); again shows all */}
+            <button type="button" className={cn(chip(show === 'favorites'), 'px-2.5')} aria-pressed={show === 'favorites'} onClick={() => onShow(show === 'favorites' ? null : 'favorites')} aria-label={t('sessions.fav.title')} title={t('sessions.fav.title')} data-testid="chip-favorites">
+              <Star className="size-3.5" />
+            </button>
+            <button type="button" className={cn(chip(show === 'recent'), 'px-2.5')} aria-pressed={show === 'recent'} onClick={() => onShow(show === 'recent' ? null : 'recent')} aria-label={t('sessions.recent.title')} title={t('sessions.recent.title')} data-testid="chip-recent">
+              <Clock className="size-3.5" />
             </button>
             {/* The counters of the sidebar's Sessions entry (CountBadge colours): a click shows only those, again shows all */}
             {(running > 0 || show === 'running') && (
@@ -478,11 +479,12 @@ function ListHeader({
               </button>
             )}
           </div>
+          {!lifted && <div className="ml-auto shrink-0">{menu}</div>}
           {unread > 0 && (
             <Button
               variant="ghost"
               size={touch ? 'icon' : 'icon-sm'}
-              className={cn('shrink-0', !lifted && 'ml-auto', touch ? 'size-8' : 'size-6')}
+              className={cn('shrink-0', touch ? 'size-8' : 'size-6')}
               onClick={() => markAll.mutate(sessions.filter((s) => s.unread))}
               disabled={markAll.isPending}
               aria-label={t('sessions.markAllRead')}
@@ -492,7 +494,6 @@ function ListHeader({
               <CheckCheck />
             </Button>
           )}
-          {!lifted && <div className={cn('shrink-0', !unread && 'ml-auto')}>{menu}</div>}
           {!lifted && newButton}
         </div>
       </div>
@@ -752,11 +753,12 @@ function ProjectNode({ project, forceOpen, onDialog, stagger, onMove, children }
     <div role="treeitem" aria-expanded={open} className={cn('mt-1 first:mt-0 max-md:[contain-intrinsic-size:auto_48px] max-md:[content-visibility:auto]', intro && 'mx-rise')} {...pc} style={{ '--i': stagger, ...pc.style } as React.CSSProperties}>
       <div
         {...(renaming ? {} : dnd.props)}
-        {...press}
+        {...(renaming ? {} : press)}
         data-pc-lvl="p"
         data-testid="tree-project"
         className="group/row relative flex h-8 items-center gap-1 rounded-md pr-1 hover:bg-muted max-md:h-12 max-md:select-none max-md:[-webkit-touch-callout:none]"
         onContextMenu={(e) => {
+          if (renaming) return // the field's own menu (paste...): the row's would take the focus and save a half-typed name
           e.preventDefault()
           setMenu(true)
         }}
@@ -988,11 +990,12 @@ function TopicNode({
       <div
         ref={row}
         {...(renaming ? drop.props : mergeDnd(dnd.props, drop.props))}
-        {...press}
+        {...(renaming ? {} : press)}
         data-testid="tree-topic"
         data-pc-lvl="t"
         className={cn('group/row relative flex h-8 items-center gap-0.5 rounded-md pr-1 pl-3 hover:bg-muted max-md:h-12 max-md:select-none max-md:[-webkit-touch-callout:none]', active && 'bg-muted', drop.over && dropCls)}
         onContextMenu={(e) => {
+          if (renaming) return // as on a project row
           e.preventDefault()
           setMenu(true)
         }}
@@ -1446,7 +1449,7 @@ function RowMenu({ open, onOpenChange, label, keepFocus, children }: { open: boo
   )
 }
 
-/* ---------------------------------------------------------------- menus shared by the tree and drill-down */
+/* ---------------------------------------------------------------- menus of the tree */
 /** A section title inside a row's ⋯ menu (Project / Topic / Session, Organize). */
 function MenuSection({ first, children }: { first?: boolean; children: React.ReactNode }) {
   return <DropdownMenuLabel className={cn('pb-0.5 text-[10.5px] font-semibold tracking-wider uppercase', first ? 'pt-1' : 'pt-2')}>{children}</DropdownMenuLabel>
@@ -1460,6 +1463,7 @@ function InlineRename({ initial, lead, bold, onSubmit, onDone }: { initial: stri
   const [busy, setBusy] = React.useState(false)
   const ref = React.useRef<HTMLInputElement>(null)
   const ended = React.useRef(false)
+  const refused = React.useRef<string | null>(null) // the last name refused: a click elsewhere does not send it again
   // focused once the menu it came from is gone (while it closes it keeps the focus inside and would take it back)
   const ready = React.useRef(false)
   React.useEffect(() => {
@@ -1491,9 +1495,10 @@ function InlineRename({ initial, lead, bold, onSubmit, onDone }: { initial: stri
       await onSubmit(value)
       end()
     } catch (x) {
+      refused.current = value
       setBusy(false)
       toast.error(isApiError(x, 'exists') ? t('workspace.exists') : isApiError(x, 'has_running_sessions') ? t('workspace.hasRunningSessions') : errorMessage(x))
-      ref.current?.focus()
+      requestAnimationFrame(() => ref.current?.focus()) // once enabled again (a disabled field cannot take the focus)
     }
   }
   return (
@@ -1518,11 +1523,11 @@ function InlineRename({ initial, lead, bold, onSubmit, onDone }: { initial: stri
             end()
           }
         }}
-        onBlur={() => ready.current && void commit()}
+        onBlur={() => ready.current && (value === refused.current ? end() : void commit())}
         onPointerDown={(e) => e.stopPropagation()}
-        className={cn('h-6 min-w-0 flex-1 rounded-sm bg-background px-1 text-sm text-foreground ring-1 ring-primary outline-none max-md:h-8 max-md:text-[15px]', bold && 'font-semibold')}
+        className={cn('h-6 min-w-24 flex-1 rounded-sm bg-background px-1 text-sm text-foreground ring-1 ring-primary outline-none max-md:h-8 max-md:text-[15px]', bold && 'font-semibold')}
       />
-      {value && value !== v.trim() && <span className="shrink-0 truncate font-mono text-[10.5px] text-muted-foreground">{value}</span>}
+      {value && value !== v.trim() && <span className="max-w-[40%] min-w-0 shrink truncate font-mono text-[10.5px] text-muted-foreground">{value}</span>}
     </div>
   )
 }
@@ -1634,6 +1639,9 @@ function ProjectMenuItems({ project, onDialog, onRename }: { project: Project; o
       <DropdownMenuItem onSelect={() => onDialog({ kind: 'topic', project: project.name })}>
         <Plus /> {t('sessions.tree.newTopic')}
       </DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => onDialog({ kind: 'project' })} data-testid="project-new">
+        <FolderPlus /> {t('sessions.tree.newProject')}
+      </DropdownMenuItem>
       <DropdownMenuItem onSelect={() => (onRename ? onRename() : onDialog({ kind: 'rename-project', project }))} data-testid="project-rename">
         <Pencil /> {t('sessions.tree.rename')}
       </DropdownMenuItem>
@@ -1702,41 +1710,6 @@ function TopicMenuItems({ topic, rootDir, onNewSession, onDialog, onRename }: { 
 }
 
 /* ---------------------------------------------------------------- Favorites / Recent blocks */
-function TopBlocks({ sessions, openIds, focusedId, onOpen, labelOf }: { sessions: Session[]; openIds: Set<string>; focusedId: string | null; onOpen: (s: Session) => void; labelOf: (s: Session) => string }) {
-  const t = useT()
-  const { showFavorites, showRecent, recentCount } = useSessionsUI(useShallow((s) => ({ showFavorites: s.showFavorites, showRecent: s.showRecent, recentCount: s.recentCount })))
-  const favs = React.useMemo(() => sessions.filter((s) => s.favorite).sort((a, b) => a.title.localeCompare(b.title)), [sessions])
-  // A favorite is not repeated in Recent while the Favorites block is shown.
-  const recent = React.useMemo(
-    () => [...sessions].filter((s) => !(showFavorites && s.favorite)).sort((a, b) => b.updated - a.updated).slice(0, recentCount),
-    [sessions, showFavorites, recentCount],
-  )
-  // An empty Favorites block is not shown (the hint lives in the docs and the session menu).
-  const withFavs = showFavorites && favs.length > 0
-  const withRecent = showRecent && recent.length > 0
-  if (!withFavs && !withRecent) return null
-  return (
-    <div className="mb-2 grid gap-1 border-b pb-2" data-testid="tree-blocks">
-      {withFavs && (
-        <section aria-label={t('sessions.fav.title')} className="mx-unfold" data-testid="block-favorites" data-pc-favs="">
-          <h3 className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-            <Star className="size-3" /> {t('sessions.fav.title')}
-          </h3>
-          <SessionRows sessions={favs} openIds={openIds} focusedId={focusedId} onOpen={onOpen} depth={0} labelOf={labelOf} compact />
-        </section>
-      )}
-      {withRecent && (
-        <section aria-label={t('sessions.recent.title')} data-testid="block-recent">
-          <h3 className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-            <Clock className="size-3" /> {t('sessions.recent.title')}
-          </h3>
-          <SessionRows sessions={recent} openIds={openIds} focusedId={focusedId} onOpen={onOpen} depth={0} labelOf={labelOf} compact />
-        </section>
-      )}
-    </div>
-  )
-}
-
 /* ---------------------------------------------------------------- session list */
 const USAGE_HALF_LIFE_DAYS = 7
 
@@ -1747,11 +1720,16 @@ function usage(s: Session, now: number) {
   return (s.turns + 1) * 0.5 ** (days / USAGE_HALF_LIFE_DAYS)
 }
 
-function FlatView({ sessions, openIds, focusedId, onOpen, labelOf }: { sessions: Session[]; openIds: Set<string>; focusedId: string | null; onOpen: (s: Session) => void; labelOf: (s: Session) => string }) {
+/** One list of sessions: Sessions only (the sort of Settings -> Appearance), or the Favorites / Recent chips (`sort`
+ *  forced, `step` rows at a time, `favs`: the rows keep their project's color as a small edge). */
+function FlatView({ sessions, openIds, focusedId, onOpen, labelOf, sort, step = FLAT_SHOWN, empty, favs }: { sessions: Session[]; openIds: Set<string>; focusedId: string | null; onOpen: (s: Session) => void; labelOf: (s: Session) => string; sort?: FlatSort; step?: number; empty?: string; favs?: boolean }) {
   const t = useT()
-  const { flatSort, flatDesc } = useSessionsUI(useShallow((s) => ({ flatSort: s.flatSort, flatDesc: s.flatDesc })))
+  const ui = useSessionsUI(useShallow((s) => ({ flatSort: s.flatSort, flatDesc: s.flatDesc })))
+  const flatSort = sort ?? ui.flatSort
+  const flatDesc = sort ? sort !== 'name' : ui.flatDesc
   const intro = React.useContext(TreeIntro)
-  const [shown, setShown] = React.useState(FLAT_SHOWN)
+  const [shown, setShown] = React.useState(step)
+  React.useEffect(() => setShown(step), [step, sort])
   const sorted = React.useMemo(() => {
     const now = Date.now() / 1000
     const key = (s: Session) =>
@@ -1764,12 +1742,12 @@ function FlatView({ sessions, openIds, focusedId, onOpen, labelOf }: { sessions:
     })
     return out
   }, [sessions, flatSort, flatDesc])
-  if (!sorted.length) return <p className="px-3 py-6 text-center text-sm text-muted-foreground">{t('sessions.flat.empty')}</p>
+  if (!sorted.length) return <p className="px-3 py-6 text-center text-sm text-muted-foreground">{empty ?? t('sessions.flat.empty')}</p>
   return (
-    <div data-testid="flat-view">
+    <div data-testid="flat-view" data-pc-favs={favs ? '' : undefined}>
       <SessionRows sessions={sorted.slice(0, shown)} openIds={openIds} focusedId={focusedId} onOpen={onOpen} depth={0} labelOf={labelOf} compact rise={intro} />
       {sorted.length > shown && (
-        <button type="button" onClick={() => setShown((n) => n + FLAT_SHOWN)} className="ml-2 h-7 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground max-md:h-10 pointer-coarse:h-10">
+        <button type="button" onClick={() => setShown((n) => n + step)} className="ml-2 h-7 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground max-md:h-10 pointer-coarse:h-10">
           {t('sessions.tree.showMore', { count: sorted.length - shown })}
         </button>
       )}
@@ -1777,345 +1755,17 @@ function FlatView({ sessions, openIds, focusedId, onOpen, labelOf }: { sessions:
   )
 }
 
-/* ---------------------------------------------------------------- drill-down layout */
-function DrillView({
-  projects,
-  byPath,
-  archivedByPath,
-  rootSessions,
-  openIds,
-  focusedId,
-  onOpenSession,
-  onNewSession,
-  onDialog,
-  rootDirOf,
-}: {
-  projects: Project[]
-  byPath: Map<string, Session[]>
-  archivedByPath: Map<string, Session[]>
-  rootSessions: Session[]
-  openIds: Set<string>
-  focusedId: string | null
-  onOpenSession: (s: Session) => void
-  onNewSession: (path: string) => void
-  onDialog: (d: DialogState) => void
-  rootDirOf: (path: string) => string | null
-}) {
+/* ---------------------------------------------------------------- header control */
+/** Fold / unfold every folder of the tree in one click (the rest of the view lives in Settings -> Appearance). */
+function FoldButton({ anyFolded, onFold }: { anyFolded: boolean; onFold: () => void }) {
   const t = useT()
-  const drill = useSessionsUI((s) => s.drill)
-  const setDrill = useSessionsUI((s) => s.setDrill)
-  const archOpen = useSessionsUI((s) => (drill.topic ? !!s.expanded[`a:${drill.topic}`] : false))
-  const toggle = useSessionsUI((s) => s.toggle)
-  // A project / topic that no longer exists (renamed, deleted) brings the list back one level.
-  const project = projects.find((p) => p.name === drill.project)
-  const topic = project?.topics.find((tp) => tp.path === drill.topic)
-  const level = !project ? 'projects' : !topic ? 'topics' : 'sessions'
-
-  if (level === 'projects')
-    return (
-      <div key="projects" className="animate-in" data-testid="drill-projects">
-        {projects.map((p, i) => (
-          <DrillRow
-            key={p.name}
-            stagger={Math.min(i, 10)}
-            icon={p.emoji ? <span className="w-3.5 shrink-0 text-center text-[14px] leading-none" aria-hidden>{p.emoji}</span> : <FolderOpen className="size-3.5 text-muted-foreground" />}
-            name={p.name}
-            bold
-            count={p.topics.length}
-            running={p.topics.reduce((n, tp) => n + tp.running, 0)}
-            unread={p.topics.reduce((n, tp) => n + tp.unread, 0)}
-            errors={p.topics.reduce((n, tp) => n + (tp.errors || 0), 0)}
-            onOpen={() => setDrill({ project: p.name, topic: null })}
-            menu={<ProjectMenuItems project={p} onDialog={onDialog} />}
-          />
-        ))}
-        {rootSessions.length > 0 && (
-          <div className="mt-2 border-t pt-2">
-            <div className="flex h-8 items-center gap-1.5 px-2 text-xs font-medium text-muted-foreground">
-              <FolderOpen className="size-3.5" /> {t('sessions.root')}
-            </div>
-            <SessionRows sessions={rootSessions} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} depth={0} />
-          </div>
-        )}
-      </div>
-    )
-
-  if (level === 'topics')
-    return (
-      <div key={`p:${project!.name}`} className="animate-in" data-testid="drill-topics">
-        <DrillHeader back={t('sessions.drill.projects')} onBack={() => setDrill({ project: null, topic: null })} title={project!.emoji ? `${project!.emoji} ${project!.name}` : project!.name} menu={<ProjectMenuItems project={project!} onDialog={onDialog} />} />
-        {project!.topics.map((tp, i) => (
-          <DrillRow
-            key={tp.path}
-            stagger={Math.min(i, 10)}
-            icon={<Hash className="size-3.5 text-muted-foreground" />}
-            name={tp.name}
-            count={tp.session_count}
-            running={tp.running}
-            unread={tp.unread}
-            errors={tp.errors}
-            onOpen={() => setDrill({ project: project!.name, topic: tp.path })}
-            onNew={() => onNewSession(tp.path)}
-            menu={<TopicMenuItems topic={tp} rootDir={rootDirOf(tp.path)} onNewSession={onNewSession} onDialog={onDialog} />}
-            below={<TopicAgents topic={tp} className="pl-6" />}
-          />
-        ))}
-        {project!.topics.length === 0 && (
-          <button type="button" onClick={() => onDialog({ kind: 'topic', project: project!.name })} className="ml-2 flex h-8 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
-            <Plus className="size-3.5" /> {t('sessions.tree.newTopic')}
-          </button>
-        )}
-      </div>
-    )
-
-  const sessions = byPath.get(topic!.path) || []
-  const archived = archivedByPath.get(topic!.path) || []
-  const nArchived = topic!.archived_count ?? archived.length
+  const label = anyFolded ? t('sessions.tree.expandAll') : t('sessions.tree.collapseAll')
   return (
-    <div key={`t:${topic!.path}`} className="animate-in" data-testid="drill-sessions">
-      <DrillHeader
-        back={project!.emoji ? `${project!.emoji} ${project!.name}` : project!.name}
-        onBack={() => setDrill({ project: project!.name, topic: null })}
-        title={topic!.name}
-        hash
-        onNew={() => onNewSession(topic!.path)}
-        menu={<TopicMenuItems topic={topic!} rootDir={rootDirOf(topic!.path)} onNewSession={onNewSession} onDialog={onDialog} />}
-        below={<TopicAgents topic={topic!} className="pl-1" />}
-      />
-      {sessions.length === 0 && nArchived === 0 && (
-        <button type="button" onClick={() => onNewSession(topic!.path)} className="ml-2 flex h-8 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground max-md:h-10">
-          <Plus className="size-3.5" /> {t('sessions.newSession')}
-        </button>
-      )}
-      <SessionRows sessions={sessions} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} depth={0} />
-      {nArchived > 0 && (
-        <>
-          <button
-            type="button"
-            onClick={() => toggle(`a:${topic!.path}`, !archOpen)}
-            aria-expanded={archOpen}
-            className="ml-1 flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground max-md:h-10"
-          >
-            <Chevron open={archOpen} />
-            <Archive className="size-3.5" /> {t('sessions.tree.archived', { count: nArchived })}
-          </button>
-          {archOpen && <SessionRows sessions={archived} openIds={openIds} focusedId={focusedId} onOpen={onOpenSession} depth={1} />}
-        </>
-      )}
-    </div>
-  )
-}
-
-function DrillHeader({ back, onBack, title, hash, onNew, menu, below }: { back: string; onBack: () => void; title: string; hash?: boolean; onNew?: () => void; menu: React.ReactNode; below?: React.ReactNode }) {
-  const t = useT()
-  const [open, setOpen] = React.useState(false)
-  return (
-    <div className="mb-1 grid gap-0.5 border-b pb-1.5">
-      <button type="button" onClick={onBack} className="flex h-7 w-fit max-w-full items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground max-md:h-10" data-testid="drill-back">
-        <ChevronLeft className="size-3.5 shrink-0" />
-        <span className="truncate">
-          <Sensitive length={8}>{back}</Sensitive>
-        </span>
-      </button>
-      <div className="group/row flex h-8 items-center gap-1 rounded-md pr-1 pl-2 max-md:h-10">
-        {hash && <Hash className="size-3.5 shrink-0 text-muted-foreground" />}
-        <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-          <Sensitive length={8}>{title}</Sensitive>
-        </span>
-        {onNew && (
-          <Tooltip content={t('sessions.newIn')}>
-            <Button variant="ghost" size="icon-sm" aria-label={t('sessions.newIn')} onClick={onNew} className="size-7 max-md:size-10">
-              <Plus />
-            </Button>
-          </Tooltip>
-        )}
-        <RowMenu open={open} onOpenChange={setOpen} label={t('common.more')}>
-          {menu}
-        </RowMenu>
-      </div>
-      {below}
-    </div>
-  )
-}
-
-function DrillRow({
-  icon,
-  name,
-  bold,
-  count,
-  running,
-  unread,
-  errors,
-  onOpen,
-  onNew,
-  menu,
-  stagger,
-  below,
-}: {
-  icon: React.ReactNode
-  name: string
-  bold?: boolean
-  count: number
-  running: number
-  unread: number
-  errors?: number
-  onOpen: () => void
-  onNew?: () => void
-  menu: React.ReactNode
-  stagger: number
-  /** under the row (the topic's agents) */
-  below?: React.ReactNode
-}) {
-  const t = useT()
-  const [open, setOpen] = React.useState(false)
-  // iPhone Safari fires no contextmenu: a long press opens the menu too (its "..." is hidden on phones)
-  const press = useLongPress(() => setOpen(true))
-  const row = (
-    <div
-      className={cn('group/row flex h-9 items-center gap-0.5 rounded-md pr-1 hover:bg-muted max-md:h-12', !below && 'mx-rise')}
-      style={below ? undefined : ({ '--i': stagger } as React.CSSProperties)}
-      onContextMenu={(e) => {
-        e.preventDefault()
-        setOpen(true)
-      }}
-      {...press}
-    >
-      <button type="button" onClick={onOpen} className={cn('flex min-w-0 flex-1 items-center gap-2 self-stretch rounded-md pl-2 text-left text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none', bold && 'font-semibold')} data-drill-row={name}>
-        {icon}
-        <span className="truncate">
-          <Sensitive length={8}>{name}</Sensitive>
-        </span>
-        {running > 0 || unread > 0 ? <Badges running={running} unread={unread} errors={errors} /> : count > 0 && <span className="ml-auto text-[11px] font-normal text-muted-foreground tabular-nums">{count}</span>}
-        <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground', !(running > 0 || unread > 0 || count > 0) && 'ml-auto')} />
-      </button>
-      {onNew && (
-        <Tooltip content={t('sessions.newIn')}>
-          <Button variant="ghost" size="icon-sm" aria-label={t('sessions.newIn')} onClick={onNew} className="size-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 max-md:size-10 max-md:opacity-100 pointer-coarse:opacity-100">
-            <Plus />
-          </Button>
-        </Tooltip>
-      )}
-      <RowMenu open={open} onOpenChange={setOpen} label={t('common.more')}>
-        {menu}
-      </RowMenu>
-    </div>
-  )
-  if (!below) return row
-  return (
-    <div className="mx-rise" style={{ '--i': stagger } as React.CSSProperties}>
-      {row}
-      {below}
-    </div>
-  )
-}
-
-/* ---------------------------------------------------------------- footer controls */
-const SORT_ICON: Record<FlatSort, React.ComponentType<{ className?: string }>> = { used: Flame, recent: Clock, name: ArrowDownAZ, created: CalendarClock }
-
-/** The one view menu of the list: group by projects or sessions, how projects show (tree or one level at a time),
- *  the session sort, fold / unfold all, the Favorites / Recent blocks, and New project. */
-function ViewMenu({ fold, onNewProject }: { fold: { anyFolded: boolean; onFold: () => void } | null; onNewProject: () => void }) {
-  const t = useT()
-  const ui = useSessionsUI(
-    useShallow((s) => ({
-      listBy: s.listBy,
-      setListBy: s.setListBy,
-      mode: s.treeMode,
-      setMode: s.setTreeMode,
-      flatSort: s.flatSort,
-      setFlatSort: s.setFlatSort,
-      showFavorites: s.showFavorites,
-      showRecent: s.showRecent,
-      recentCount: s.recentCount,
-      setBlocks: s.setBlocks,
-    })),
-  )
-  const keep = (e: Event) => e.preventDefault()
-  return (
-    <DropdownMenu>
-      <Tooltip content={t('sessions.options')}>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground max-md:size-10" aria-label={t('sessions.options')} data-testid="tree-options">
-            <SlidersHorizontal />
-          </Button>
-        </DropdownMenuTrigger>
-      </Tooltip>
-      <DropdownMenuContent align="end" className="max-h-[min(80vh,var(--radix-dropdown-menu-content-available-height))] w-60 overflow-y-auto">
-        <DropdownMenuLabel>{t('sessions.view.groupBy')}</DropdownMenuLabel>
-        <DropdownMenuRadioGroup value={ui.listBy} onValueChange={(v) => ui.setListBy(v as ListBy)}>
-          <DropdownMenuRadioItem value="project" onSelect={keep} data-testid="list-by-project">
-            <ListTree /> {t('sessions.view.projects')}
-          </DropdownMenuRadioItem>
-          <DropdownMenuRadioItem value="session" onSelect={keep} data-testid="list-by-session">
-            <List /> {t('sessions.view.sessions')}
-          </DropdownMenuRadioItem>
-        </DropdownMenuRadioGroup>
-        <DropdownMenuSeparator />
-        {ui.listBy === 'project' ? (
-          <>
-            <DropdownMenuLabel>{t('sessions.view.layout')}</DropdownMenuLabel>
-            <DropdownMenuRadioGroup value={ui.mode} onValueChange={(v) => ui.setMode(v as TreeMode)}>
-              {TREE_MODES.map((m) => {
-                const Icon = m === 'tree' ? ListTree : Columns3
-                return (
-                  <DropdownMenuRadioItem key={m} value={m} onSelect={keep} data-testid={`tree-mode-${m}`}>
-                    <Icon /> {t(`sessions.mode.${m}` as const)}
-                  </DropdownMenuRadioItem>
-                )
-              })}
-            </DropdownMenuRadioGroup>
-            {fold && (
-              <DropdownMenuItem onSelect={fold.onFold} data-testid="tree-fold">
-                {fold.anyFolded ? <ChevronsUpDown /> : <ChevronsDownUp />}
-                {fold.anyFolded ? t('sessions.tree.expandAll') : t('sessions.tree.collapseAll')}
-              </DropdownMenuItem>
-            )}
-          </>
-        ) : (
-          <>
-            <DropdownMenuLabel>{t('sessions.view.sort')}</DropdownMenuLabel>
-            <DropdownMenuRadioGroup value={ui.flatSort} onValueChange={(v) => ui.setFlatSort(v as FlatSort)}>
-              {FLAT_SORTS.map((f) => {
-                const Icon = SORT_ICON[f]
-                return (
-                  <DropdownMenuRadioItem key={f} value={f} onSelect={keep}>
-                    <Icon /> {t(`sessions.sort.${f}` as const)}
-                  </DropdownMenuRadioItem>
-                )
-              })}
-            </DropdownMenuRadioGroup>
-          </>
-        )}
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>{t('sessions.options.blocks')}</DropdownMenuLabel>
-        <DropdownMenuCheckboxItem checked={ui.showFavorites} onCheckedChange={(v) => ui.setBlocks({ showFavorites: !!v })} onSelect={keep} data-testid="opt-favorites">
-          {t('sessions.fav.title')}
-        </DropdownMenuCheckboxItem>
-        <DropdownMenuCheckboxItem checked={ui.showRecent} onCheckedChange={(v) => ui.setBlocks({ showRecent: !!v })} onSelect={keep} data-testid="opt-recent">
-          {t('sessions.recent.title')}
-        </DropdownMenuCheckboxItem>
-        {ui.showRecent && (
-          <div className="flex items-center gap-1 px-2 py-1.5 text-xs text-muted-foreground">
-            <span className="mr-auto pl-6">{t('sessions.recent.count')}</span>
-            {RECENT_COUNTS.map((n) => (
-              <button
-                key={n}
-                type="button"
-                onClick={() => ui.setBlocks({ recentCount: n })}
-                aria-pressed={ui.recentCount === n}
-                className={cn('h-6 min-w-6 rounded-md px-1.5 tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring', ui.recentCount === n ? 'bg-foreground text-background' : 'hover:bg-accent hover:text-foreground')}
-              >
-                {n}
-              </button>
-            ))}
-          </div>
-        )}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={onNewProject}>
-          <FolderPlus /> {t('sessions.tree.newProject')}
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <Tooltip content={label}>
+      <Button variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground max-md:size-10" aria-label={label} onClick={onFold} data-testid="tree-fold">
+        {anyFolded ? <ChevronsUpDown /> : <ChevronsDownUp />}
+      </Button>
+    </Tooltip>
   )
 }
 

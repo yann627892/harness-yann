@@ -84,9 +84,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "protect_secrets": True,
     # A new session without a title gets a short one (2-5 words) from a small model call, else from its first message.
     "short_titles": True,
-    "short_titles_model": False,          # short titles by the smallest model (a call per new session) rather than locally
-    # The composer proposes 2-3 short follow-up messages above it once a session is idle (one small model call per
-    # turn at most, only when the web UI asks). Off: no call, no chips.
+    "short_titles_model": True,           # short titles by the smallest model (a call per new session), the local heuristic as fallback
+    # The composer proposes 1 short follow-up message above it once a session is idle (one small model call per
+    # turn at most, only when the web UI asks). Off: no call, no chip.
     "suggestions": True,
     "claude_deny": [],
     "claude_auto_update": False,          # Claude Code updated by the server while nothing runs (claude_update.py)
@@ -113,9 +113,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "infra_page": False,               # Settings -> Features: the Infra page (sites, databases, buckets, domains, servers)
     "infra_refresh_min": 15,           # Infra: background refresh period (minutes) while the page is on
     "result_line_hidden": [],          # Sessions: parts of the line under each answer that are hidden (cost, tokens...)
-    "donation_hidden": False,          # Settings -> About: hide the donation links shown elsewhere in the app
+    "donation_hidden": False,
+    "screenshot_button": False,        # Settings -> Features: the sidebar button that downloads a PNG of a part of the page          # Settings -> About: hide the donation links shown elsewhere in the app
     "mail_page": False,                # Settings -> Features: the E-mail page (IMAP/SMTP mailboxes)
     "sidebar_order": [],               # sidebar: the pages in the order the user dragged them (routes; empty = default)
+    "app_icons": {},                   # Apps panel: an app's own icon (route -> icon name or emoji), shown everywhere
+    "apps_layout": [],                 # Apps panel: groups (id, title, items = routes) in the order the user arranged them
+    "sidebar_hidden": [],              # Apps panel: pages unpinned from the sidebar (routes), still opened from the panel
+    "sidebar_added": [],               # Apps panel: pages out of the sidebar by default that the user put in it (/settings)
     "nav_badges_hidden": [],           # Settings -> Features -> Badges: sidebar pages whose counter badge is off (routes)
     "browser_feature": False,          # Settings -> Features: the Harness Browser (one Chromium for the user, sessions, agents)
     "browser": {},                     # its settings (maxxing/browser DEFAULTS: sites, sign-ins, asks, sleep)
@@ -535,6 +540,15 @@ def update_config(**changes: Any) -> dict:
     """Shallow-merge top-level keys (dict values are deep-merged) and save."""
     with _lock:
         cfg = _merge(load_config(), changes)
+        save_config(cfg)
+        return cfg
+
+
+def replace_config(**values: Any) -> dict:
+    """Set top-level keys to exactly these values (a dict too: keys missing from it are removed) and save."""
+    with _lock:
+        cfg = load_config()
+        cfg.update(copy.deepcopy(values))
         save_config(cfg)
         return cfg
 

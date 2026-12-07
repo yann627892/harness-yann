@@ -12,13 +12,23 @@ walls when the policy has some):
     -> initialize
     -> authenticate {methodId}            when the module names one (`AUTH`: a key of the environment, never a sign-in)
     -> session/new {cwd, mcpServers}      or  session/load {sessionId, cwd, mcpServers}   (the thread to go on with)
+                                          or  session/fork {sessionId, cwd, mcpServers}   (a side question on a copy,
+                                          `TurnSpec.fork`, for a module whose agent forks: `FORKS`)
     -> session/set_mode {modeId}          when the module names one (its "never ask" mode), or what its
                                           `before_prompt` gives (an agent whose mode is a config option)
     -> session/prompt {prompt}            the message: never on a command line
     <- session/update ...                 translated to Harness events as they come
-    <- session/request_permission         answered "allow" (once: "always" makes some agents write a settings file):
-                                          Harness never asks with these engines (CAPS approvals); a question to
-                                          the user is answered "cancelled" (CAPS ask_user)
+    <- session/request_permission         a turn with Harness's approvals (mode Ask, an agent's approvals: CAPS
+                                          approvals, `TurnSpec.approval_tool`): Allow / Deny of the user, through
+                                          the approval server's files (approval_mcp.ask). Otherwise answered
+                                          "allow" (once: "always" makes some agents write a settings file) when the
+                                          turn asks nothing (bypass, or Harness's walls), "reject" when its mode
+                                          asks and nobody can answer. A question to the user (`question`) is asked
+                                          the same way when the turn has approvals, else "cancelled"; a finished
+                                          plan (`plan`) ends a plan-mode turn: it is the answer
+    -> session/prompt (again)             a message written while the turn runs (`INJECT`: an agent that reads a
+                                          prompt sent during a turn before its next model call); its reply is waited
+                                          for before the pipe is closed
     <- the prompt's reply {stopReason}    end of turn: the pipe is closed, the agent exits
 
 What ACP does not carry is declared, not guessed: it gives the size of the context (`usage_update`), not the tokens
@@ -30,19 +40,26 @@ Stdlib only (a helper runs without the server's dependencies).
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import signal
 import threading
 import time
+from pathlib import Path
 
+from maxxing import approval_mcp
 from maxxing.engines import contract, helper
 
 PROTOCOL = 1                                 # ACP's own version number (initialize)
 # ACP's tool kinds -> Harness's (contract.TOOL_KINDS); a module's TOOLS is more exact when it knows the tool's name
 KINDS = {"read": "read", "edit": "edit", "search": "search", "execute": "shell", "fetch": "fetch"}
 END_GRACE_S = 0.5                            # after the prompt's reply: the last notifications (usage) come in
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+               ".webp": "image/webp"}
+IMAGE_MAX = 5_000_000                        # bytes of one picture sent with the message (bigger: its path only)
+ATTACHED = re.compile(r"^Attached files:\n((?:- .+\n?)+)", re.M)     # runner.build_prompt's list of the attachments
 STOPS = {"max_tokens": "the model reached its output limit", "max_turn_requests": "the agent reached its limit of "
          "model calls for one turn", "refusal": "the model refused to go on"}
 
@@ -80,10 +97,15 @@ class Turn(helper.Turn):
     AUTH = ""                                # the auth method to select (a key given by environment), if it must be
     TOOLS: dict[str, tuple[str, dict[str, str]]] = {}    # its tool names -> (kind, {its input field: Harness's})
     LOST = re.compile(r"unknown session|session\b.*not found|not found: session|no such session|does not exist", re.I)
+    IMAGES = False                           # the message's pictures go as ACP image blocks (CAPS images)
+    approval: dict | None = None             # Harness's approval files of the turn (__init__), None = no approvals
+    plan_given = False                       # a plan-mode turn ended with its plan (`plan`)
+    INJECT = False                           # a message written during the turn goes as a prompt (CAPS inject)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self._lock = threading.Lock()
+        self._ids = threading.Lock()         # request ids: the reader of a message (inject) calls too
         self._next = 0
         self._wait: dict[int, str] = {}      # request id -> what it was
         self.live = False                    # the prompt is sent: updates are this turn's (before: a replayed history)
@@ -95,7 +117,16 @@ class Turn(helper.Turn):
         self._say: list[str] = []
         self._think: list[str] = []
         self._tools: dict[str, dict] = {}
-        self.mcp = helper.servers_of(self.run)
+        self.mcp = dict(helper.servers_of(self.run))
+        # Harness's approval server is not the agent's tool: its permission requests are asked through its files
+        srv = self.mcp.pop(approval_mcp.SERVER_NAME, None)
+        if self.spec.approval_tool and srv is not None:
+            env = contract.mcp_servers(self.spec).get(approval_mcp.SERVER_NAME, {}).get("env") or {}
+            if env.get("MAXXING_APPROVAL_DIR"):
+                self.approval = {"folder": env["MAXXING_APPROVAL_DIR"], "session": env.get("MAXXING_SESSION") or "",
+                                 "agent_path": env.get("MAXXING_AGENT_PATH") or "",
+                                 "timeout": env.get("MAXXING_APPROVAL_TIMEOUT") or approval_mcp.DEFAULT_TIMEOUT_S}
+        self._injects = 0                    # messages sent during the turn whose reply has not come
 
     # -- the wire ---------------------------------------------------------------------------------------------------
     def _send(self, msg: dict) -> None:
@@ -110,9 +141,20 @@ class Turn(helper.Turn):
                 pass
 
     def _call(self, what: str, method: str, params: dict) -> None:
-        self._next += 1
-        self._wait[self._next] = what
-        self._send({"id": self._next, "method": method, "params": params})
+        with self._ids:
+            self._next += 1
+            rid = self._next
+            self._wait[rid] = what
+            if what == "inject":
+                self._injects += 1
+        self._send({"id": rid, "method": method, "params": params})
+
+    def _close_when_done(self) -> None:
+        """After the prompt's reply: closed unless a message sent during the turn still waits for its reply."""
+        with self._ids:
+            if self._injects:
+                return
+        self._close()
 
     def _close(self) -> None:
         """End of input: the agent saves its session and exits; killed if it is still there after the grace."""
@@ -146,8 +188,11 @@ class Turn(helper.Turn):
             elif msg["method"] == "session/update" and self.live:
                 self.start()
                 self.on((msg.get("params") or {}).get("update") or {})
-        elif msg.get("id") in self._wait:
-            self._reply(self._wait.pop(msg["id"]), msg)
+        else:
+            with self._ids:
+                what = self._wait.pop(msg.get("id"), None) if msg.get("id") in self._wait else None
+            if what is not None:
+                self._reply(what, msg)
 
     # -- the handshake ----------------------------------------------------------------------------------------------
     def _reply(self, what: str, msg: dict) -> None:
@@ -189,6 +234,8 @@ class Turn(helper.Turn):
                 self.replied(res)
             if err:
                 self._fail(text or "the turn failed", close=False)
+            elif stop == "cancelled" and self.plan_given and not self.interrupted:
+                self.finished = True         # cut by us once the plan was given: the plan is the answer
             elif stop == "cancelled":
                 self.interrupted = True
             else:
@@ -196,11 +243,20 @@ class Turn(helper.Turn):
                 if stop in STOPS:
                     helper.emit(contract.ev("note", level="warn", text=f"{self.eng.LABEL}: {STOPS[stop]}."))
             self.ended = True
-            threading.Timer(END_GRACE_S, self._close).start()
+            threading.Timer(END_GRACE_S, self._close_when_done).start()
+        elif what == "inject":               # (one that came too late became a turn of its own: waited for)
+            with self._ids:
+                self._injects -= 1
+            if not err:
+                self.replied_inject(res)
+            if self.ended:
+                threading.Timer(END_GRACE_S, self._close_when_done).start()
 
     def _open(self) -> None:
         p = {"cwd": self.cwd, "mcpServers": servers(self.mcp)}
-        if self.thread:
+        if self.spec.fork and self.thread:   # a side question: a copy of the session (ACP session/fork)
+            self._call("session", "session/fork", {"sessionId": self.thread, **p})
+        elif self.thread:
             self._call("session", "session/load", {"sessionId": self.thread, **p})
         else:
             self._call("session", "session/new", p)
@@ -228,6 +284,57 @@ class Turn(helper.Turn):
 
     def replied(self, res: dict) -> None:
         """The prompt's reply, for an agent that says there what the turn used (`self.total`)."""
+
+    def replied_inject(self, res: dict) -> None:
+        """The reply to a message sent during the turn (`INJECT`)."""
+
+    def blocks(self) -> list[dict]:
+        """The message's ACP content: its text, then (`IMAGES`) the pictures of its attachments as image blocks."""
+        out: list[dict] = [{"type": "text", "text": self.prompt}]
+        return out + (self.pictures(self.prompt) if self.IMAGES else [])
+
+    def pictures(self, text: str) -> list[dict]:
+        """The attached pictures (runner.build_prompt's list) as image blocks: only files inside the turn's folder
+        (a list typed by hand never reads elsewhere), under IMAGE_MAX bytes, not under a hidden folder of the
+        policy. A picture left out stays a path: the agent can read it with its own tool, under its rules."""
+        out: list[dict] = []
+        m = ATTACHED.search(text)
+        if not m:
+            return out
+        try:
+            root = os.path.realpath(self.cwd)
+        except OSError:
+            return out
+        hidden = [os.path.realpath(h) for h in self.spec.policy.hidden]
+        for line in m.group(1).splitlines():
+            path = line[2:].strip()
+            mime = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+            if not mime:
+                continue
+            try:
+                real = os.path.realpath(path)
+                inside = os.path.commonpath([real, root]) == root
+                if not inside or any(os.path.commonpath([real, h]) == h for h in hidden) \
+                        or not os.path.isfile(real) or os.path.getsize(real) > IMAGE_MAX:
+                    continue
+                with open(real, "rb") as fh:
+                    data = base64.b64encode(fh.read()).decode()
+            except (OSError, ValueError):
+                continue
+            out.append({"type": "image", "mimeType": mime, "data": data})
+        return out
+
+    def inject(self, text: str) -> bool:
+        """A message written while the turn runs (`INJECT`): sent as a prompt the agent reads before its next model
+        call. False when it cannot be (not supported, the turn not started, ending or cut): it then runs as the
+        next message."""
+        if not self.INJECT or not self.live or self.ended or self.interrupted or self.plan_given:
+            return False
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return False
+        self._call("inject", "session/prompt", {"sessionId": self.thread, "prompt": [{"type": "text", "text": text}]})
+        return True
 
     def price(self) -> float | None:
         """This turn's cost so far from `self.usage`, when the module can price its tokens (None: it cannot)."""
@@ -260,8 +367,7 @@ class Turn(helper.Turn):
         if self.interrupted:                 # cut short while the session was opening: nothing was asked
             return self._close()
         self.live = True
-        self._call("prompt", "session/prompt", {"sessionId": self.thread,
-                                                "prompt": [{"type": "text", "text": self.prompt}]})
+        self._call("prompt", "session/prompt", {"sessionId": self.thread, "prompt": self.blocks()})
 
     def _fail(self, text: str, close: bool = True) -> None:
         self.start()
@@ -275,19 +381,99 @@ class Turn(helper.Turn):
         summary, on text Harness did not write) is refused everything it has to ask for."""
         return self.spec.only_kinds is None
 
+    def asks(self) -> bool:
+        """Whether the turn's mode asks before what is not pre-allowed (Harness's mode `default`, `acceptEdits` or
+        `plan` outside its walls): with no approvals, nobody can answer and the request is refused."""
+        return self.spec.mode in ("default", "acceptEdits", "plan") and not self.spec.policy.walled
+
+    def plan(self, msg: dict) -> str | None:
+        """The finished plan, when a permission request is the agent's "plan ready" (else None)."""
+        return None
+
+    def answers(self, msg: dict) -> list[str]:
+        """The answers offered by a question (`question`), in their order."""
+        return [str(o.get("name") or "") for o in (msg.get("params") or {}).get("options") or [] if isinstance(o, dict)]
+
     def _asked(self, msg: dict) -> None:
-        """A request of the agent. A permission: allowed (the turn's limits are Harness's walls, not questions);
-        anything else is a client capability Harness did not declare."""
+        """A request of the agent. A permission: asked to the user when the turn has Harness's approvals, else
+        allowed when the turn asks nothing (its limits are Harness's walls, not questions), refused when its mode
+        asks; anything else is a client capability Harness did not declare."""
         if msg["method"] != "session/request_permission":
             return self._send({"id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
-        if self.interrupted or self.question(msg):
-            return self._send({"id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+        if self.interrupted:
+            return self._answer(msg, None)
+        plan = self.plan(msg)
+        if plan is not None:
+            return self._planned(msg, plan)
+        if self.question(msg):
+            if self.approval is None or not self.allows():
+                return self._answer(msg, None)
+            return self._ask(msg, question=True)
+        if not self.allows():
+            return self._answer(msg, False)
+        if self.approval is not None:
+            return self._ask(msg)
+        self._answer(msg, not self.asks())
+
+    def _answer(self, msg: dict, allow: bool | None, option: str = "") -> None:
+        """Select the first option of that kind (allow / reject), or `option`; None (or no such option): cancelled."""
         opts = [o for o in (msg.get("params") or {}).get("options") or [] if isinstance(o, dict)]
-        kinds = ("allow_once", "allow_always") if self.allows() else ("reject_once", "reject_always")
-        pick = next((o for k in kinds for o in opts if o.get("kind") == k), None)
-        if pick is None:                     # no such choice offered: nothing is selected for it
+        if option:
+            pick = next((o for o in opts if o.get("optionId") == option), None)
+        elif allow is None:
+            pick = None
+        else:
+            kinds = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
+            pick = next((o for k in kinds for o in opts if o.get("kind") == k), None)
+        if pick is None or self.interrupted:
             return self._send({"id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
         self._send({"id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": pick.get("optionId")}}})
+
+    def _ask(self, msg: dict, question: bool = False) -> None:
+        """Harness's Allow / Deny (approval_mcp.ask: the card in the session, Telegram), in a thread of its own: the
+        turn's other messages and an interrupt are read meanwhile. A question: its answer is the option the user
+        names in the reason of a Deny (its label or its number); anything else leaves the agent to decide."""
+        p = msg.get("params") or {}
+        call = p.get("toolCall") if isinstance(p.get("toolCall"), dict) else {}
+        if question:
+            labels = self.answers(msg)
+            args = {"tool_name": "ask_user", "tool_kind": "ask_user", "tool_use_id": str(call.get("toolCallId") or ""),
+                    "input": {"question": str(call.get("title") or ""), "options": labels,
+                              "how": "Deny with the option's label or number as the reason to answer it."}}
+        else:
+            uid = str(call.get("toolCallId") or "")
+            t = self._tools.get(uid) or {}
+            name = t.get("name") or self.name_of(call) or "tool"
+            raw = call.get("rawInput") if isinstance(call.get("rawInput"), dict) else (t.get("raw") or {})
+            kind, inp, _srv = self.tool(name, str(call.get("kind") or t.get("kind") or ""), raw)
+            args = {"tool_name": name, "tool_kind": kind, "input": inp, "tool_use_id": uid}
+
+        def wait() -> None:
+            try:
+                got = approval_mcp.ask(args, ctx=self.approval)
+            except Exception:  # noqa: BLE001 - never leave the agent waiting
+                got = {"behavior": "deny"}
+            if not question:
+                return self._answer(msg, got.get("behavior") == "allow")
+            said = str(got.get("message") or "").partition(":")[2].strip().rstrip(".").strip().lower()
+            labels = [x.lower() for x in self.answers(msg)]
+            opts = [o for o in p.get("options") or [] if isinstance(o, dict)]
+            n = labels.index(said) if said in labels else int(said) - 1 if said.isdigit() else -1
+            self._answer(msg, None, str(opts[n].get("optionId")) if 0 <= n < len(opts) else "")
+        threading.Thread(target=wait, daemon=True).start()
+
+    def _planned(self, msg: dict, plan: str) -> None:
+        """A plan-mode turn whose plan is ready: Harness's plan mode lets the user validate it after the turn (the
+        next message is in another mode), so the plan is the answer and the turn ends here."""
+        if self.spec.mode != "plan":
+            return self._answer(msg, None)
+        self._flush()
+        if plan.strip():
+            self._say.append(plan.strip())
+            self._flush()
+        self.plan_given = True
+        self._answer(msg, None)
+        self._send({"method": "session/cancel", "params": {"sessionId": self.thread}})
 
     # -- the translation --------------------------------------------------------------------------------------------
     def on(self, up: dict) -> None:
@@ -370,6 +556,14 @@ class Turn(helper.Turn):
         if p is not None and p.poll() is not None or self.ended:
             return
         self.interrupted = True
+        if self.approval is not None:        # a card still waiting: nobody can use its answer any more
+            with approval_mcp._mine_lock:
+                mine = set(approval_mcp._mine)
+            if mine:
+                try:
+                    approval_mcp.expire(Path(self.approval["folder"]), self.approval["session"] or None, mine)
+                except Exception:  # noqa: BLE001
+                    pass
         if p is None:
             return
         if not self.live:

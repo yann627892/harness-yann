@@ -31,6 +31,7 @@ import { MIN_W, MAX_W, NewSessionColumn, SessionColumn, StripContext, type Colum
 import { PreviewProvider } from './FilePreview'
 import { parseAgentPath, topicLabel, useIsMobile } from './util'
 import { useTouchNav } from '@/components/shell/TouchNav'
+import { TouchTabBar } from '@/components/shell/TouchTabBar'
 import { PageList } from '@/components/shell/PageList'
 import { useUI } from '@/stores/ui'
 import { enter, MaxxingDriver, promoteColumn, useMaxxing, useMaxxingEnabled } from './maxxing'
@@ -93,19 +94,21 @@ function Workspace() {
   const focusedId = focusedCol?.kind === 'session' ? focusedCol.id : null
   const { data: focusedSession } = useSessionSeeded(focusedId)
   const paramPath = params.get('path')
-  // A project space of the Windows layout holds its project's sessions only: one of another project that got
-  // here (opened from the palette, a mention) leaves, and its address takes the desktop to its own space.
+  // The project filter of the Windows layout: the open sessions of other projects are kept off the screen, still
+  // open (store `showOnly`); they come back with every project. One whose project is not known yet stays.
   const focusProject = useFocusProject()
   const inFront = useInFront()
+  const hiddenCols = useSessionsUI((s) => s.hidden)
   React.useEffect(() => {
-    if (!focusProject || !sessions) return
-    const inside = (p: string) => p.startsWith(`projects/${focusProject}/`)
     const st = useSessionsUI.getState()
-    for (const c of st.cols) {
-      const p = c.kind === 'new' ? c.path : sessions.find((x) => x.id === c.id)?.path
-      if (p !== undefined && !inside(p)) st.close(c.key)
-    }
-  }, [focusProject, sessions, cols])
+    if (!focusProject) return st.showOnly(null)
+    if (!sessions) return
+    const byId = new Map(sessions.map((x) => [x.id, x.path]))
+    st.showOnly((c) => {
+      const p = c.kind === 'new' ? c.path : byId.get(c.id)
+      return p === undefined || p.startsWith(`projects/${focusProject}/`)
+    })
+  }, [focusProject, sessions, cols, hiddenCols])
   const currentTopic = focusedCol?.kind === 'new' ? focusedCol.path : (focusedSession?.path ?? paramPath)
 
   // new=1&prompt=<text>: put the text in the new column's draft before the composer mounts (read at its first render).
@@ -876,12 +879,15 @@ function MobileOverlay({ col, sessions, onPick }: { col: Col; sessions: Session[
     }
   }, [])
   return (
-    <div ref={ref} className="fixed inset-0 z-[45] flex flex-col bg-background pr-[var(--safe-right)] pl-[var(--safe-left)]" data-touch-layer data-testid="touch-session">
-      <div ref={body} className="flex min-h-0 flex-1 flex-col">
+    <div ref={ref} className="fixed inset-0 z-[45] flex flex-col bg-background [--safe-bottom-ui:0px]" data-touch-layer data-testid="touch-session">
+      {/* the side insets on the page only (the tab bar has its own); no bottom inset above the bar */}
+      <div ref={body} className="flex min-h-0 flex-1 flex-col pr-[var(--safe-right)] pl-[var(--safe-left)]">
         <MobileTabsSlot.Provider value={tabs ? <TabsBar sessions={sessions} onPick={onPick} edge className="-mx-3 border-b-0 bg-transparent px-0 py-1 [&>button]:mr-3" /> : null}>
           <ColumnFor col={col} index={0} count={1} variant="mobile" />
         </MobileTabsSlot.Provider>
       </div>
+      {/* this layer covers the shell: the tab bar comes again at its foot (hidden while the keyboard is up) */}
+      <TouchTabBar />
     </div>
   )
 }

@@ -9,13 +9,9 @@ import type { SentMention } from '@/lib/types'
 /** What the sessions list is grouped by: `project` (projects > topics > sessions) or `session` (only the
  *  sessions, each labelled with its project › topic, most used first by default). */
 export type ListBy = 'project' | 'session'
-/** Layout of the `project` list: `tree` (foldable), `drill` (one level at a time). */
-export type TreeMode = 'tree' | 'drill'
-export const TREE_MODES: TreeMode[] = ['tree', 'drill']
 /** `used`: most used lately (turns, faded by the age of the last activity). */
 export type FlatSort = 'used' | 'recent' | 'name' | 'created'
 export const FLAT_SORTS: FlatSort[] = ['used', 'recent', 'name', 'created']
-export const RECENT_COUNTS = [3, 5, 10, 20]
 
 /** `below`: the column sits under the one before it (sessions share a column of the strip: 2 or 3 stacked).
  *  `wide`: without a set width, its column of the strip takes two shares of the room instead of one.
@@ -76,6 +72,15 @@ function detach(cols: Col[], key: string): Col[] {
   return out
 }
 
+/** When the other sessions leave and only a stack of two is left, the two go side by side, each on half of the
+ *  strip (left = the top one): a stack is there to fit more sessions, not to keep two of them small. */
+export function sideBySide(before: Col[], after: Col[], widths: Record<string, number>): { cols: Col[]; widths: Record<string, number> } {
+  if (before.length <= 2 || after.length !== 2 || !after[1].below) return { cols: after, widths }
+  const cols = after.map(({ below: _b, wide: _w, half: _h, ...c }) => c as Col)
+  const { [cols[0].key]: _a, [cols[1].key]: _b2, ...rest } = widths
+  return { cols, widths: rest }
+}
+
 /** Whether `key` can move one strip column to the left (-1) or right (+1): a session of a pair always can (it leaves
  *  the pair on that side). */
 function canShift(cols: Col[], key: string, dir: -1 | 1): boolean {
@@ -99,20 +104,11 @@ type State = {
   expanded: Record<string, boolean>
   treeHidden: boolean
   listBy: ListBy
-  treeMode: TreeMode
-  /** Where the `drill` layout is: projects (both null), a project's topics, or a topic's sessions. */
-  drill: { project: string | null; topic: string | null }
   flatSort: FlatSort
   /** Sort direction of the `flat` layout (true = newest / Z first). */
   flatDesc: boolean
-  showFavorites: boolean
-  showRecent: boolean
-  recentCount: number
   setListBy: (by: ListBy) => void
-  setTreeMode: (m: TreeMode) => void
-  setDrill: (d: { project: string | null; topic: string | null }) => void
   setFlatSort: (sort: FlatSort, desc?: boolean) => void
-  setBlocks: (b: Partial<Pick<State, 'showFavorites' | 'showRecent' | 'recentCount'>>) => void
   /** Tree shows only these sessions (a badge was clicked); not persisted. */
   show: SessionShow | null
   setShow: (show: SessionShow | null) => void
@@ -172,14 +168,18 @@ type State = {
   /** Tabs view: one session on screen, the open ones as chips above it (the columns stay as they are). */
   tabs: boolean
   setTabs: (v: boolean) => void
-  /** The open sessions of the other project spaces of the Windows layout (features/desktop/focus.ts), by space
-   *  ('' = every project): each space has its own. */
-  spaces: Record<string, Pick<State, 'cols' | 'focused' | 'widths'>>
-  /** Leave space `from` (its open sessions are put away) for space `to` (its own come back). */
-  swapSpace: (from: string, to: string) => void
+  /** Open sessions the project filter keeps off the screen (the Windows layout, features/desktop/focus.ts). They
+   *  are still open: the same one list as `cols`, shared with the other devices; no filter, they are all in `cols`. */
+  hidden: Col[]
+  /** The order of every open session when the filter first hid some: they come back where they were. */
+  hiddenOrder: string[]
+  /** The project filter: only the sessions `inside` says yes to stay on screen, the others wait in `hidden`
+   *  (null: no filter, everything is back). Nothing is opened nor closed. */
+  showOnly: (inside: ((c: Col) => boolean) | null) => void
 }
 
-export type SessionShow = 'running' | 'unread'
+/** A chip above the list: only the sessions running, unread, starred, or the latest ones. */
+export type SessionShow = 'running' | 'unread' | 'favorites' | 'recent'
 
 const uid = () => Math.random().toString(36).slice(2, 10)
 
@@ -193,19 +193,11 @@ export const useSessionsUI = create<State>()(
       expanded: {},
       treeHidden: false,
       listBy: 'project',
-      treeMode: 'tree',
-      drill: { project: null, topic: null },
       flatSort: 'used',
       flatDesc: true,
-      showFavorites: true,
-      showRecent: false,
-      recentCount: 5,
       setListBy: (listBy) => set({ listBy }),
-      setTreeMode: (treeMode) => set({ treeMode }),
-      setDrill: (drill) => set({ drill }),
       // A new criterion starts in its natural direction: newest first for dates, A to Z for names.
       setFlatSort: (flatSort, desc) => set({ flatSort, flatDesc: desc ?? flatSort !== 'name' }),
-      setBlocks: (b) => set(b),
       openSession: (id, opts = {}) => {
         const { focus = true } = opts
         const existing = get().cols.find((c) => c.kind === 'session' && c.id === id)
@@ -213,13 +205,15 @@ export const useSessionsUI = create<State>()(
           if (focus) set({ focused: existing.key })
           return existing.key
         }
-        const col: Col = { key: uid(), kind: 'session', id }
+        // one the project filter kept off the screen: asked for, it comes back (its own column)
+        const waiting = get().hidden.find((c) => c.kind === 'session' && c.id === id)
+        const col: Col = waiting ? { key: waiting.key, kind: 'session', id } : { key: uid(), kind: 'session', id }
         set((s) => {
           const cols = [...s.cols]
           const at = opts.after ? cols.findIndex((c) => c.key === opts.after) : -1
           if (at >= 0) cols.splice(at + 1, 0, col)
           else cols.push(col)
-          return { cols, focused: focus ? col.key : s.focused }
+          return { cols, focused: focus ? col.key : s.focused, ...(waiting && { hidden: s.hidden.filter((c) => c !== waiting) }) }
         })
         return col.key
       },
@@ -238,8 +232,8 @@ export const useSessionsUI = create<State>()(
         set((s) => {
           const i = s.cols.findIndex((c) => c.key === key)
           if (i < 0) return s
-          const cols = normalizeCols(detach(s.cols, key))
-          const { [key]: _w, ...widths } = s.widths
+          const { [key]: _w, ...left } = s.widths
+          const { cols, widths } = sideBySide(s.cols, normalizeCols(detach(s.cols, key)), left)
           let focused = s.focused
           if (focused === key) focused = cols[Math.min(i, cols.length - 1)]?.key ?? null
           return { cols, widths, focused }
@@ -247,6 +241,7 @@ export const useSessionsUI = create<State>()(
       closeSession: (id) => {
         const c = get().cols.find((x) => x.kind === 'session' && x.id === id)
         if (c) get().close(c.key)
+        else if (get().hidden.some((x) => x.kind === 'session' && x.id === id)) set((s) => ({ hidden: s.hidden.filter((x) => !(x.kind === 'session' && x.id === id)) }))
       },
       becomeSession: (key, id) =>
         set((s) => {
@@ -404,15 +399,26 @@ export const useSessionsUI = create<State>()(
         const cur = get().dropBeside
         if (cur?.top !== dropBeside?.top || cur?.side !== dropBeside?.side) set({ dropBeside })
       },
-      spaces: {},
-      swapSpace: (from, to) => {
-        if (from === to) return
-        const s = get()
-        const next = s.spaces[to]
-        const spaces = { ...s.spaces, [from]: { cols: s.cols, focused: s.focused, widths: s.widths } }
-        delete spaces[to]
-        set({ spaces, cols: normalizeCols(next?.cols || []), focused: next?.focused ?? null, widths: next?.widths || {} })
-      },
+      hidden: [],
+      hiddenOrder: [],
+      showOnly: (inside) =>
+        set((s) => {
+          const out = inside ? s.cols.filter((c) => !inside(c)) : []
+          const back = inside ? s.hidden.filter(inside) : s.hidden
+          if (!out.length && !back.length) return s
+          const hiddenOrder = s.hidden.length ? s.hiddenOrder : s.cols.map((c) => c.key)
+          const rank = new Map(hiddenOrder.map((k, i) => [k, i]))
+          let cols = s.cols
+          for (const c of out) cols = detach(cols, c.key)
+          // back where they were: among the sessions that were open then; the ones opened since stay after them
+          const at = (c: Col) => rank.get(c.key) ?? hiddenOrder.length
+          cols = normalizeCols([...cols, ...back].map((c, i) => ({ c, i })).sort((a, b) => at(a.c) - at(b.c) || a.i - b.i).map((x) => x.c))
+          const split = sideBySide(s.cols, cols, s.widths)
+          cols = split.cols
+          const hidden = [...s.hidden.filter((c) => !back.includes(c)), ...out]
+          const focused = cols.some((c) => c.key === s.focused) ? s.focused : (cols[0]?.key ?? null)
+          return { cols, widths: split.widths, hidden, hiddenOrder: hidden.length ? hiddenOrder : [], focused }
+        }),
       dropStack: null,
       setDropStack: (dropStack) => {
         const cur = get().dropStack
@@ -426,7 +432,7 @@ export const useSessionsUI = create<State>()(
       migrate: (persisted, version) => {
         const p = (persisted || {}) as Record<string, unknown>
         if (version < 2) {
-          if (p.treeMode === 'flat') Object.assign(p, { listBy: 'session', treeMode: 'tree' })
+          if (p.treeMode === 'flat') p.listBy = 'session'
           p.flatSort = 'used'
         }
         return p as unknown as State
@@ -440,14 +446,10 @@ export const useSessionsUI = create<State>()(
         treeHidden: s.treeHidden,
         tabs: s.tabs,
         listBy: s.listBy,
-        treeMode: s.treeMode,
-        drill: s.drill,
         flatSort: s.flatSort,
         flatDesc: s.flatDesc,
-        showFavorites: s.showFavorites,
-        showRecent: s.showRecent,
-        recentCount: s.recentCount,
-        spaces: s.spaces,
+        hidden: s.hidden,
+        hiddenOrder: s.hiddenOrder,
       }),
       // Unknown values (older or edited storage) fall back to the defaults.
       merge: (persisted, current) => {
@@ -458,15 +460,18 @@ export const useSessionsUI = create<State>()(
         if (p.listBy !== 'session') p.listBy = 'project'
         p.cols = normalizeCols(Array.isArray(p.cols) ? p.cols : [])
         if (typeof p.rowSplit !== 'number' || !(p.rowSplit >= ROW_SPLIT_MIN && p.rowSplit <= ROW_SPLIT_MAX)) p.rowSplit = 0.5
-        if (!TREE_MODES.includes(p.treeMode)) p.treeMode = 'tree'
         if (!FLAT_SORTS.includes(p.flatSort)) p.flatSort = 'used'
         p.flatDesc = p.flatSort !== 'name'             // no reverse button: always the natural order
-        if (!RECENT_COUNTS.includes(p.recentCount)) p.recentCount = 5
-        if (!p.drill || typeof p.drill !== 'object') p.drill = { project: null, topic: null }
-        const spaces: State['spaces'] = {}
-        for (const [k, v] of Object.entries(p.spaces && typeof p.spaces === 'object' ? p.spaces : {}))
-          if (v && typeof v === 'object') spaces[k] = { cols: normalizeCols(Array.isArray(v.cols) ? v.cols : []), focused: typeof v.focused === 'string' ? v.focused : null, widths: v.widths && typeof v.widths === 'object' ? v.widths : {} }
-        p.spaces = spaces
+        // (the one-level-at-a-time layout, `treeMode` / `drill`, is gone: the tree only)
+        delete (p as { treeMode?: unknown; drill?: unknown }).treeMode
+        delete (p as { drill?: unknown }).drill
+        // (the Favorites / Recent blocks on top became the chips of the same names: `show`)
+        for (const k of ['showFavorites', 'showRecent', 'recentCount']) delete (p as Record<string, unknown>)[k]
+        // (the open sessions each project space once kept for itself, `spaces`, are dropped: one list, filtered)
+        delete (p as { spaces?: unknown }).spaces
+        const open = new Set(p.cols.map((c) => c.key))
+        p.hidden = (Array.isArray(p.hidden) ? p.hidden : []).filter((c) => c && typeof c.key === 'string' && !open.has(c.key))
+        p.hiddenOrder = Array.isArray(p.hiddenOrder) ? p.hiddenOrder.filter((k) => typeof k === 'string') : []
         return p
       },
     },
@@ -748,7 +753,7 @@ export async function leftOutbox(k: string): Promise<OutboxEntry[]> {
 
 /* ---------------------------------------------------------------- Seeds (a message brought back into a composer) */
 /** What a message puts back in a composer: Edit on a stopped message, "New session from this message". */
-export type Seed = { text: string; quotes: string[]; notes?: Record<string, string>; attachments: string[] }
+export type Seed = { text: string; quotes: string[]; notes?: Record<string, string>; attachments: string[]; /** quotes added after the others, the last one shown unfolded (a passage quoted from a document) */ append?: boolean }
 const SEED_EVENT = 'mx-seed'
 const seeds = new Map<string, Seed>()
 /** Hands `seed` to the composer of draft `k`: applied at once if it is open, else when it mounts. */

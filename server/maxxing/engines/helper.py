@@ -4,11 +4,13 @@ A helper is a small program of ours that drives an engine's CLI once per user me
 protocol (engines/contract.py), never another CLI's: `python -m maxxing.engines.<id>`.
 
     stdin   JSON lines: {"cmd": "start", "spec": TurnSpec} first, then {"cmd": "message", "text"} (one message = one
-            turn of the CLI), {"cmd": "interrupt"} (stop the running step, keep the process and the thread: the next
-            message goes on), {"cmd": "answer", ...} (the answer to an `ask` event: reserved, no helper engine asks
-            today - the helper says so with an error event instead of ignoring it). A field of the start command that
-            this version does not know ends the process with an error naming it (a dropped field would be a dropped
-            restriction). End of input = finish the running turn, then exit.
+            turn of the CLI; written while a turn runs, added to that turn when the engine's Turn can: `inject`),
+            {"cmd": "interrupt"} (stop the running step, keep the process and the thread: the next message goes on),
+            {"cmd": "answer", ...} (the answer to an `ask` event: reserved, no helper engine asks today - an engine
+            that asks does it through Harness's approval server, engines/acp.py - the helper says so with an error
+            event instead of ignoring it). A field of the start command that this version does not know ends the
+            process with an error naming it (a dropped field would be a dropped restriction). End of
+            input = finish the running turn, then exit.
     stdout  Harness events, one JSON line each (contract.ev / tool_use / result): per turn `init` when the CLI really
             started, then assistant / thinking / tool_use / tool_result / usage / note, and exactly one `result`.
     stderr  what the CLI said; before any event, a fixed marker line tells why the process cannot go on:
@@ -74,6 +76,18 @@ class HelperEngine(contract.Engine):
                 env.pop(k, None)
         return contract.LaunchPlan(argv=list(engines.command(self.id)), env=env, cwd=spec.cwd,
                                    first=contract.cmd_start(spec))
+
+    def fork_ask(self, thread: str, question: str, *, cwd: str, model: str = "",
+                 policy: "contract.Policy | None" = None, env_extra: dict | None = None, keys=None, path: str = "",
+                 timeout: float = 120, tools_off: list[str] | None = None, budget_usd: float | None = None) -> dict:
+        """The side question (CAPS aside): an ephemeral turn in plan mode on a copy of Harness's thread `thread`
+        (`TurnSpec.fork`: the engine's module copies it and its Turn opens the copy; the thread is never written).
+        `cost` is the question's own (helper engines report each turn's cost, not a thread's running total)."""
+        spec = contract.TurnSpec(session="aside", cwd=cwd, path=path, model=model, mode="plan", ephemeral=True,
+                                 stream=False, fork=thread, mcp_strict=True, policy=policy or contract.Policy(),
+                                 tools_off=list(tools_off or []), budget_usd=budget_usd, env=dict(env_extra or {}),
+                                 keys=keys)
+        return self.run_once(spec, question, timeout)
 
     def start_failure(self, rc: int, stderr: str, errors: list[str]) -> str:
         if MARKER_EXISTS in stderr:
@@ -513,6 +527,10 @@ class Turn:
             except OSError:
                 pass
 
+    def inject(self, text: str) -> bool:
+        """A message written while this turn runs, added to it (CAPS inject); False: it runs as the next turn."""
+        return False
+
     def interrupt(self) -> None:
         """Cut the turn short: the stop signal to the engine itself (it ends its turn and keeps its thread), its whole
         group killed if it is still there after GRACE_S."""
@@ -588,6 +606,11 @@ def main(argv: list[str], eng) -> int:
                     f"(or `maxxing engines install {eng.ID}`).")
     threads = Threads(eng.home() / "threads.json")
     thread = None
+    if spec.ephemeral and spec.fork:          # a side question: the engine's thread of that Harness thread, copied
+        thread = threads.get(spec.fork).get("thread")
+        if not thread or not getattr(eng, "FORKS", False):
+            sys.stderr.write(MARKER_LOST + f": {spec.fork}\n")
+            return 1
     if not spec.ephemeral:
         thread = threads.get(tid).get("thread")
         alive = getattr(eng, "thread_alive", None)
@@ -635,6 +658,9 @@ def main(argv: list[str], eng) -> int:
                                  "(`answer`) was ignored."))
             elif cmd.get("cmd") == "message" and isinstance(cmd.get("text"), str):
                 with cond:
+                    # written while a turn runs: added to it when the engine can (CAPS inject), else the next turn
+                    if current and not messages and current[-1].inject(cmd["text"]):
+                        continue
                     messages.append(cmd["text"])
                     cond.notify()
         eof.set()

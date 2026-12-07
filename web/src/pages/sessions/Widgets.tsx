@@ -86,20 +86,29 @@ export function ModelPicker({
   // the active engine's list (one engine for all Harness): its own models, then the favourites of Settings -> Engine
   const { data } = useChatModels()
   const { caps } = useActiveEngine()
+  const { data: claude } = useClaudeStatus()
   const all = data?.models || []
   // the gateway ids of the fork arrive with `provider: "gateway:<id>"`; ChatModel keeps them as plain strings
   const models = all.map((m) => ({ ...m, provider: (m.provider || undefined) as ClaudeProvider | undefined, label: m.label || shortModel(m.id) }))
+  const gwName = (p?: ClaudeProvider | null): string | undefined => {
+    if (!p || p === 'anthropic') return undefined
+    const id = p.startsWith('gateway:') ? p.slice('gateway:'.length) : ''
+    const gws = claude?.gateways || []
+    return (id ? gws.find((g) => g.id === id) : gws.find((g) => g.default) || claude?.gateway)?.name
+  }
   const def = defaultModel || data?.default || ''
   const next = chosen || def
   const shown = real || next
   const differs = !!real && !!next && !matchesModel(real, next)
   const label = shown ? modelLabel(shown, models) : t('sessions.model.default')
   const canEffort = !!onEffort && !!caps?.effort.length
-  const tip = differs
+  const side = chosenProvider || models.find((m) => m.id === shown)?.provider
+  const gw = gwName(side)
+  const tip = `${differs
     ? t('sessions.model.differs', { real: modelLabel(real, models), next: modelLabel(next, models) })
     : real
       ? t('sessions.model.answered', { model: modelLabel(real, models) })
-      : t('sessions.model.next', { model: next ? modelLabel(next, models) : t('sessions.model.default') })
+      : t('sessions.model.next', { model: next ? modelLabel(next, models) : t('sessions.model.default') })}${gw ? ` · ${gw}` : ''}`
   const pick = async (model: string, provider?: '' | ClaudeProvider) => {
     const target = model || def
     const ctx = contextTokens ?? 0
@@ -122,16 +131,15 @@ export function ModelPicker({
       <span className="min-w-0 flex-1 truncate" title={m.id}>{m.label || modelLabel(m.id)}</span>
       {real === m.id && <span className="text-[10px] text-muted-foreground">{t('sessions.model.lastUsed')}</span>}
       {m.free && <span className="text-[10px] text-success">free</span>}
-      {m.provider && m.provider !== 'anthropic' && (
-        <span className="shrink-0 text-[10px] text-muted-foreground" title={m.provider}>
-          {m.provider.startsWith('gateway:') ? 'gateway' : m.provider}
-        </span>
-      )}
-      {/* a favourite whose provider has no key: greyed, the reason written (no tooltip on a touch screen) */}
+      {/* the credential side of the model (a gateway's name, OpenRouter...), or why it cannot run */}
       {m.missing ? (
-        <span className="shrink-0 text-[10px] text-warning">{t('engoff.noKey', { provider: m.provider || '?' })}</span>
+        <span className="shrink-0 text-[10px] text-warning">{t('engoff.noKey', { provider: gwName(m.provider) || m.provider || '?' })}</span>
       ) : (
-        m.provider && <span className="shrink-0 text-[10px] text-muted-foreground">{m.provider}</span>
+        m.provider && m.provider !== 'anthropic' && (
+          <span className="shrink-0 text-[10px] text-muted-foreground" title={m.provider}>
+            {gwName(m.provider) || m.provider}
+          </span>
+        )
       )}
     </DropdownMenuItem>
   )
@@ -150,6 +158,11 @@ export function ModelPicker({
             <Cpu className="size-3.5 shrink-0" />
             {/* narrow composer (the gauge's ring look): the icon only, the tooltip and the menu name the model */}
             <span className="truncate @max-md:hidden">{label}</span>
+            {gw && (
+              <span className="shrink-0 rounded bg-muted px-1 text-[10px] font-normal whitespace-nowrap text-muted-foreground max-sm:hidden">
+                {gw}
+              </span>
+            )}
             {canEffort && effort && <span className="shrink-0 text-[10px] text-muted-foreground/80 @max-md:hidden">· {t(`effort.${effort}`)}</span>}
             {differs && (
               <span className="shrink-0 rounded bg-warning/15 px-1 text-[10px] whitespace-nowrap text-warning">

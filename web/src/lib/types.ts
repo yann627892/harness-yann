@@ -136,8 +136,14 @@ export type WorkspaceTree = { root: string; projects: Project[] }
 
 /* ---------------------------------------------------------------- Agents (Settings -> Features -> agents_page) */
 /** The pixel character of an agent: `color` = outfit (one of the accent colours, tells projects apart). */
-export type AgentAvatar = { color: string; skin: string; hair: string; hair_color: string; face: string; accessory: string }
-type AgentAvatarOptions = Record<keyof AgentAvatar, string[]>
+/** `special` = a character that replaces the whole head: 'none', a built-in one (frog...) or the id of one made on
+ *  this server (<workspace>/avatars, GET /api/agents/specials). Optional: older servers do not send it. */
+export type AgentAvatar = { color: string; skin: string; hair: string; hair_color: string; face: string; accessory: string; special?: string }
+/** A pixel layer of a special character: rows of 16 (or 8, mirrored) letters from `y`. */
+export type SpecialLayer = { y: number; rows: string[] }
+/** A special character made on this server (avatars.py). */
+export type CustomSpecial = { id: string; name: string; colors: Record<string, string>; body: SpecialLayer; bust?: SpecialLayer; eyes: SpecialLayer; blink?: SpecialLayer; asleep?: SpecialLayer }
+type AgentAvatarOptions = Partial<Record<keyof AgentAvatar, string[]>>
 export type AgentLimits = { usd_per_day: number; runs_per_hour: number; timeout_s: number; debounce_s: number; /** `chat`: hours of silence after which a new conversation starts (0 = never) */ chat_idle_h?: number }
 /** kind feed: events of a feed source; kind agent: the end of an automatic run of another agent (`agent` = its path). */
 export type AgentTrigger = { id: string; kind: 'feed' | 'agent'; enabled: boolean; source: string; levels: FeedLevel[]; match: string; prompt: string; hook_id?: string; agent?: string; on?: AgentChainOn }
@@ -587,7 +593,7 @@ export type SessionEventsBackPage = {
 export type SessionStreamEvents = { events: SessionEvent[]; next: number }
 
 /* ---------------------------------------------------------------- Global bus */
-export type BusTopic = 'agents' | 'agents_layout' | 'agent-groups' | 'sessions' | 'workspace' | 'tasks' | 'crons' | 'telegram' | 'backup' | 'health' | 'extensions' | 'trash' | 'feed' | 'profile' | 'register' | 'license' | 'infra' | 'mcp' | 'team' | 'team_live' | 'approvals' | 'open_sessions' | 'browser' | 'devices' | 'jarvis' | 'webhooks' | 'engines'
+export type BusTopic = 'agents' | 'agents_layout' | 'agent-groups' | 'sessions' | 'workspace' | 'tasks' | 'crons' | 'telegram' | 'backup' | 'health' | 'extensions' | 'trash' | 'feed' | 'profile' | 'register' | 'license' | 'infra' | 'mcp' | 'team' | 'team_live' | 'approvals' | 'open_sessions' | 'browser' | 'devices' | 'jarvis' | 'webhooks' | 'engines' | 'messaging'
 
 /* ---------------------------------------------------------------- MCP servers (Settings -> MCP) */
 export type McpState = 'connected' | 'needs_auth' | 'failed' | 'pending' | 'unknown'
@@ -966,6 +972,44 @@ export type DeviceInvite = {
 }
 export type SessionDevices = { using: { id: string; name: string; os: DeviceOs; online: boolean; human: boolean; at: number }[]; asks: DeviceAsk[] }
 
+/* ---------------------------------------------------------------- Messaging (apps besides Telegram) */
+export type MessagingId = 'whatsapp' | 'discord' | 'slack' | 'signal' | 'teams' | 'matrix' | 'line' | 'wechat' | (string & {})
+export type MessagingNotifyKind = 'alerts' | 'crons' | 'system' | 'agents'
+/** One field of an app's setup form (server: maxxing/messaging/base.py Field). `set`: a value is stored (secrets
+ *  are never sent back: an empty field keeps it). */
+export type MessagingField = { key: string; label: string; secret: boolean; required: boolean; placeholder: string; help: string; kind: 'text' | 'password' | 'select' | 'textarea' | 'bool' | string; options: string[]; set: boolean }
+export type MessagingLink = { code: string; expires: number }
+export type MessagingApp = {
+  id: MessagingId
+  name: string
+  enabled: boolean
+  linked: boolean
+  home_name: string
+  /** simple = one conversation; threads = a place (channel, room, group or thread) per session, kept in sync with the
+   *  web UI; mirror = threads + the turns made elsewhere copied there (apps without places: into the conversation). */
+  mode: MessagingMode
+  notify: Partial<Record<MessagingNotifyKind, boolean>>
+  two_factor: boolean
+  options: Record<string, unknown>
+  link: MessagingLink | null
+  fields: MessagingField[]
+  configured: boolean
+  running?: boolean
+  health?: { ok: boolean; error: string; seen: number } | null
+  webhook?: boolean
+  docs?: string
+  /** What the setup screen shows (keys vary per app: webhook_url, steps, qr, state, manifest...). */
+  setup?: Record<string, unknown>
+  /** rooms: a place is a channel / room / group of its own, else a thread of the home conversation. */
+  caps: Partial<{ threads: boolean; rooms: boolean; buttons: boolean; edit: boolean; voice_out: boolean }>
+  /** The last pass of the session sync failed (missing permission, server not found...): empty when it went well. */
+  sync_error?: string
+  error?: string
+}
+export type MessagingMode = 'simple' | 'threads' | 'mirror'
+export type MessagingSettingsBody = { mode?: MessagingMode; notify?: Partial<Record<MessagingNotifyKind, boolean>>; options?: Record<string, unknown>; two_factor?: boolean; enabled?: boolean }
+export type MessagingSetupResult = { ok: boolean; info: Record<string, unknown>; app: MessagingApp }
+
 export type TelegramStatus = {
   configured: boolean
   running: boolean
@@ -1084,6 +1128,13 @@ export type Settings = {
   cpu_priorities?: boolean
   /** Sidebar pages in the order the user dragged them (routes, e.g. "/sessions"); empty = the default order. */
   sidebar_order?: string[]
+  /** Apps panel: pages taken off the sidebar (routes), still opened from the panel. */
+  sidebar_hidden?: string[]
+  sidebar_added?: string[]
+  /** Apps panel: its groups (a title, apps in order: /files, /x/<id>); [] = the default layout. */
+  apps_layout?: AppGroup[]
+  /** Apps panel: the icon the user gave an app (route -> NamedIcon name or emoji), shown everywhere. */
+  app_icons?: Record<string, string>
   nav_badges_hidden?: string[]   // Settings -> Features -> Badges: sidebar pages whose counter badge is off
   /** Settings -> Features: the Harness Browser (each topic / agent may then be let use it) */
   browser_feature?: boolean
@@ -1092,6 +1143,8 @@ export type Settings = {
   local_models_feature?: boolean
   /** Settings -> Features: Jarvis (one assistant who runs Harness: /jarvis) */
   jarvis_feature?: boolean
+  /** Settings -> Features: the sidebar Screenshot button (a PNG of a part of the page, downloaded) */
+  screenshot_button?: boolean
   /** memory-compaction line limit per memory.md (0 = none). */
   memory_max_lines: number
   /** Archived sessions untouched for this many days go to the trash on the nightly pass (0 = never, default 90). */
@@ -1150,7 +1203,8 @@ export type SecretPutBody = { value?: string; note?: string; expose?: boolean; t
 
 /* ---------------------------------------------------------------- System */
 /** `seen`: marked as seen - it does not count in the sidebar until it changes or for 24 h. */
-export type HealthIssue = { level: 'info' | 'warn' | 'error'; code: string; text: string; id?: string; seen?: boolean }
+/** `text`: one short sentence; `detail`: the rest (a raw error, what to do), folded under it. */
+export type HealthIssue = { level: 'info' | 'warn' | 'error'; code: string; text: string; detail?: string; id?: string; seen?: boolean }
 export type Health = {
   ok: boolean
   issues: HealthIssue[]
@@ -1380,6 +1434,9 @@ export type DashboardPayload = { widgets: Widget[] }
 /** `spans`: the widths chosen by the user (columns, by widget id); absent = keep the saved ones. */
 export type DashboardLayout = { order: string[]; hidden: string[]; spans?: Record<string, number> }
 
+/** A group of the Apps panel. */
+export type AppGroup = { id: string; title: string; kind: 'features' | 'extensions'; items: string[] }
+
 export type Extension = {
   id: string
   name: string
@@ -1501,7 +1558,7 @@ export type GitCommitDetail = {
 export type GitPull = { number: number; title: string; author: string | null; head: string | null; base: string | null; draft: boolean; url: string; updated: number; state?: 'open' | 'closed' | 'merged'; /** By someone who is not owner, member or collaborator. */ outside?: boolean; /** A review is asked from one of the server's GitHub accounts. */ review_me?: boolean }
 
 /* ---------------------------------------------------------------- Infra (server/maxxing/infra) */
-export type InfraKind = 'server' | 'site' | 'worker' | 'pages' | 'database' | 'bucket' | 'domain'
+export type InfraKind = 'server' | 'site' | 'worker' | 'pages' | 'database' | 'bucket' | 'domain' | 'app'
 export type InfraStatus = 'ok' | 'warn' | 'down' | 'unknown'
 export type InfraResource = {
   id: string

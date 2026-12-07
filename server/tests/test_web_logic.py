@@ -995,6 +995,22 @@ def test_closed_eyes_behind_glasses_stay_visible(tmp_path):
     assert out == []
 
 
+def test_faces_and_accessories_stay_above_the_neck(tmp_path):
+    # The head nods on its own (mx-px-nod): a face or an accessory drawn into the bust would be cut in two.
+    (tmp_path / "accent.ts").write_text((WEB / "lib" / "accent.ts").read_text(encoding="utf-8"), encoding="utf-8")
+    src = (WEB / "features" / "agents" / "pixels.ts").read_text(encoding="utf-8").replace("'@/lib/accent'", "'./accent.ts'")
+    (tmp_path / "pixels.ts").write_text(src, encoding="utf-8")
+    out = _run_ts(tmp_path, tmp_path / "pixels.ts", """const bad = []
+        const key = (rs) => rs.map((r) => `${r.x},${r.y},${r.w},${r.fill}`).join(' ')
+        for (const hair of m.AVATAR_OPTIONS.hair) for (const skin of m.AVATAR_OPTIONS.skin) {
+          const ref = key(m.pixelsOf({ ...m.DEFAULT_AVATAR, hair, skin }).bust)
+          for (const face of m.AVATAR_OPTIONS.face) for (const accessory of m.AVATAR_OPTIONS.accessory)
+            if (key(m.pixelsOf({ ...m.DEFAULT_AVATAR, hair, skin, face, accessory }).bust) !== ref) bad.push(`${hair}/${face}/${accessory}`)
+        }
+        return bad.slice(0, 5)""")
+    assert out == []
+
+
 def test_older_agent_messages_keep_what_the_live_page_pushed_out_during_the_request():
     src = (WEB / "features" / "agents" / "AgentPage.tsx").read_text(encoding="utf-8")
     load = src[src.index("  const loadOlder = React.useCallback(() => {"):]
@@ -1347,3 +1363,41 @@ def test_a_listen_part_the_browser_refuses_to_play_is_said(tmp_path):
     assert out == ["NotAllowedError", None, 1]
     src = (WEB / "features" / "voice" / "listen.tsx").read_text(encoding="utf-8")
     assert "heard === 0) fail(" in src and "unlockedAudio()" in src
+
+
+def test_a_chart_scale_stays_finite_at_the_ends_of_the_float_range(tmp_path):
+    """1.7e308 made a max of Infinity, 5e-324 a max of 0: the chart drew NaN coordinates."""
+    out = _run_ts(tmp_path, WEB / "pages" / "dashboard" / "chartScale.ts",
+                  "return [[1.7e308], [-1.7e308], [5e-324], [3, 1.7e308]].map((v) => m.chartScale(v))")
+    for sc in out:
+        assert isinstance(sc["min"], (int, float)) and isinstance(sc["max"], (int, float)), out   # null = not finite
+        assert sc["max"] > sc["min"] and all(isinstance(t, (int, float)) for t in sc["ticks"]), out
+
+
+def test_after_offers_no_task_that_already_waits_for_this_one(tmp_path):
+    """A waits for B, C waits for A: B's "After" offered A and C, and the server refused both (a loop)."""
+    out = _run_ts(tmp_path, WEB / "features" / "tasks" / "model.ts", """
+        const ts = [{id: 'A', after: ['B']}, {id: 'B', after: []}, {id: 'C', after: ['A']}, {id: 'D'}]
+        const many = Array.from({length: 21}, (_, i) => ({id: 'x' + i, after: []}))
+        return [m.afterOptions(ts[1], ts), m.afterOptions(ts[0], ts),
+                m.afterOptions({id: 'y', after: many.slice(0, 20).map((x) => x.id)}, [...many, {id: 'y'}])]""")
+    assert out == [["D"], ["D"], []]
+
+
+
+def test_the_csv_delimiter_is_guessed_on_the_first_record_even_with_a_line_break_in_a_header(tmp_path):
+    src = (WEB / "features" / "files" / "rich.tsx").read_text(encoding="utf-8")
+    part = src[src.index("function guessDelimiter("):src.index("const ROWS_STEP")]
+    (tmp_path / "mod.ts").write_text("const extOf = (n: string) => n.split('.').pop()\nexport " + part, encoding="utf-8")
+    out = _run_ts(tmp_path, tmp_path / "mod.ts", """return [
+        m.guessDelimiter('"Nom\\ncomplet";"Ville";"Pays"\\nA;B;C', 'a.csv'),
+        m.guessDelimiter('"Nom\\r\\ncomplet";"Ville";"Pays"\\r\\nA;B;C', 'a.csv'),
+        m.guessDelimiter('a;b;c\\n1,2;3;4', 'a.csv'), m.guessDelimiter('a,b', 'a.csv'), m.guessDelimiter('x', 'a.tsv')]""")
+    assert out == [";", ";", ";", ",", "\t"]
+
+
+def test_a_pdf_page_keeps_its_picture_when_the_sharper_one_fails_after_a_zoom():
+    src = (WEB / "features" / "files" / "pdfPages.tsx").read_text(encoding="utf-8")
+    assert "const failed = src !== null && failedUrl === src" in src     # not the address wanted after the zoom
+    assert "img.onerror = () => live && setFailedUrl(want)" in src        # a failed preload is not tried again
+    assert "onError={() => setFailedUrl(src)}" in src                     # the picture shown failed: the error

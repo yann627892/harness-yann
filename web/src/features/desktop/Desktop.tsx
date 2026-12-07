@@ -10,13 +10,14 @@
 // page shares with the others are scoped per window: its second-level bar (PageList.tsx `ListScope`) and its
 // keyboard shortcuts (shortcuts.ts `HotkeyScope`: the front window answers).
 //
-// Project spaces (focus.ts, the strip of the top bar): each project has its own desktop - its open sessions, its
-// topics as folders - and the pages show that project only; the windows are the same in every space. The desktop itself (Surface.tsx) holds
+// Project spaces (focus.ts, the strip of the top bar): a filter. A project shows its topics as folders and the
+// pages show that project only (its open sessions too: the others stay open, off the screen); the windows are the
+// same in every space. The desktop itself (Surface.tsx) holds
 // the folders and the widgets of the dashboard the user keeps there.
 import * as React from 'react'
 import { useLocation, useNavigate, useRoutes, type Location } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { AppWindow, Bell, BookOpen, Maximize2, Minimize2, Minus, PanelLeftOpen, X } from 'lucide-react'
+import { AppWindow, Bell, BookOpen, Grip, Maximize2, Minimize2, Minus, PanelLeftOpen, X } from 'lucide-react'
 import { CountDot, NamedIcon, Spinner, Tooltip } from '@/components/ui'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { HotkeyScope } from '@/commands/shortcuts'
@@ -24,7 +25,7 @@ import { useT, type TKey } from '@/i18n'
 import { pageRoutes } from '@/routes'
 import { useUI } from '@/stores/ui'
 import { cn } from '@/lib/utils'
-import { useWorkspace } from '@/lib/queries'
+import { useSettings, useWorkspace } from '@/lib/queries'
 import { workspaceQuery } from '@/lib/queries/workspace'
 import type { WorkspaceTree } from '@/lib/types'
 import { pcVars } from '@/features/pcolor'
@@ -36,6 +37,8 @@ import { appOf } from './paths'
 import { InFront } from './on'
 import { filesAt, Surface } from './Surface'
 import { TopBar } from './TopBar'
+import { useAppsPanel } from '@/components/shell/dialog-stores'
+import { subGroups } from '@/components/shell/appsLayout'
 import { focused, MIN_H, MIN_W, useDesktop, type Rect, type Win } from './store'
 import './desktop.css'
 
@@ -54,7 +57,7 @@ function useApps(): { dock: App[]; byId: (id: string) => App } {
   return React.useMemo(() => {
     const ico = 'size-[22px]'
     const fromNav = (n: NavItem): App => ({ id: appOf(n.to), to: n.to, label: t(n.label), icon: <n.icon className={ico} strokeWidth={1.7} />, item: n })
-    const dock: App[] = [...pages.map(fromNav), ...pins.map((p) => ({ id: appOf(p.to), to: p.to, label: p.name, icon: <NamedIcon name={p.icon} className={ico} strokeWidth={1.7} /> })), ...end.map(fromNav)]
+    const dock: App[] = [...pages.map(fromNav), ...pins.map((p) => ({ id: appOf(p.to), to: p.to, label: p.name, icon: <NamedIcon name={p.icon} className={ico} strokeWidth={1.7} /> })), ...end.filter((n) => !pages.includes(n)).map(fromNav)]
     const known = new Map(dock.map((a) => [a.id, a]))
     const extra: Record<string, { label: TKey; icon: React.ReactNode }> = {
       '/docs': { label: 'nav.docs', icon: <BookOpen className={ico} strokeWidth={1.7} /> },
@@ -133,8 +136,11 @@ const WindowPage = React.memo(function WindowPage({ path, front }: { path: strin
   return useRoutes(pageRoutes, last.current)
 })
 
-function WindowView({ win, app, area, front, z, root, ghost }: { win: Win; app: App; area: { w: number; h: number }; front: boolean; z: number; root: React.RefObject<HTMLDivElement | null>; ghost: (r: Rect | null) => void }) {
+function WindowView({ win, app, area, front, z, root, ghost, enter }: { win: Win; app: App; area: { w: number; h: number }; front: boolean; z: number; root: React.RefObject<HTMLDivElement | null>; ghost: (r: Rect | null) => void; enter?: number }) {
   const t = useT()
+  // there when the desktop came on screen: it arrives after the dock, in its turn (kept for the window's life, so
+  // its animation never changes name and plays once)
+  const [arrive] = React.useState(enter)
   const el = React.useRef<HTMLDivElement>(null)
   const d = useDesktop
   const r = shown(win, area)
@@ -229,7 +235,8 @@ function WindowView({ win, app, area, front, z, root, ghost }: { win: Win; app: 
       data-fill={win.max || undefined}
       inert={win.min ? true : undefined}
       className="mx-win"
-      style={{ left: r.x, top: r.y, width: r.w, height: r.h, zIndex: z }}
+      data-arrive={arrive === undefined ? undefined : ''}
+      style={{ left: r.x, top: r.y, width: r.w, height: r.h, zIndex: z, ...(arrive !== undefined && ({ '--arrive': arrive } as React.CSSProperties)) }}
       onPointerDownCapture={() => d.getState().focus(win.id)}
     >
       <div className="mx-win-bar" onPointerDown={(e) => drag(e, 'move')} onDoubleClick={(e) => !(e.target as Element).closest('[data-win-btn]') && d.getState().toggleMax(win.id)}>
@@ -300,9 +307,14 @@ function Dock({ apps, byId, area }: { apps: App[]; byId: (id: string) => App; ar
   const { data: ws } = useWorkspace()
   const wins = useDesktop((s) => s.wins)
   const frontId = useDesktop((s) => focused(s)?.id)
+  const appsOpen = useAppsPanel((s) => s.open)
+  const openApps = useAppsPanel((s) => s.setOpen)
+  const { data: settings } = useSettings()
+  const groups = React.useMemo(() => subGroups(settings?.apps_layout), [settings?.apps_layout])
   // the open windows whose page has no entry (Docs, the feed, an extension page that is not pinned) come after
   const all = [...apps, ...wins.filter((w) => !apps.some((a) => a.id === w.id)).map((w) => byId(w.id))]
-  const kind = (a: App, i: number) => (i >= apps.length ? 'extra' : !a.item ? 'pin' : a.item.group)
+  // a group of the Apps panel is a stretch of its own, its title in the tooltips
+  const kind = (a: App, i: number) => (i >= apps.length ? 'extra' : (groups.get(a.to)?.id ?? (!a.item ? 'pin' : a.item.to === '/settings' && settings?.sidebar_added?.includes('/settings') ? 'main' : a.item.group)))
   const click = (a: App) => {
     const s = useDesktop.getState()
     const w = s.wins.find((x) => x.id === a.id)
@@ -316,6 +328,13 @@ function Dock({ apps, byId, area }: { apps: App[]; byId: (id: string) => App; ar
   }
   return (
     <nav aria-label={t('shell.navigation')} data-tour="nav" data-testid="desk-dock" className="mx-dock mx-glass">
+      {/* first: the Apps panel, every page and extension (what is not in the dock too) */}
+      <Tooltip content={t('nav.apps')} side="top">
+        <button type="button" data-tour="nav-apps" data-testid="apps-row" aria-label={t('nav.apps')} aria-haspopup="dialog" data-front={appsOpen || undefined} className="mx-dock-btn" onClick={() => openApps(true)}>
+          <Grip className="size-[22px]" strokeWidth={1.7} />
+        </button>
+      </Tooltip>
+      <span className="mx-dock-sep" aria-hidden />
       {all.map((a, i) => {
         const w = wins.find((x) => x.id === a.id)
         // the pages, the pinned extension pages, Settings, then the windows without an entry: each group apart
@@ -323,7 +342,7 @@ function Dock({ apps, byId, area }: { apps: App[]; byId: (id: string) => App; ar
         return (
           <React.Fragment key={a.id}>
             {sep && <span className="mx-dock-sep" aria-hidden />}
-            <Tooltip content={a.label} side="top">
+            <Tooltip content={groups.get(a.to) ? `${groups.get(a.to)!.title} · ${a.label}` : a.label} side="top">
               <button type="button" data-tour={a.item ? navTourId(a.item) : undefined} data-app={a.id} data-open={!!w || undefined} data-front={frontId === a.id || undefined} aria-label={a.label} className="mx-dock-btn" onClick={() => click(a)}>
                 {a.icon}
                 <DockExtra to={a.to} />
@@ -376,14 +395,31 @@ export function Desktop() {
     if (want !== window.location.pathname + window.location.search + window.location.hash) navigate(want, { replace: true })
   }, [frontPath, space, navigate])
 
+  // The desktop comes on screen (the layout chosen, the app loaded): the top bar comes down, the dock rises, the
+  // folders, the widgets and the windows already open arrive in turn (desktop.css "arrival"). Once. On the first
+  // load it waits for the boot loader of index.html: it plays as the logo flies to the top bar (`mx-fade` on the
+  // desktop: the loader gives it --bd, the flight's start, and everything inside counts from it).
+  const [arriving, setArriving] = React.useState(true)
+  React.useEffect(() => {
+    let id = 0
+    const end = () => (id = window.setTimeout(() => setArriving(false), 1400))
+    if (window.mxBooted) end()
+    else window.addEventListener('mxbooted', end, { once: true })
+    return () => {
+      window.removeEventListener('mxbooted', end)
+      window.clearTimeout(id)
+    }
+  }, [])
+  const shownWins = order.filter((id) => !wins.find((w) => w.id === id)?.min)
+
   return (
-    <div className="mx-desk" data-testid="desktop">
+    <div className="mx-desk mx-fade" data-testid="desktop" data-arriving={arriving || undefined}>
       <TopBar area={area} />
       <div ref={room} className="mx-desk-room" data-space={focus || undefined} data-tint={tint ? '' : undefined} style={tint}>
         <Surface area={area} />
         {ghost && <div className="mx-desk-ghost" style={{ left: ghost.x + 6, top: ghost.y + 6, width: ghost.w - 12, height: ghost.h - 12 }} />}
         {wins.map((w) => (
-          <WindowView key={w.id} win={w} app={byId(w.id)} area={area} front={front?.id === w.id} z={10 + order.indexOf(w.id)} root={room} ghost={setGhost} />
+          <WindowView key={w.id} win={w} app={byId(w.id)} area={area} front={front?.id === w.id} z={10 + order.indexOf(w.id)} root={room} ghost={setGhost} enter={arriving ? Math.max(0, shownWins.indexOf(w.id)) : undefined} />
         ))}
         <Dock apps={dock} byId={byId} area={area} />
       </div>

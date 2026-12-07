@@ -21,14 +21,16 @@ import { useHotkey } from '@/commands/shortcuts'
 import { useCommandStore } from '@/commands/registry'
 import { Sidebar } from './Sidebar'
 import { TouchDrawers } from './TouchNav'
+import { TouchTabBar } from './TouchTabBar'
 import { useCompact } from '@/stores/media'
 import { useMobileViewport } from '@/lib/mobile-viewport'
-import { useFeedbackDialog, useShortcutsDialog } from './dialog-stores'
+import { useAppsPanel, useFeedbackDialog, useScreenshotTool, useShortcutsDialog } from './dialog-stores'
 import { useNav } from './nav'
 import { RouteProgress } from './RouteProgress'
 import { useBootReadyWhenIdle } from '@/lib/bootLoader'
 import { useDesktopOn } from '@/features/desktop/on'
 import { setFocusProject } from '@/features/desktop/focus'
+import { useDesktop } from '@/features/desktop/store'
 
 // Rarely-used overlays are separate chunks: they are fetched when the browser is idle (or at first use),
 // not before the first paint.
@@ -66,7 +68,35 @@ const TeamLive = React.lazy(() => import('@/features/team/Live').then((m) => ({ 
 const TeamBubbles = React.lazy(withGroups(['team'], () => import('@/features/team/TeamBubbles').then((m) => ({ default: m.TeamBubbles }))))
 /** The desktop of the Windows layout (Settings -> Appearance -> Layout): loaded only by who picked it. */
 const Desktop = React.lazy(withGroups(['desktop'], () => import('@/features/desktop/Desktop').then((m) => ({ default: m.Desktop }))))
+const ScreenshotTool = React.lazy(withGroups(['shot'], () => import('./ScreenshotTool').then((m) => ({ default: m.ScreenshotTool }))))
 const FeedbackDialog = React.lazy(withGroups(['feedback'], () => import('./FeedbackDialog').then((m) => ({ default: m.FeedbackDialog }))))
+
+const AppsPanel = React.lazy(withGroups(['apps'], () => import('./AppsPanel').then((m) => ({ default: m.AppsPanel }))))
+
+/** The Apps panel: its code (and words) load once the browser is idle after the first screen (or at the first opening,
+ *  whichever comes first) and it stays mounted, so opening it is instant. */
+function AppsHost() {
+  const open = useAppsPanel((s) => s.open)
+  const [ever, setEver] = React.useState(open)
+  React.useEffect(() => {
+    if (open) setEver(true)
+  }, [open])
+  React.useEffect(() => {
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (h: number) => void }
+    const later = () => setEver(true)
+    if (w.requestIdleCallback) {
+      const h = w.requestIdleCallback(later, { timeout: 4000 })
+      return () => w.cancelIdleCallback?.(h)
+    }
+    const h = window.setTimeout(later, 1500)
+    return () => window.clearTimeout(h)
+  }, [])
+  return ever ? (
+    <React.Suspense fallback={null}>
+      <AppsPanel />
+    </React.Suspense>
+  ) : null
+}
 
 /** The Feedback dialog: its code (and words) load the first time it is opened, then it stays mounted for its animations. */
 function FeedbackHost() {
@@ -78,6 +108,16 @@ function FeedbackHost() {
   return ever ? (
     <React.Suspense fallback={null}>
       <FeedbackDialog />
+    </React.Suspense>
+  ) : null
+}
+
+/** The Screenshot tool: its code (modern-screenshot is loaded by it on the first capture) only while it is on screen. */
+function ScreenshotHost() {
+  const open = useScreenshotTool((s) => s.open)
+  return open ? (
+    <React.Suspense fallback={null}>
+      <ScreenshotTool />
     </React.Suspense>
   ) : null
 }
@@ -258,10 +298,13 @@ export function AppShell() {
   const teamOn = useTeamOn()
   // the Windows layout: every page in a window of a desktop, instead of the sidebar and one page
   const desktop = useDesktopOn()
-  // a project space (features/desktop/focus.ts) exists on the desktop only: leaving the Windows layout (the setting,
-  // a window made narrow) goes back to every project
+  // the project filter (features/desktop/focus.ts) exists on the desktop only: leaving the Windows layout (the
+  // setting, a window made narrow) goes back to every project, and its Sessions window forgets the session it named
   React.useEffect(() => {
-    if (!desktop) setFocusProject(null)
+    if (!desktop) {
+      setFocusProject(null)
+      useDesktop.getState().rest()
+    }
   }, [desktop])
   return (
     <div className="mx-shell flex h-dvh w-full overflow-hidden">
@@ -276,7 +319,10 @@ export function AppShell() {
           <Desktop />
         </React.Suspense>
       ) : (
+      // touch: the page above the tab bar (TouchTabBar), which takes the bottom safe area in place of the page
+      <div className="flex min-w-0 flex-1 flex-col">
       <main
+        style={touch ? ({ '--safe-bottom-ui': '0px' } as React.CSSProperties) : undefined}
         id="main"
         ref={main}
         tabIndex={-1}
@@ -284,6 +330,8 @@ export function AppShell() {
       >
         {goSessions ? <Navigate to="/sessions" replace /> : <Outlet />}
       </main>
+      {touch && <TouchTabBar shell />}
+      </div>
       )}
       {teamBubbles && (
         <React.Suspense fallback={null}>
@@ -303,6 +351,8 @@ export function AppShell() {
         <CommandPalette />
         <ShortcutsDialog />
         <FeedbackHost />
+        <ScreenshotHost />
+        <AppsHost />
         <InstallDialog />
         <WhatsNew />
         <TourHost />

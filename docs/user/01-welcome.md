@@ -41,6 +41,10 @@ layout (more topics in `system`, a `tutorial` project with one topic per lesson)
 
 ## What you can do
 
+- **Apps panel** (the grid of dots at the bottom of the sidebar, or first in the dock of the Windows layout): every page and extension as tiles; choose what stays
+  in the sidebar, in which order and groups, and give any app another icon or emoji. See
+  [Settings](11-settings-and-keys.md#apps-panel).
+
 - **Sessions**: several conversations side by side, live streaming, attachments, message queue
   (steer, add to the plan, edit, or ask a side question without interrupting), plan mode (validate before any change),
   model choice per session, stop, compact, hand off, archive, full-text search, move a
@@ -48,8 +52,8 @@ layout (more topics in `system`, a `tutorial` project with one topic per lesson)
 - **Code**: when Claude changes a git repository, a button under its answer opens the diff; undo a file, revert to
   before a message, commit (Claude proposes the message), push and open a pull request, and a terminal under the
   conversation (Settings -> Features -> Sessions -> Code mode). See [Code in a session](code).
-- **Sessions list**: three layouts (tree, one level at a time, sessions only), favorites and recent
-  sessions on top, an emoji per project.
+- **Sessions list**: a foldable tree of projects or one list of sessions, favorites and recent
+  sessions one click away, an emoji and a color per project.
 - **Files**: browse, edit, and preview almost anything in one viewer (pictures, videos, PDF, CSV as a
   table, HTML pages, archives, fonts), with ← / → through the files of a conversation or a folder.
 - **Infra** (Settings -> Features): every site, database, bucket, domain and server, here and at Cloudflare /

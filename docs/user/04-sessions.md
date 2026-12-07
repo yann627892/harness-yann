@@ -15,7 +15,8 @@ stopped.
   **New session** (Alt+T), goes from one to the other at any time: its icon draws the mode in use (tab heads over a session for
   **Tabs**, three columns for **Zones**) and moves from one picture to the other; a new browser starts in **Tabs**, and each browser remembers its
   mode.
-  - **Tabs** (the default): one session at a time, full width, every open session as a tab at the top.
+  - **Tabs** (the default): one session at a time, full width, every open session as a tab at the top. Drag a tab
+    (on a phone: press it, then move) to change the order of the open sessions; Zones keeps that order.
   - **Zones**: the sessions side by side, in **columns**, one session each. Resize and reorder the columns, stack
     them, or detach one into its own window.
 - **Grid**, **widening**, **scrolling sideways** and the **ready-made layouts** below belong to the Zones mode.
@@ -67,8 +68,10 @@ stopped.
   **☰** at the top left opens all your sessions: the [filters](#the-sessions-list) with **New session** on
   their right (in the topic of the session on screen), then your projects and topics. **Press and hold** a session, a
   topic or a project for its menu (rename, favorite, archive, delete...). Plan mode and *Notify me on
-  Telegram* are in the session's **…** window. **⊞** at the
-  top right opens the rest of the app (see [Settings](11-settings-and-keys.md#on-a-phone-or-a-tablet)).
+  Telegram* are in the session's **…** window. At the
+  bottom of the screen, the tab bar opens Jarvis, Sessions, Agents and **Apps**, the rest of the app (see
+  [Settings](11-settings-and-keys.md#on-a-phone-or-a-tablet)); a tap on **Sessions** while you are on a session opens
+  the list too.
   While you type in the message box, it takes at most a third of the screen (its text scrolls inside) so the answer
   stays in sight, and the project line and the tabs step aside until the keyboard closes. With a single session
   open there is no tabs bar (it would only repeat the title); held sideways, the header keeps its top bar, the title
@@ -92,7 +95,7 @@ another topic.
 In the tree of the sessions list, drag a session above or below another session of the same topic: it keeps that
 place, on every device. A session you never placed comes before the placed ones, the most recently active first,
 so a new session still shows up at the top of its topic. A session that is working can change place too. The
-**Favorites** and **Recent** blocks keep their own order.
+**Favorites** (A → Z) and **Recent** (latest first) chips keep their own order.
 
 ## The sessions list
 
@@ -102,23 +105,23 @@ top right of its head closes it (see [Layout](#layout)). To find a session by it
 
 The top of the list is the same on a computer and on a phone:
 
-- **Filters**: the first button (a stack of layers) shows every session; then two counters, the same as on the
+- **Filters**: the first button (a stack of layers) shows every session; the second (a list) shows **Sessions
+  only**: every session in one list, whatever its project, instead of the tree (click it again for the tree); the
+  star shows only your **Favorites** (A → Z), the clock only the **Recent** sessions (the latest first, 20 at a
+  time, **See more** under them); click again for all of them; then two counters, the same as on the
   **Sessions** entry of the sidebar: the sessions working right now, and the answers you have not read yet (green,
-  red when one of them ended in error). Click a counter to show only those sessions (unfolded), click it again for
+  red when one of them ended in error). Click a counter to show only those sessions, in one list (the latest first), click it again for
   all of them; a counter at 0 is hidden. On a computer, **Open all** opens them next to the columns already open.
-- **Display** (the sliders icon at the end of the chips): every display choice in one menu.
-  - **Group by**: **Projects and topics** (the default: the tree) or **Sessions only**: every session in one
-    list, whatever its project, sorted as you choose (**most used** first by default: the sessions you talk to
-    the most lately come first; then recent activity, A → Z, creation date). One line each: the title and its
-    `# topic` on the right; hover it for `project › topic`.
-  - **Show projects as**: **Tree** (projects, topics, sessions, each folds; drag a project or a topic within its
-    project to reorder, drag a session onto another topic to move it, or above or below another session of its
-    own topic to choose its place - see [below](#the-order-of-the-sessions-in-a-topic)) or **One level at a time** (the projects;
-    click one for its topics, a topic for its sessions; the small arrow at the top goes back one level).
-    **Fold all folders** / **Unfold all folders** (tree only).
-  - **Blocks on top**: tick **Favorites** and **Recent** to show them at the top of the list, and how many
-    recent sessions to show (3, 5, 10 or 20). The Favorites block only shows once you have a favorite.
-  - **New project**.
+- **Fold all** / **Unfold all** (the arrows at the end of the chips, tree only): every folder in one click.
+
+Drag a project or a topic within its project to reorder, drag a session onto another topic to move it, or above or
+below another session of its own topic to choose its place (see [below](#the-order-of-the-sessions-in-a-topic)).
+**New project** is in the menu of any project.
+
+**How the list looks** is chosen once, in Settings -> Appearance -> **Sessions list** (saved in this browser):
+- **Sort of Sessions only**: the order of that list (**most used** first by default: the sessions you talk to the
+  most lately come first; then recent activity, A → Z, creation date). One line each: the title and its `# topic` on
+  the right; hover it for `project › topic`.
 
 With a mouse, the **+** (new session in this topic) and **…** of a row show when you hover it, in place of its
 counters; on a touch screen **+** stays visible and a long press opens the menu.
@@ -135,9 +138,8 @@ computer. One menu or window is open at a time: opening another one closes it.
   Escape cancels. A name is a folder name: the one it will get shows beside while you type. (In the step-by-step
   list of a phone, a small window asks for it.)
 - **Style ›** of a project: its emoji (common ones, or *Other emoji…*), its color (the palette, Random, No color, or
-  *Hue and intensity*), and the look of colored projects in the list: **Soft**, **Band** or **Edge** (one choice for
-  every project, the same as Settings -> Appearance). Each choice applies at once and the menu stays open, so the
-  project shows its new look while you pick.
+  *Hue and intensity*). Each choice applies at once and the menu stays open, so the project shows its new look while
+  you pick. The look of colored projects in the list (**Soft**, **Band** or **Edge**) is in Settings -> Appearance.
 - **Permissions ›** of a topic: the permission mode of its sessions and scheduled jobs (Global setting, Full access,
   Sandbox, Accept file edits, Ask me, Strict), applied at once, and the rules *Always allowed in this topic* that
   *Ask me* collected (**×** removes one). See [Security](15-security.md).
@@ -154,20 +156,23 @@ confirm button has the focus: Enter confirms, Escape cancels, the arrows go from
 - **Favorites**: add a session with its **…** menu (or a right-click) -> **Add to favorites**; same menu to
   remove it. A star marks favorite sessions. Favorites are saved on the server: the same on your computer,
   your phone and the installed app, and a continued session (*cont.*) stays a favorite.
-- **Recent**: the most recently active sessions (a favorite is not repeated there while Favorites is shown).
-- The view, the layout, the sort and the blocks are remembered by this browser.
+- **Recent**: the most recently active sessions, favorites included.
+- The view and the sort are remembered by this browser.
 
 ## Starting a session
 
-Pick a topic, click **New session**, write your message. The session runs in the topic folder, so
+Pick a topic, click **New session**, write your message. The topic picker shows the projects as the list does
+(emoji, and their color when project colors are on), and searches as you type. Under the message box, as in every
+session: the model (and its effort). The rest is a command: type `/` (`/plan` for plan mode, `/worktree` for a
+[separate copy](code#separate-copy-code-mode)); what you turn on shows above the message box or as a chip under it. The session runs in the topic folder, so
 Claude automatically loads the workspace, project and topic memory (see [Memory](memory)).
 A topic has one new-session draft: picking, in a new session, a topic that already has one open takes you to it.
 
-**Its title** is short: the start of the message shows at once, then a shortened title replaces it (greetings and
-"can you…" removed, cut on a word): "Tu vas me créer une session d'automatisation de E-ink" becomes *Créer une
-session d'automatisation*. With **Titles written by Claude** on (Settings -> Engine -> Claude Code, off by default: one quick call
-to the smallest model per new session, counted in your Claude plan), the title names the subject instead -
-*Automatisation E-ink* - a few seconds later (if the call fails, the message is shortened). The same goes for a session started from Telegram (its thread is renamed too) and for an empty session
+**Its title** is chosen by Claude: the start of the message shows at once, then, a few seconds later, a short title
+naming the subject replaces it - *Automatisation E-ink* (**Titles written by Claude**, Settings -> Engine -> Claude
+Code, on by default: one quick call to the smallest model per new session, counted in your Claude plan). If the call
+fails, or with that option off, the message is shortened instead (greetings and "can you…" removed, cut on a word):
+"Tu vas me créer une session d'automatisation de E-ink" becomes *Créer une session d'automatisation*. The same goes for a session started from Telegram (its thread is renamed too) and for an empty session
 on its first message. A title you typed, a Telegram thread you named, or a rename made meanwhile, is never replaced. Turn it off in Settings -> Engine -> Claude Code
 (**Short session titles**): the title is then the start of the first message.
 
@@ -239,6 +244,9 @@ click **Quote** above the selection (below it on a phone). The text goes into a 
 composer; quote several passages if you like, and remove one with its **×** (or all with the card's **×**).
 When you send, the quotes go first, as Markdown blockquotes (`> …`), followed by what you typed - you can
 also send the quotes alone. Quotes are kept with the draft and shown as quote blocks in your message.
+Under **Quote**, **Send to a session** puts the passage in the message box of another session you pick (it opens),
+and **New session with it** starts a new session of the same topic with the passage quoted. Nothing is sent: you
+write your message there. A quote looks the same everywhere: a blue bar on its left.
 
 **Nothing typed is lost on a reload or another page.** What you type in a session's message box, its quotes and its attached
 files stay saved in the browser: they are still there after a page reload, an update of Harness Maxxing or a
@@ -301,7 +309,8 @@ into another app, the content arrives as plain text (a file as its path).
   the tool has run (also in the viewer).
 - **Right click** a picture, a video, an attachment or a file path (long press on Android): **Open**, **Download**,
   **Quote** (adds the file to your next message as one line with its path - Claude reads it only if needed, the
-  picture does not fill the context) and **Copy path**.
+  picture does not fill the context), **Send to a session** and **New session with it** (the same, in the message
+  box of another session or of a new session of the topic) and **Copy path**.
 - **Turn details**: the ⚙ at the end of the line under an answer -> **Turn details** shows what the turn did, in
   order: each call to the model (how much context it read, how much of it came from the cache), each tool with its
   duration, the ones that failed, then the turn's tokens and cost. **Previous turn** / **Next turn** move through
@@ -331,8 +340,7 @@ With plan mode on, Claude **changes nothing before you agree**. It reads and exp
 answers with a plan: goal, steps, files concerned, risks and open questions. It cannot write files or run
 commands that modify anything in this mode.
 
-- Turn it on in the session's **…** window, with `/plan` in the message box, or tick **Plan mode** when
-  you start a new session. The composer shows a *Plan mode* chip (click it to leave).
+- Turn it on in the session's **…** window, or with `/plan` in the message box (a new session too). The composer shows a *Plan mode* chip (click it to leave).
 - Once the turn is over, a slim *Plan ready* line appears on top of the composer (waiting messages take
   its place while there are some):
   - **Adjust** (or just write): say what should change - Claude sends the updated plan. Repeat as often as
@@ -469,9 +477,9 @@ The **…** of a session (or a right-click on its header, a long press on a phon
 - **In the browser**: Settings -> **Alerts** -> *Notify me when a session finishes* shows a
   system notification when the tab is in the background (a small banner with **Open** otherwise),
   with an optional chime. A failed turn is notified too; scheduled jobs are not. **Test** checks that
-  it works in this browser. Unread answers show a green round counter in the sidebar, on the ☰ button and
+  it works in this browser. Unread answers show a green round counter in the sidebar, on the Sessions tab of a phone and
   the tree, red when one of those sessions ended in error; it can pulse until you read them (*Pulsing badge*).
-  Settings -> Features -> **Badges** -> Sessions hides the counter of the sidebar and of the ☰ button.
+  Settings -> Features -> **Badges** -> Sessions hides the counter of the sidebar and of the Sessions tab.
 - **On your phone, even with the app closed**: Settings -> **Alerts** -> **Mobile notifications** -> turn on
   *Notify on this device* (the browser asks for permission once). Every turn of yours that ends then rings on that
   device - "Harness has finished", the session title and the start of the answer - and a tap opens the session; the one

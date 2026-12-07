@@ -5,6 +5,256 @@ Private, technical counterpart of `CHANGELOG.md`. `CHANGELOG.md` is **public**: 
 `maxxing update`. This file is for us: API, data formats, migrations, internals, gotchas. It is never
 shown in the product. Newest first, same version headings as `CHANGELOG.md`.
 
+## Unreleased
+
+- Dependencies: `npm update` in `web/` and `uv lock --upgrade` in `server/` (minor and patch only); `scripts/bump-pins.sh` then `scripts/check-tools.sh` (all tools OK): Scrapling 0.5.2 -> 0.5.3, Remotion 4.0.547 -> 4.0.548 (`templates/remotion`), uv 0.13.10 -> 0.13.13, Claude Code 2.1.326 -> 2.1.332 in `deps.toml`; Node.js stays 22.23.5. Majors left alone: emojibase-data 18, mermaid 12. No dependency PR or issue open.
+
+## 2.1.1 - 2026-12-06
+
+- Palette (`components/shell/CommandPalette.tsx`): `paletteFilter` runs cmdk's `defaultFilter` (command-score) only over
+  the folded title + keywords of 40 characters at most, cut at `FUZZY_MAX` (160); the long keywords (topic and agent
+  descriptions, `skw.*` words) are only matched as typed (substring). command-score is superlinear in the text length
+  (recursion + `slice().match()` per step): on a real workspace (1,700 sessions, many topics / agents) one key cost
+  11 s of main thread once the full-text results arrived (measured with real data).
+  One score per command and typed text (`scores`, cleared when the text changes), shared by cmdk, the chip counts
+  (`staticN`) and `byBestMatch`. Sessions folded and sorted once per list (`sessionCmds`), `run` stable, `Item` memoized.
+  Nothing typed: only the commands of no chip / *commands* are drawn (settings, topics, agents, docs come with the first
+  letter): 159 lines at opening on a real workspace, the forced layouts of `focus` / `scrollIntoView` grew with them.
+
+- Mail server: `install()` reloads postfix + dovecot when any `link_cert` after `start()` changed the links (new
+  `_await_certificate`; the waiting loop's `changed` was dropped). `system.link_cert` keeps existing links only when they
+  are of the same mail name (`_linked_name`: Caddy file name, `certs/selfsigned.host`, else the self-signed CN), else
+  writes a self-signed one for the new name and returns `changed`.
+- Tabs: `useTabDrag` (pages/sessions/Tabs.tsx): pointer drag of a chip (mouse after 5 px, touch after a 350 ms press,
+  `touchmove` held so the bar does not scroll), drop = `moveBeside` the chip under the pointer (first / last past the ends).
+- Sessions list: `ViewMenu` (Tree.tsx) removed; `listBy` is a chip of `ListHeader` after *All* (`chip-sessions-only`); `SessionShow` gains `favorites` / `recent` (chips `chip-favorites`, `chip-recent`); any `show` renders `FlatView` with a forced sort (favorites A -> Z, the others latest first; Recent 20 at a time) instead of the narrowed tree; `TopBlocks` and the store `showFavorites` / `showRecent` / `recentCount` / `setBlocks` / `RECENT_COUNTS` are gone (dropped from `mx-sessions` by `merge`); its other choices moved to `SessionListCard` (settings/sections/Appearance.tsx),
+  the header keeps `FoldButton` (tree only), "New project" joins `ProjectMenuItems`. The `drill` layout is removed
+  (`DrillView`, `DrillHeader`, `DrillRow`, store `treeMode` / `drill` / `TREE_MODES`, dropped from the persisted
+  `mx-sessions` by `merge`; texts `sessions.mode.*`, `sessions.drill.*`, `sessions.view.{groupBy,projects,layout}`,
+  `sessions.options`, `sessions.options.blocks` gone).
+- New session column: `TopicPicker` (pages/sessions/TopicPicker.tsx: cmdk groups per project with `data-pc-group` +
+  `pcVars`, so `pcolor.css` styles them like the tree) replaces the Combobox; the model moves to the composer `toolbar`, plan mode and the separate copy become
+  commands (`/plan`, new `/worktree`: `SlashActions.copy` / `onCopy`, offered when `useNewCopy().available`), the plan
+  chip shows only once on, `NewCopy` only once wanted; the push toggle is gone from the new session (session menu).
+- Config `short_titles_model` defaults to true (`config.DEFAULT_CONFIG`, `titles.model_enabled`, `/api/claude/status`);
+  an explicit false in config.json is kept.
+- Agent avatars: new values in `agents.AVATAR` = `AVATAR_OPTIONS` (`pixels.ts`), appended after the old ones:
+  color `mint sky indigo pink graphite cream`, skin `pale deep` + `FANCY_SKINS` `green blue purple grey` (alien/robot,
+  never random, cheeks = a darker shade of the skin), hair `wavy undercut topknot` (before the specials),
+  hair_color `grey pink blue green purple`, face `angry cool`, accessory `tophat bow halo flower mustache beard`.
+  Default picks stay on the old values: `project_color` hashes over `PROJECT_COLORS` (first 6 = UI accents) and the
+  seeded pick of `_clean_avatar` over the first `_SEED[k]` options, so no project or agent changes colour or face.
+  Random characters (`agents.random_avatar`, used by `maxxing agents create`; `randomAvatar` in the UI) never get a
+  special head or a `FANCY_HAIR` colour. `AvatarEditor.tsx`: tabs, tiles drawn by `partPixels(part, opt, avatar)`
+  (the part alone on a faint head, fixed frame for hair and accessories, cropped face).
+  Faces and accessories stay above `NECK` (the head nods alone): `test_faces_and_accessories_stay_above_the_neck`.
+- Special characters: new avatar field `special` (`agents.AVATAR["special"]` = `none frog bigbrain chad`, or the id of
+  a file of `<workspace>/avatars/<id>.json`, kept as is while the file is missing). frog / bigbrain / chad left
+  `hair`: an avatar saved with one of them as hair reads as `special` (`_clean_avatar`, `normalize` in pixels.ts).
+  `maxxing/avatars.py` checks the files (layers `{y, rows}` like `SPECIALS`, `body` above `NECK`, own letters not in
+  the built-in palette); `GET /api/agents/specials`, `DELETE /api/agents/specials/{id}`, `maxxing agents special
+  list|check [--show]|remove`; skill `maxxing-avatar` (row added to `templates/workspace/CLAUDE.md`: the
+  upgrade note of the next version must tell existing workspaces to add it). Web: `registerSpecials` / `specialOf` in pixels.ts (cache
+  keyed on the registry version), `useCustomSpecials` in Avatar.tsx (fetched only by a face wearing one, and the
+  editor), tab Special + `AskSpecial` (session draft in the Harness topic) in AvatarEditor.tsx.
+
+## 2.1.0 - 2026-12-06
+
+- Release: everything that was on `beta` since 2.0.1 (main fast-forwarded to it). Upgrade notes of the entries below are gathered in `docs/upgrade/2.1.0.md`.
+
+
+- Zones: `sideBySide` (`pages/sessions/store.ts`), called by `close` and `showOnly`: when the strip goes from more than
+  two sessions to a stack of two, both lose `below` / `wide` / `half` and their set widths (even shares, top one on the
+  left). A pair of two made on purpose (layout `pair`) is left alone.
+- Screenshot tool: config `screenshot_button` (bool, default false, `config.DEFAULTS`, `api/settings.py` KEYS / FLAGS /
+  `SettingsIn`, restorable by `backup.RESTORABLE_CONFIG`; test `test_settings::test_screenshot_button_is_off_by_default`).
+  an entry of the Help menu (`HelpMenu.tsx`: sidebar, Apps panel, desktop top bar) opens
+  `ScreenshotTool.tsx` (lazy, `useScreenshotTool` in `dialog-stores.ts`, i18n group `shot`): an overlay layer
+  (`data-capture-skip`) hit-tests with `elementsFromPoint` (a style forces `pointer-events: auto` on the page while it is
+  open, so it works under a Radix dialog), wheel / Up / Down walk the ancestors of a different box, click = that element
+  drawn alone (an element a live session replaced meanwhile is taken again at the same spot). One `render()` for the
+  three cases: `domToForeignObjectSvg` once, then one canvas per slice of at most 16 000 px / 16 M pixels (same SVG,
+  another viewBox), PNG via `<a download>` (iOS home-screen app: share sheet from a toast). Its filter leaves out what
+  is not displayed and empties what lies wholly outside the capture (the node keeps its computed size): a whole screen
+  of a session page 16 s -> 3 s, 240 messages 9 s. "Whole session" clicks the thread's `[data-capture-earlier]` row
+  (Thread.tsx sentinel) until it is gone. Toasts, tooltips and the tool's layer are left out; running animations (the
+  Help menu closing) end first. Mock: `screenshot_button` in settings. Bench: /root/work/tmp/pw/shot.mjs.
+- `zoneShot.shootZone` (Feedback -> Capture a zone) passes `features.restoreScrollPosition`: modern-screenshot drew every
+  scrolled list from its top (a conversation showed its first messages instead of the ones on screen).
+- Messaging apps besides Telegram: `server/maxxing/messaging/` (core.py = owners, link codes, session routing, commands,
+  files, voice, answers, alerts; one adapter per app in `channels/`, contract in base.py; store.py = config
+  `messaging.<id>` + secrets `msg_<id>_<key>` + state `<state>/messaging/<id>.json`). Telegram's bridge is untouched
+  except notification hooks (`gateway._mx`, `feed._alert_out` / `_to_telegram` call `messaging.notify`); other
+  processes relay to `POST /api/messaging/relay` (127.0.0.1 + `<state>/messaging/relay.key`). Routes in API.md
+  "Messaging"; SSE topic `messaging`. No new Python dependency (httpx, websockets, stdlib; Teams JWT and WeChat AES in
+  pure Python); external parts in deps.toml: `signal-cli` (x86_64 only, new `machines` key) and `whatsapp-web`
+  (Baileys, npm lockfile, QR mode only). 2FA: `twofactor.apps()`; forgetting Telegram keeps two-step on when another
+  app answers. Onboarding step `telegram` is done when any app is linked. CLI `cmd_messaging.py`, doctor
+  `check_messaging`.
+
+- Touch shell pinned to the visual viewport: `lib/mobile-viewport.ts` also sets `--vv-top` (visual viewport offsetTop);
+  `globals.css` makes `html[data-compact] .mx-shell` (pointer: coarse) `position: fixed`, `top: var(--vv-top)`,
+  `height: var(--vvh)`, as `MobileOverlay` does for a session (`top`, not a transform, so the session layer inside
+  keeps the viewport as its containing block). iOS slid the page up for the keyboard and took the header away on
+  Jarvis and agent chats.
+- No page drag on touch screens: `lib/mobile-viewport.ts` `useNoPageDrag` cancels a one-finger `touchmove` whose
+  target has no ancestor scrolling along the move's axis (fields, `input` and `[data-pinch]` excepted); `html` and
+  `body` get `overflow: hidden; overscroll-behavior: none` under `html[data-compact]` (pointer: coarse).
+- Sheet swipe from a field: `sheet-drag.ts` lets an unfocused one-line `input` (not `range`) start the drag (the
+  search at the top of Apps was the natural grab spot and blocked it); focused, it keeps the caret. `DialogContent`'s
+  grab handle (`-mt-3`, made for `p-5`) gets `mt-0 pt-2` inside a `p-0` dialog, where it was cut off.
+- App-like touch chrome (`globals.css`, pointer: coarse): no tap highlight; `user-select: none` + `-webkit-touch-callout:
+  none` on buttons, tabs, menu items, labels, `header`, `nav`, the tab bar and in-app links (`a` not `http`/`mailto:`),
+  fields restored to `text`.
+- `logs.redact`: the URL-credentials pattern bounds its scheme (`[a-z0-9+.-]{0,63}`): unbounded, `\b` matches at every
+  `a.`/`a-` of a long run and each start rescanned the run (40 KB = 6 s holding the GIL). Test in `test_logs.py`.
+- Red alerts only for real problems: `feed.agent_alerts` (the `alerts` of an agent, red badge of the list, `errs` of
+  its page) counts only `level IN ('warning', 'error')`: info notices with an agent (`memory:` done + Undo,
+  `cronchange:`) stay in the feed without a badge (`read_agent_alerts` still reads them when the agent is opened).
+  `cpu.felt_pressure()` = the higher `some` pressure of `maxxing.slice/maxxing-live.slice` and `maxxing-turns.slice`
+  (`<CGROUP_ROOT>/.../cpu.pressure`), the machine's `/proc/pressure/cpu` when `cpu_priorities` is off or the live slice
+  file is not installed; it drives the `cpu_pressure` health issue (`note_pressure`), `cpu_waiting` and the `waiting`
+  of `GET /api/system/cpu` (`pressure` stays the machine's). `health._down_for_real`: an enabled watched service in
+  `activating` / `deactivating` / `reloading` / `refreshing` is reported (`service_down`) only after `TRANSIENT_S` (120 s)
+  in such a state, seen by this server process.
+- Agents, failure read from the feed: `feed.mark_read` and `feed.act` (`seen` / `open`, web and Telegram) call
+  `feed._agent_failures_read` for read events with ref `agent:<path>#failed` -> `agents.failure_read(path, ev.at)`:
+  state `errors_seen_at` raised to the event's date (never lowered, nothing written for a missing agent) -> `status()`
+  `failed_seen` true; a newer result posts a new failure. Thread and `last_run.ok` untouched.
+- Health issues get an optional `detail` (`health._issue(..., detail=)`, `HealthIssue.detail`): `text` stays one short
+  sentence (card, feed title, issue id), `detail` holds the raw engine error or the advice (cut to 300) and is the feed
+  body. Shortened: `claude_auth`, `claude_login_ends`, `cpu_pressure` (their ids change once, so a "seen" mark on
+  them is lost once). `IssuesDialog` folds it in a `<details>` (`data-testid=issue-detail`, text `health.more`),
+  `IssueList` shows it as the title. `update.reload` is now "New version", hint `update.reloadHint` in the tooltip. Every `mood.*` text (status line) cut to a few words (≤ ~35 characters,
+  the line clamps at 2).
+
+- Touch tab bar (web only): `components/shell/TouchTabBar.tsx` (`data-testid=touch-tabbar`, tabs `tab-jarvis` if
+  `jarvis_feature`, `tab-sessions`, `tab-agents` if `agents_page`, `tab-apps`; `data-tour` = the testid) in place of
+  the menu level of the touch drawer. AppShell puts it under `main` (`data-shell`, `main` gets `--safe-bottom-ui: 0px`);
+  the sessions' `MobileOverlay` renders its own (side insets on its body only, `--safe-bottom-ui: 0px`), and `html:has([data-testid='touch-session']) .mx-tabbar[data-shell]`
+  hides the shell's. `globals.css`: `--mx-tabbar-pb` (the bottom inset, counted only by the bar: `max(inset - 22px, 4px)`, 48px of tabs), `--mx-tabbar-h` (only under `html[data-compact]:not([data-kbd-open])`,
+  read by the toasts and the guide's card), hidden under `html[data-kbd-open]`. `TouchNav.tsx`: the drawer holds only the
+  page's list (`Panel` = `'sessions' | 'list' | null`, no `'app'` level, no `fromMenu`/`settled` logic, no
+  `.mx-level-*` animations); `Sidebar`'s `drawer` prop and `PageList`'s ‹ back button are gone. `AppsPanel.tsx` on
+  touch: no autofocus, a ⌘ button (`apps-palette`, `data-tour=palette`) to the palette, **Install app**
+  (`apps-install`), the sidebar's `StatusBlock` + `UpdateIndicator` (`apps-status`), the Home / Team / Agents
+  counters on their tiles; the panel closes on any route change. Guide steps that pointed into the menu drawer
+  (`panel('app')`) target the tabs (`tab-apps`, `tab-agents`, `touch-tabbar`). Showcase `tab-bar`, texts
+  `show.tabBar.*`.
+- Settings search (web only): `pages/settings/index.tsx` `useSectionSearch` matches every word of the query, accents
+  folded, against the id, translated label and description and `keywords` of `SETTINGS_SECTIONS`; the desktop column
+  and the phone list show only the matching groups and sections, Enter opens the first. Keys: client-side filter on
+  name, note and topics (`data-testid=keys-filter`). New texts `settings.search`, `settings.clearSearch`,
+  `keys.filter`, `keys.noMatch`.
+- Mail server (`maxxing/mailserver/`, `api/mailserver.py`, `cmd_mailserver.py`, page `/mail/server`): Postfix +
+  Dovecot + OpenDKIM from the distribution's packages, run as system services; no container, no API of their own.
+  `store.py` = the SQLite database (`/var/lib/maxxing-mail/email.db`, `MAXXING_MAILSERVER_DIR`) and the maps written
+  from it (`etc/domains|mailboxes|aliases|senders|passwd`, `etc/dkim/`); `system.py` = packages,
+  templates of `mailserver/conf/` rendered to `/etc/postfix/{main,master}.cf`, `/etc/dovecot/dovecot.conf` (2.3 or 2.4
+  template by `dovecot --version`), `/etc/opendkim.conf` (the files that were there are kept in `backup/` and put back
+  by uninstall), certificate = links to Caddy's files for the mail name (site `mail-server`), weekly reload timer
+  `maxxing-mail-certs`, ufw rules when ufw is on; `checks.py` = DNS over HTTPS, outgoing port 25, PTR, only on demand;
+  `journal.py` = the Postfix log as events (received / sent / waiting / failed / refused) and the last mail from
+  outside; `status().receiving` = public address, ports answered locally, that last mail (a firewall in front of the
+  machine cannot be seen from the inside: the page says so). Page: `?tab=domains|boxes|aliases|settings`.
+  Passwords are hashed by `openssl passwd -6 -stdin` (SHA512-CRYPT). A machine with mail packages Harness did not
+  install is refused (`--replace` in the CLI). Tests: `MAXXING_MAILSERVER_DRY=1` + `MAXXING_MAILSERVER_ETC` (conftest)
+  keep every command and file away from the system. `providers.cf_zones_of`, `providers.cf_records(update_own=)`.
+  Ports open to the internet: 25, 587, 993. Sending is direct only (outgoing port 25): no relay; a closed port is
+  for the hosting provider to open, the page and `status` say so. `store._drop_relay` (in `apply`) puts an install
+  made on an earlier beta, with a relay set, back to direct delivery (settings `relay_*`, `etc/relay_password`,
+  `relayhost`). `system._backup` also records a file that was absent before the install
+  (`backup/<name>.absent`: uninstall removes ours) and never keeps a file of ours (first line, `system.OURS`) as
+  the original.
+- Windows layout, arrival (web only): `Desktop.tsx` sets `data-arriving` on `.mx-desk` for its first moments (1.4 s
+  after `mxbooted`) and a window there at that time keeps `data-arrive` + `--arrive` (its rank, back to front);
+  `desktop.css` "Arrival" animates the top bar, the dock and its buttons, the folders, the widgets and those windows
+  (transform / opacity, `backwards`). First load: `.mx-desk` has `mx-fade`, so the boot loader gives it `--bd`; the
+  arrival is paused under `html[data-boot='load']` and counted from `--bd`, over before the loader drops it.
+- Windows layout, project spaces are a filter (web only): the per-space sets of open sessions are gone
+  (`pages/sessions/store.ts` `spaces` / `swapSpace` removed, dropped from localStorage `mx-sessions` on load). One list:
+  `showOnly(inside | null)` moves the columns of other projects to `hidden` (persisted, with `hiddenOrder`: they come
+  back at their place), applied by `pages/sessions/index.tsx` (it knows each session's project) and undone at once by
+  `focus.ts` `setFocusProject(null)`; `openSession` / `closeSession` reach `hidden` too. `openSync.ts` is never paused:
+  the shared list is `cols` + `hidden`; the order is neither sent nor compared while some are hidden. The Sessions
+  window no longer reopens the session of its stored address: `features/desktop/store.ts` `rest()` (called by
+  `AppShell` when the desktop is not on screen) and the `merge` of `mx-desktop` reset it to `/sessions`; the address
+  of the browser still opens its session.
+- Engines: Maxxing Code at the level of Claude Code in `CAPS` (`inject`, `plan_mode`, `approvals`, `images`,
+  `subagents`, `ask_user`, `effort: [low, medium, high, max]`, `modes` = Claude Code's; `aside` still false, waits for
+  `session/fork`), `enforces()["allow"]` = `native`. Shared `engines/acp.py` (every ACP engine; the others keep their
+  values, nothing changes for them unless they turn the class flags on): `IMAGES` (attached pictures inside the turn's
+  folder, at most 5 MB, not under `policy.hidden`, as image blocks; `ATTACHED` reads `runner.build_prompt`'s list),
+  `INJECT` + `Turn.inject` (a message during the turn = a second `session/prompt`, `what = "inject"`, the pipe closed
+  only once every inject reply came: `_close_when_done`), approvals (`TurnSpec.approval_tool`: the approval server is
+  taken out of the agent's `mcpServers` and its env becomes the `ctx` of `approval_mcp.ask`, run in a thread; an
+  interrupt expires the cards still waiting; no approvals + a mode that asks (`asks()`) = reject), questions with
+  approvals (tool `ask_user`, the answer = the option named in the Deny reason), hook `plan(msg)` (a finished plan in
+  plan mode: the plan is emitted as the answer, the request and the turn cancelled, `stopReason: cancelled` read as
+  finished, `plan_given`), request ids under a lock (`_ids`). `helper.py`: `Turn.inject` (default False), called by
+  the input reader for a message written while a turn runs. `maxxing_code.py`: mode/effort in `_meta`
+  (`MODES`, `EFFORTS`, `bypass` when walled), `permissions.allow` from `tools_free` + `policy.allow` (none in plan
+  mode), `<home>/agents/<name>.md` from `TurnSpec.subagents` (`agent_files`, rewritten each start), `plan()` = kind
+  `switch_mode`. Fakes: `fake_acp.py` WAIT (inject) and PLAN words, `blocks` / `images` recorded.
+- Engines: side question for helper engines. `TurnSpec.fork` (new field, ephemeral only: Harness's thread to copy);
+  `contract.Engine.run_once(spec, prompt, timeout)` (the body of `quick`, shared); `HelperEngine.fork_ask` = an
+  ephemeral `mode: plan` turn with `fork`; the helper looks the engine's thread up in `threads.json` (missing, or a
+  module without `FORKS = True`: `harness: thread lost`); `acp.Turn._open` sends `session/fork` for it. Maxxing Code:
+  `CAPS aside: true`, `setup` copies `homes/<thread>/sessions` into the call's own home (removed after: the thread's
+  files are never written), `FORK_SINCE = "0.6.0"` (older binary: a clear error), `PIN` 0.6.0 (Install is offered
+  to an older one). Fakes: `fake_acp` flavor `fork` (`forks.jsonl`), `fake_maxxing_code` says 0.6.0.
+- Apps panel (`web/src/components/shell/AppsPanel.tsx`, `appsLayout.ts`, store `useAppsPanel`, mounted ahead at idle
+  by `AppShell` so it opens at once). New config keys (settings API, `DEFAULT_CONFIG`, `RESTORABLE_CONFIG`):
+  `sidebar_hidden` (routes taken off the sidebar, never `/settings`), `apps_layout` (groups `{id,title,kind,items}`,
+  `api.settings.apps_layout` cleans a saved value: an app kept once and in its section only) and `app_icons` (route ->
+  NamedIcon name, emoji or `data:image/(webp|png);base64`, 800 kB in all; SVG uploads are rasterized by the browser to
+  a 128 px canvas). `app_icons` is replaced as a whole (`config.replace_config`): `update_config` deep-merges dicts, so
+  a removed icon used to stay. Saving the layout rewrites `sidebar_order` and the extension pin order from it; a drag
+  in the sidebar `reslot`s the layout. `nav.iconComponent` swaps a page's lucide icon at the source (sidebar, palette,
+  touch menu, windows); `NamedIcon` renders emoji and image icons (`isEmojiIcon`, `isImageIcon`). Sidebar: the title
+  of a sub-group above its first app (`subGroups`, a line when folded, a label in the folded Extensions menu); `ExtFolder` unfolded = a section title in the `GroupHead` style that folds its list (no folder row, no inset), folded = a line then the `Blocks` menu; Apps
+  button (lucide `Grip`) first of the bottom line, Settings last, Help before it. Windows layout: the Apps button first in the
+  dock, a separator between sub-groups (`Dock` `kind` = sub-group id), the group title in the tooltip. Drag and drop with pointer events (mouse after 5 px,
+  touch after a 350 ms press then a move; lifted still = the tile's menu, opened on the click that follows the lift
+  (opened before, that click would dismiss it); non-passive `touchmove` blocks the scroll while holding or dragging,
+  Escape cancels, edge auto-scroll). No edit mode: click opens, right click = `useContextMenu({touch: false})`,
+  *Customize…* opens `AppInspector`; a dot marks the apps in the sidebar; an image icon fills its tile (`[&>img]:size-full`); a page switched off (Settings -> Features) is not shown, its place kept in `apps_layout`; Settings -> Pages loses its *In the sidebar* switch (`ext.sidebar`): the Apps panel or the page's pin does it; a disabled page extension was already left out (`enabled && !error`); Windows layout (`useDesktopOn`): the panel is full screen (`.mx-launchpad`: nearly opaque on Solid, blurred on Glass per DESIGN.md, a click on the empty background closes); `.mx-desk` gets `isolation: isolate` so the dock (z 1000) and the windows never cover a dialog, a menu or a toast; group handle and bin on hover (always on
+  coarse pointers). Settings is a tile of Features: config/API `sidebar_added` (only `/settings`, `SIDEBAR_OPT_IN`,
+  `400 invalid_sidebar_added`, restored by backups) puts it in the sidebar's page list (`orderPages(..., added)`),
+  its last-line button stays; the dock does not show it twice. Settings -> Features: card "Pages" (on / off) with *Open the Apps panel*
+  (`features.pagesTitle` replaces `features.inSidebar`). Showcase `apps`. Workspace template `CLAUDE.md`: the Apps
+  panel in "A setting". Upgrade notes: in the workspace `CLAUDE.md`, "Features (which pages, their order in the
+  sidebar)" becomes "Features (which pages are on), the Apps panel (which pages show in the sidebar, their order, groups
+  and icons)".
+
+- Infra: Docker apps (`server/maxxing/infra/docker.py`, plan `infra-docker`). `validate()` parses the compose file
+  (PyYAML, now a direct dependency; it was already pulled by `uvicorn[standard]`) and rewrites every published port to
+  `127.0.0.1`, adds `mem_limit: 512m` / `restart: unless-stopped` when absent, refuses host network / pid / ipc,
+  privileged, devices, dangerous `cap_add`, unconfined profiles, `build:`, unpinned images, named volumes, absolute
+  host mounts (except read-only `/etc/localtime`, `/etc/timezone`) and the Docker socket (unless `--allow-socket`).
+  `app_add()` writes `<MAXXING_APPS_DIR=/srv/apps>/<name>/{compose.yaml,.env (0600),data/,app.json}`, runs
+  `docker compose -p <name> config -q` then `up -d`, waits for the port, adds the host site (`caddy.add_site(kind="app")`)
+  and declares `app:local:<name>` (kind `app`, recipe `{type: docker-app, dir, port, host, page, url}`); a failure
+  removes the folder, the containers and the generated vault keys (`APP_<NAME>_<KEY>`, `expose=False`).
+- Infra: new resource kind `app` built from the probe's containers (`docker ps -a` now, + `docker stats --no-stream`
+  for the running ones: `mem`, `mem_pct`, `cpu_pct`; field `service`): one per compose project (or lone container),
+  `ok` / `warn partly_running|restarting` / `down stopped`, linked to the sites that proxy to it. Web: tab `docker`.
+- `caddy.set_frame_parent(name, origin|None)`: a marked `header { -X-Frame-Options; ?Content-Security-Policy
+  "frame-ancestors 'self' <origin>"; defer }` block in a host site; used by `docker.page_create()` which writes the
+  extension `app-<name>` (manifest + `page.js` with an iframe and an "Open in a tab" link).
+- `maxxing infra docker status|install [--restart]`: Docker's signed apt repository (Ubuntu / Debian), then
+  `/etc/docker/daemon.json` defaults merged (`ip: 127.0.0.1`, json-file logs 10m x 3); an existing Docker restarts
+  only with `--restart`. API: `GET /api/infra/apps/{name}`, `/logs`, `POST /api/infra/apps/{name}/{start|stop|restart|page|unpage}`.
+- Tests: `tests/test_infra_docker.py` (fake docker binary); conftest points `MAXXING_APPS_DIR`, `MAXXING_DOCKER_BIN`
+  and `MAXXING_DOCKER_DAEMON_JSON` into tmp for every test.
+- Infra web: the resource detail is no longer a `Sheet`. `features/infra/ResourceDetail.tsx` renders it in the page body
+  in place of the tab content when `?id=` is set; the page header stays Infra's, the resource's own head (`DetailHead`: back
+  button, name, status line, Open / repository / dashboard) is the first row of the body. Same blocks for every kind (`Block`: Details, Manage, Linked to, Organize, Ask Claude),
+  two columns from `lg`. `AppPanel`, `ConnectVps`, `ServerSettings`, `RemoveDomain` lost their own frame (the block
+  draws it); the Docker logs dialog became an inline toggle. i18n: `infra.sec.*`, `infra.backTo`, `infra.openSite`,
+  `infra.app.hideLogs`; `infra.app.logsTitle` removed.
+- Doctor: `engines/claude_doctor.check_version` used `INFO` without importing it (NameError once Claude Code is behind); imported, test in `test_claude_auth.py`.
+
 ## 2.0.1 - 2026-12-04
 
 - Release: everything that was on `beta` since 2.0.0 (main fast-forwarded to it). Upgrade notes of the entries below are gathered in `docs/upgrade/2.0.1.md`.

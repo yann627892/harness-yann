@@ -435,7 +435,40 @@ def _css(v: Any, warn: list[str]) -> str | None:
         if rx.search(bare):
             warn.append(f"css: {why}, ignored")
             return None
+    if _moves_a_pseudo_element(bare):
+        warn.append("css: no position other than static on ::before, ::after nor ::backdrop "
+                    "(nothing may cover the app), ignored")
+        return None
     return bare.strip() or None
+
+
+_PSEUDO = re.compile(r"::?(?:before|after|backdrop)\b", re.I)
+_MOVED = re.compile(r"(?<![\w-])position\s*:(?!\s*static\s*(?:!important\s*)?(?:;|$))", re.I)
+
+
+def _moves_a_pseudo_element(css: str) -> bool:
+    """True when a rule for a ::before, ::after or ::backdrop (or a block nested in one) is positioned. Judged on
+    what the rule does, not on its selector: `& > *::before`, `:is(body)::after`, `#root::after`... all reach the
+    page, and an absolute box with a z-index can cover the app with a fake message whatever its parent."""
+    stack, seg, quote = [False], [], ""
+    for c in css:
+        if quote:                               # a string is text: `content: "position: absolute"` is fine
+            quote = "" if c in (quote, "\n") else quote
+        elif c in "\"'":
+            quote = c
+            seg.append('""')
+        elif c in "{};":
+            text = "".join(seg)
+            seg = []
+            if stack[-1] and _MOVED.search(text + ";"):
+                return True
+            if c == "{":
+                stack.append(stack[-1] or bool(_PSEUDO.search(text)))
+            elif c == "}" and len(stack) > 1:
+                stack.pop()
+        else:
+            seg.append(c)
+    return stack[-1] and bool(_MOVED.search("".join(seg) + ";"))
 
 
 _FINGERPRINT: dict[str, Any] = {}
@@ -563,9 +596,10 @@ def _load_key(d: Path) -> tuple | None:
                               e.stat(follow_symlinks=False).st_mtime_ns) for e in os.scandir(d)))
         f = d / "theme.json"
         body = hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() and not f.is_symlink() else ""
+        ino = d.stat().st_ino           # an install swaps in a new folder with the same names, sizes and times
     except OSError:
         return None
-    return files, body, ui_fingerprint()
+    return ino, files, body, ui_fingerprint()
 
 
 def load(d: Path) -> tuple[dict | None, list[str], str | None]:
@@ -577,7 +611,7 @@ def load(d: Path) -> tuple[dict | None, list[str], str | None]:
     if key is not None and hit and hit[0] == key:
         return copy.deepcopy(hit[1])
     res = _load(d)
-    if key is not None:
+    if key is not None and _load_key(d) == key:     # not swapped while read: else the result may be a half state
         if len(_LOADED) > 256:
             _LOADED.clear()
         _LOADED[str(d)] = (key, copy.deepcopy(res))
@@ -778,11 +812,11 @@ def install(src: Path, force: bool = False) -> tuple[dict, list[str]]:
             if old.exists() and not dest.exists():
                 old.rename(dest)        # the finally empties the stage: put the installed theme back first
             raise
+        t2, warn2, _ = load(dest)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
         shutil.rmtree(stage, ignore_errors=True)
-    t2, warn2, _ = load(dest)
     return t2 or t, warn2
 
 

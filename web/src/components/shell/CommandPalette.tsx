@@ -63,11 +63,12 @@ export function CommandPalette() {
   // it finds by their content, under them.
   const { data: sessionList } = useSessions(undefined, false, open)
   const sessionsG = t('palette.sessions')
+  // sorted and folded once per list, not on every key
+  const sessionCmds = React.useMemo(() => [...(sessionList || [])].sort((a, b) => b.updated - a.updated).map((x) => ({ x, folded: fold(x.title) })), [sessionList])
   const byTitle = React.useMemo<Command[]>(() => {
     const words = fold(q).trim().split(/\s+/).filter(Boolean)
-    const list = [...(sessionList || [])].sort((a, b) => b.updated - a.updated)
-    const hits = words.length ? list.filter((x) => words.every((w) => fold(x.title).includes(w))) : list.slice(0, RECENT)
-    return hits.map<Command>((x) => ({
+    const hits = words.length ? sessionCmds.filter((s) => words.every((w) => s.folded.includes(w))) : sessionCmds.slice(0, RECENT)
+    return hits.map<Command>(({ x }) => ({
       id: `session:${x.id}`,
       title: x.title,
       hint: placeLabel(x.path),
@@ -76,7 +77,7 @@ export function CommandPalette() {
       sensitive: true,
       perform: ({ navigate }) => navigate(`/sessions?path=${encodeURIComponent(x.path)}&session=${x.id}`),
     }))
-  }, [sessionList, q, sessionsG])
+  }, [sessionCmds, q, sessionsG])
   const titleIds = React.useMemo(() => new Set(byTitle.map((c) => c.id)), [byTitle])
 
   React.useEffect(() => {
@@ -212,15 +213,7 @@ export function CommandPalette() {
             keywords: ['theme', 'dark', 'light'],
             perform: () => setTheme(resolveTheme(theme) === 'dark' ? 'light' : 'dark'),
           } satisfies Command]),
-      {
-        id: 'act:presentation',
-        title: presentation ? t('presentation.off') : t('presentation.on'),
-        group: actions,
-        icon: Eye,
-        shortcut: ['⇧', 'P'],
-        keywords: ['presentation', 'stream', 'mask', 'privacy'],
-        perform: () => setPresentation(!presentation),
-      },
+      { id: 'act:presentation', title: presentation ? t('presentation.off') : t('presentation.on'), group: actions, icon: Eye, shortcut: ['⇧', 'P'], keywords: ['presentation', 'stream', 'mask', 'privacy'], perform: () => setPresentation(!presentation) },
       // keyboard shortcuts need a keyboard: not on a phone (same rule as the Help menu)
       ...(window.matchMedia('(any-pointer: fine)').matches ? [{ id: 'act:shortcuts', title: t('shortcuts.title'), group: actions, icon: Keyboard, shortcut: ['?'], perform: () => openShortcuts(true) }] : []),
       { id: 'help:tour', title: t('help.tour'), group: t('help.title'), icon: Compass, keywords: ['tour', 'help', 'guide', 'onboarding', 'visite', 'aide', 'démarrage', 'getting started'], perform: () => startGuide() },
@@ -243,58 +236,26 @@ export function CommandPalette() {
     ]
     for (const p of ws?.projects || [])
       for (const tp of p.topics) {
-        list.push({
-          id: `topic:${tp.path}`,
-          title: `${p.name} / ${tp.name}`,
-          group: topics,
-          icon: Hash,
-          sensitive: true,
-          keywords: [p.name, tp.name, tp.description],
-          perform: ({ navigate }) => navigate(`/sessions?path=${encodeURIComponent(tp.path)}`),
-        })
-        list.push({
-          id: `topic-new:${tp.path}`,
-          title: `${t('palette.newSessionIn')} ${p.name} / ${tp.name}`,
-          group: topics,
-          icon: MessageSquarePlus,
-          sensitive: true,
-          keywords: ['new', 'session', p.name, tp.name],
-          perform: ({ navigate }) => navigate(`/sessions?path=${encodeURIComponent(tp.path)}&new=1`),
-        })
+        const at = `/sessions?path=${encodeURIComponent(tp.path)}`
+        list.push(
+          { id: `topic:${tp.path}`, title: `${p.name} / ${tp.name}`, group: topics, icon: Hash, sensitive: true, keywords: [p.name, tp.name, tp.description], perform: ({ navigate }) => navigate(at) },
+          { id: `topic-new:${tp.path}`, title: `${t('palette.newSessionIn')} ${p.name} / ${tp.name}`, group: topics, icon: MessageSquarePlus, sensitive: true, keywords: ['new', 'session', p.name, tp.name], perform: ({ navigate }) => navigate(`${at}&new=1`) },
+        )
       }
     for (const a of agentsOn ? agentList?.agents || [] : [])
-      list.push({
-        id: `agent:${a.path}`,
-        title: a.display_name,
-        hint: `${a.project} / ${a.topic}`,
-        group: t('palette.agents'),
-        icon: Bot,
-        sensitive: true,
-        keywords: [a.name, a.project, a.topic, a.description].filter(Boolean),
-        perform: ({ navigate }) => navigate(agentRoute(a)),
-      })
+      list.push({ id: `agent:${a.path}`, title: a.display_name, hint: `${a.project} / ${a.topic}`, group: t('palette.agents'), icon: Bot, sensitive: true, keywords: [a.name, a.project, a.topic, a.description], perform: ({ navigate }) => navigate(agentRoute(a)) })
     for (const g of agentsOn ? groupList || [] : [])
-      list.push({
-        id: `group:${g.path}`,
-        title: `${g.emoji ? `${g.emoji} ` : ''}${g.display_name}`,
-        hint: g.project,
-        group: t('palette.groups'),
-        icon: UsersRound,
-        sensitive: true,
-        keywords: [g.name, g.project, ...g.members.map((m) => m.display_name)].filter(Boolean),
-        perform: ({ navigate }) => navigate(groupRoute(g)),
-      })
+      list.push({ id: `group:${g.path}`, title: `${g.emoji ? `${g.emoji} ` : ''}${g.display_name}`, hint: g.project, group: t('palette.groups'), icon: UsersRound, sensitive: true, keywords: [g.name, g.project, ...g.members.map((m) => m.display_name)], perform: ({ navigate }) => navigate(groupRoute(g)) })
     for (const d of docs || [])
       list.push({ id: `doc:${d.slug}`, title: d.title, hint: d.section, group: docsG, icon: BookOpen, perform: ({ navigate }) => navigate(`/docs/${d.slug}`) })
     return list
   }, [t, theme, forcedMode, presentation, ws, docs, setTheme, setPresentation, openShortcuts, logout, install, tutorialPath, navItems, agentsOn, agentList, groupList, open, browserOn])
 
-  const pageCmds = Object.values(sources).flat()
-  const all = [...pageCmds, ...staticCmds]
+  const all = [...Object.values(sources).flat(), ...staticCmds]
   const found = asyncResults.q === dq ? asyncResults.cmds : []
   // Results per chip: the commands the typed text matches (cmdk's own test) + what the search found. A chip's count
   // stays the one of the search over every type while that chip shows its own longer list.
-  const matched = q.trim() ? all.filter((c) => paletteFilter(c.id + ' ' + c.title, q, c.keywords?.filter(Boolean) as string[] | undefined) > 0) : []
+  const staticN = countChips(q.trim() ? all.filter((c) => paletteFilter(c.id + ' ' + c.title, q, c.keywords) > 0) : [])
   const [counts, setCounts] = React.useState<{ q: string; n: Partial<Record<Chip, number>>; sess: string[] }>({ q: '', n: {}, sess: [] })
   React.useEffect(() => {
     if (asyncResults.q === dq && (asyncResults.chip ?? 'all') === 'all') setCounts({ q: dq, n: countChips(asyncResults.cmds), sess: sessionIds(asyncResults.cmds) })
@@ -309,7 +270,6 @@ export function CommandPalette() {
     })
     return () => ctrl.abort()
   }, [dq, open, chip, countsQ, search])
-  const staticN = countChips(matched)
   // a session found by its title and by its content counts (and shows) once
   const byContent = (ids: string[]) => ids.filter((id) => !titleIds.has(id)).length
   const asyncN: Partial<Record<Chip, number>> = counts.q === dq ? { ...counts.n, sessions: byContent(counts.sess) } : chip === 'all' ? {} : { ...countChips(found), sessions: byContent(sessionIds(found)) }
@@ -317,10 +277,11 @@ export function CommandPalette() {
   const ownN = asyncResults.q === dq && asyncResults.chip === chip && chip !== 'all' ? (chip === 'sessions' ? byContent(sessionIds(found)) : countChips(found)[chip]) : undefined
   const chipN = (k: Chip) => (staticN[k] ?? 0) + (k === 'sessions' && q.trim() ? byTitle.length : 0) + ((k === chip ? ownN : undefined) ?? asyncN[k] ?? 0)
   const chips = q.trim() ? CHIPS.filter((c) => c.key === 'all' || c.key === chip || chipN(c.key) > 0) : []
-  const keep = (c: Command) => chip === 'all' || chipOf(c) === chip
   // cmdk sorts the items of a group by score but not the groups themselves (its group sort looks them up by a value
   // they do not carry): the group holding the best match goes first, the others keep their order
-  const groups = byBestMatch(groupBy(all.filter(keep)), q)
+  const keep = (c: Command) => chip === 'all' || chipOf(c) === chip
+  // nothing typed: pages and actions only (settings, topics, agents and docs wait for a letter: hundreds of lines to draw)
+  const groups = byBestMatch(groupBy(all.filter((c) => (q.trim() ? keep(c) : (chipOf(c) ?? 'commands') === 'commands'))), q)
   const isSession = (c: Command) => c.id.startsWith('session:')
   const asyncGroups = groupBy(found.filter((c) => keep(c) && !isSession(c)))
   // Every type at once: a few lines of each, then "See the N…" opens its chip
@@ -454,9 +415,6 @@ export function CommandPalette() {
   )
 }
 
-/** cmdk's fuzzy score on accent-folded text ("securite" finds "Sécurité"), and a whole-word match (the search found
- *  at the start of a word of the title or keywords: "mot de passe", "crons") above any fuzzy one, so the section the
- *  words name comes before actions that only contain the letters in order. */
 /** The chips above the results: a type each (`kinds`: the types of the full-text index it narrows the search to).
  *  Commands of no chip (pages, actions, the providers of a page) only show under "All". */
 type Chip = 'all' | 'sessions' | 'agents' | 'tasks' | 'files' | 'memory' | 'settings' | 'docs' | 'commands'
@@ -500,14 +458,25 @@ function countChips(cmds: Command[]) {
   return n
 }
 
-function paletteFilter(value: string, search: string, keywords?: string[]): number {
-  const s = fold(search).trim()
-  if (!s) return 1
-  const hay = fold([value, ...(keywords ?? [])].join(' '))
-  let i = hay.indexOf(s)
-  while (i > 0 && /[\p{L}\p{N}]/u.test(hay[i - 1])) i = hay.indexOf(s, i + 1)
-  if (i >= 0) return 2
-  return defaultFilter(fold(value), s, keywords?.map(fold))
+/** A word of the title or keywords starting with the typed text (accents folded) scores 2, above cmdk's fuzzy score,
+ *  which only reads the title and short keywords: its cost explodes with the length (long descriptions froze the
+ *  browser). Once per command and typed text: cmdk, the chip counts and the group order all ask. */
+const scores = new Map<string, number>()
+let scoredFor = ''
+let typed = ''
+function paletteFilter(value: string, search: string, keywords?: (string | undefined | null | false)[]): number {
+  if (search !== scoredFor) [scoredFor, typed] = [search, fold(search).trim(), scores.clear()]
+  if (!typed) return 1
+  const kw = (keywords?.filter(Boolean) ?? []) as string[]
+  const key = [value, ...kw].join(' ')
+  let n = scores.get(key)
+  if (n === undefined) {
+    const hay = fold(key)
+    let i = hay.indexOf(typed)
+    while (i > 0 && /[\p{L}\p{N}]/u.test(hay[i - 1])) i = hay.indexOf(typed, i + 1)
+    scores.set(key, (n = i >= 0 ? 2 : defaultFilter(fold([value, ...kw.filter((k) => k.length <= 40)].join(' ')).slice(0, 160), typed)))
+  }
+  return n
 }
 
 const moreCls =
@@ -570,7 +539,7 @@ function Highlighted({ text }: { text: string }) {
 function byBestMatch(groups: Record<string, Command[]>, q: string): [string, Command[]][] {
   const entries = Object.entries(groups)
   if (!q.trim()) return entries
-  const best = new Map(entries.map(([g, cmds]) => [g, Math.max(0, ...cmds.map((c) => paletteFilter(c.id + ' ' + c.title, q, c.keywords?.filter(Boolean) as string[] | undefined)))]))
+  const best = new Map(entries.map(([g, cmds]) => [g, Math.max(0, ...cmds.map((c) => paletteFilter(c.id + ' ' + c.title, q, c.keywords)))]))
   return entries.sort((a, b) => best.get(b[0])! - best.get(a[0])!)
 }
 

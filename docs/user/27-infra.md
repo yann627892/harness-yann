@@ -46,8 +46,11 @@ show hidden lines (eye button) on every tab except E-mail.
 - **Servers & services**: one card per server with its address, its system, memory / disk / CPU in use and how many
   sites, databases and buckets run on it, then what Harness reads.
 - **E-mail**: where your addresses come from (see [E-mail](#e-mail) below).
-- Click any line for its details, what it is linked to, its repository (opens the Git page), its Cloudflare /
-  Hostinger dashboard, a project, a note, to hide it, or to ask Claude about it.
+- Click any line to open its page, in place of the list (the arrow at the top left goes back). Every type has the
+  same blocks: **Details** (its addresses with the result of their checks, then what Harness knows about it), **Manage**
+  (what you can do on it from here: a Docker app, a connected server, a domain you added), **Linked to**, **Organize**
+  (project, note, hide) and **Ask Claude**. Above them: its name, its status and the buttons that leave Harness:
+  **Open**, its repository (Git page), its Cloudflare / Hostinger dashboard.
 - **Presentation mode** (eye at the bottom of the sidebar, or Shift+P) blurs names, addresses, server names, projects, details
   and notes on this page too.
 
@@ -107,7 +110,7 @@ seen on a real account: if a line shows an error, ask Claude from that line (it 
   only change the Infra page makes on a provider; you can remove the key in hPanel -> VPS -> SSH keys.
 - **Any other server**: **Add a server** (top of the page) with its address, SSH user and port. If none of this
   server's keys is accepted there, the window gives you one line to run on that server, then **Try again**.
-- In the panel of a connected server: change the **name shown** (the internal name, used in links, never changes) or
+- On the page of a connected server (block **Manage**): change the **name shown** (the internal name, used in links, never changes) or
   **Disconnect** it (nothing changes on the server).
 - From the terminal: `maxxing infra server connect <IP or Hostinger VPS id>`, `server rename NAME "Label"`.
 
@@ -158,8 +161,39 @@ is done the same way, checked before it is applied, and appears on the page:
 - **"Create a bucket"** -> S3 storage on this server (Garage), its keys in **Keys** (`S3_<NAME>_...`), optionally
   public at `https://<your Harness address>/<name>/`. Files stay on this disk: for big public files Cloudflare R2 is
   often better, Claude says so.
+- **"Install Uptime Kuma"** (or n8n, Umami, Vaultwarden, any open source app published as a Docker image) ->
+  Claude reads the app's official docs and writes its compose file; Harness checks it against fixed rules before
+  anything runs, puts it in `/srv/apps/<name>/` and starts it, then gives it its own HTTPS address (see
+  [Docker apps](#docker-apps)). Docker is installed the first time, after you say yes.
 - **"Add my other server 203.0.113.7"** -> Claude connects it (`maxxing infra server connect`); if it does not
   accept a key of this server yet, Claude tells you the line to run there.
+
+## Docker apps
+
+The **Docker** section lists every container of this server (and of your other servers), grouped by app (one compose
+project = one app), with its state, its image and the memory it uses. An app installed by Harness
+(`maxxing infra app add`) also gets buttons in the **Manage** block of its page:
+
+- **Start**, **Stop**, **Restart**, and **Logs** (the last lines, shown in the page and refreshed while they are open);
+- **Create a page**: the app shows inside Harness, as a page of the sidebar (an extension named `app-<name>`, which you
+  can pin, rename or remove like any other). Harness tells the app's address that Harness may show it. Some apps still
+  refuse to be shown inside another page, and a sign-in inside the page only works when the app and Harness share the
+  same domain (`kuma.example.com` and `ui.example.com`): the page always has an **Open in a tab** button.
+
+The rules every app follows (Claude adapts the app's own compose file to them, the check refuses what breaks them):
+
+- **No port open to the internet**: the app listens on `127.0.0.1` only; it is reached through its HTTPS address
+  (Caddy). This holds even though Docker bypasses the `ufw` firewall.
+- **Its own folder**: `/srv/apps/<name>/compose.yaml`, `.env` (secrets, readable by root only, also kept in Keys as
+  `APP_<NAME>_...`) and `data/` for everything the app stores. No hidden Docker volume: backing up or removing an app is
+  a plain folder.
+- **Pinned versions** (no `latest`), **a memory limit** (512 MB unless the app needs more), restarted after a reboot.
+- **No access to the rest of the server**: no host network, no privileged container, no devices, no system folder,
+  and not the Docker socket unless you agree (`--allow-socket`: it gives the app full control of the server).
+
+Removing an app (`maxxing infra app remove NAME`) stops it and removes its address and its page; its folder stays
+until you ask for `--purge`. Containers that Harness did not install are shown read-only: ask Claude to take one over
+the standard way to get the buttons.
 
 ## In conversations
 

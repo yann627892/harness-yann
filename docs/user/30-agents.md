@@ -37,6 +37,8 @@ right (your browser remembers the choice):
 - **Classic**: one section per project (the dot is the project's color), one card per agent. Under each one, its name and one line that says where it is: *Working…*, *2 new results*, *Waiting for your
 OK*, *Last run failed*, *Off*, *Ran 7 min ago*, *Never run*. A small bubble above the head points out what needs you
 (dots while it works, the number of new results, a shield for an OK, **!** for a failure); an agent that is off sleeps.
+A failure stays shown until you read it (its notification marked as seen, the agent opened or marked as read) or
+the next run works; a new failure shows it again. The failed run stays failed in its Activity.
 Click a card to open the agent; point at it for its on/off switch and **Run** (always shown on a touch screen).
 - **Space**: a pixel-art office on a space station, like a small video game; a bay grows as you add agents. Each project is a **bay** with edges glowing
   in its color and a window on space; each agent sits in a pod chair at a hover console, its holographic screen
@@ -196,7 +198,13 @@ answers you, and the message of a run you reply to shows as a card on top of it.
 On the right (**Profile** on a phone; on a computer **Profile** folds and unfolds it, remembered in the browser, and
 it starts folded on screens narrower than 1600 px so the conversation keeps its room):
 
-- **Its character and name** at the top: click them to change its **name and look** (a pencil shows on hover).
+- **Its character and name** at the top: click them to change its **name and look** (a pencil shows on hover). The
+  character is large on the left (**Random** draws another), its parts in tabs: **Hair** (colour and cut), **Face**,
+  **Skin** (human, or alien and robot), **Outfit**, **Accessory** and **Special**, a character that replaces the
+  whole head (frog, big brain, giga chad). Each choice shows the part alone. The **+** of Special describes a
+  character of your own (a robot, a cat, a pumpkin head...): it opens a session where Harness draws it (skill
+  `maxxing-avatar`). It is saved on your server, in `avatars/<id>.json` of the workspace, kept by updates and backups,
+  and shows in Special for every agent; the x of its tile removes it (agents wearing it get their own head back).
 - **Its role**: click it to edit (its `CLAUDE.md`). **History** lists its earlier versions, each with **Restore**.
 - **When it works**: its triggers as sentences. A webhook shows its address (copy it), what came in ("3 received · the
   last 10 min ago") and **Send a test**, which posts a test event so you see it start. A schedule shows its time zone
@@ -321,11 +329,15 @@ check: an agent's turn cannot.
 ## When an agent needs you
 
 What needs you lands in the **Notifications** (dashboard panel, `/feed`, and Telegram by the rules of the source
-*Agents*), and the agent gets a red badge in the list until you read it:
+*Agents*), and the agent gets a red badge in the list until you read it (only for problems: a notice such as a
+memory bullet it added stays in the Notifications without a badge):
 
 - it waits for your OK: **Allow** / **Deny** right in the notification (see [Approvals](#approvals));
 - it asks you to review its work (see [Review requests](#review-requests));
 - a run failed (repeats fold into one notification, *×3*; the next good run ends it, and a failure after that is a new notification);
+  reading that notification (**Seen**, opening it, **Mark all as read**, or **Seen** on Telegram) also takes the
+  failure off the agent's card in every view (*Last run failed*, the **!** bubble, the red screen of Space): only a
+  newer failure brings it back, and the run itself stays *failed* in its Activity;
   a run stopped by the usage limit of your Claude plan starts again by itself in the same conversation one minute
   after the limit resets (the thread says when; within the agent's budget; Settings -> Usage -> **Start again after
   the usage limit**);
@@ -432,8 +444,9 @@ the sandbox) or in bypass.
 **Protected** runs it in **Claude Code's sandbox**:
 
 - its commands can **write only in its own folder**, plus the **folders of the topic** you list (`.` = the topic's
-  existing files and folders; never the other agents, the topic's `CLAUDE.md` / `memory.md` / `.claude/`, nor a new
-  file at the topic's root);
+  existing files and folders; never the other agents, the topic's `CLAUDE.md` / `memory.md` / `.claude/`, the files
+  other engines read there (`AGENTS.md`, `GEMINI.md`, `QWEN.md`, `.qwen/`, `.gemini/`, `.codex/`), nor a new file at
+  the topic's root);
 - they **cannot read the server's secrets**: the Harness state (Keys vault, settings), SSH keys, the Claude sign-in
   and the transcripts of your sessions, other command-line logins (`~/.config`, `~/.local/share`, cloud tools), the
   server's own secrets (password hashes, SSH host keys, TLS certificates, the web server's files, databases, logs,

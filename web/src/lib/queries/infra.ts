@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { api } from '../api'
+import { api, seg } from '../api'
 import type { InfraView } from '../types'
 import { useMut } from './util'
 
@@ -46,4 +46,31 @@ export type InfraExecIn = { target: string; command: string; timeout_s?: number 
 export type InfraExecOut = { stdout: string; stderr: string; exit_code: number; duration_ms: number }
 export function useInfraExec() {
   return useMut((b: InfraExecIn) => api.post<InfraExecOut>('/api/infra/exec', b))
+}
+
+// Docker apps made by `maxxing infra app add`: live state (not the snapshot) and the buttons of the detail panel.
+export type InfraAppContainer = { service: string | null; name: string | null; image: string | null; state: string | null; status: string | null; health: string | null }
+export type InfraApp = { name: string; dir: string; url?: string | null; port?: number | null; page?: string | null; project?: string | null; containers: InfraAppContainer[]; error: string | null }
+export function useInfraApp(name: string | null) {
+  return useQuery({
+    queryKey: ['infra', 'app', name],
+    queryFn: () => api.get<InfraApp>(`/api/infra/apps/${seg(name || '')}`),
+    enabled: !!name,
+    refetchInterval: 10_000,
+  })
+}
+export function useInfraAppLogs(name: string, on: boolean) {
+  return useQuery({
+    queryKey: ['infra', 'app', name, 'logs'],
+    queryFn: () => api.get<{ logs: string }>(`/api/infra/apps/${seg(name)}/logs`, { tail: 300 }),
+    enabled: on,
+    refetchInterval: on ? 5000 : false,
+  })
+}
+export function useInfraAppAction() {
+  return useMut(
+    ({ name, verb }: { name: string; verb: 'start' | 'stop' | 'restart' | 'page' | 'unpage' }) =>
+      api.post<{ route?: string; notes?: string[] }>(`/api/infra/apps/${seg(name)}/${verb}`, {}),
+    { invalidate: [infraKeys.all, ['extensions']] },
+  )
 }

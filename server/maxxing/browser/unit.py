@@ -6,7 +6,9 @@ sees only what is mounted: Chromium (read-only), its profile, its run folder (pr
 policy, the host script (host.sh) and, when downloads are on, the owner's downloads folder.
 
 Ubuntu 24.04+ restricts user namespaces: Chromium's own sandbox needs an AppArmor profile (`APPARMOR_FILE`), which
-`setup()` writes and loads. MAXXING_BROWSER_LAUNCH=direct runs host.sh without a unit (tests).
+`setup()` writes and loads. MAXXING_BROWSER_LAUNCH=direct runs host.sh without a unit (tests, and installs without
+root): no sandbox and no managed policy (Chromium reads it only from /etc), so downloads are set over DevTools
+(`download_behavior`) and `maxxing doctor` says what is missing.
 """
 from __future__ import annotations
 
@@ -266,6 +268,13 @@ def prepare_dirs(profile: Path, run: Path, downloads: Path | None) -> None:
     shutil.rmtree(run / "uploads", ignore_errors=True)   # files given to pages last time
 
 
+def download_behavior(downloads: Path | None) -> dict:
+    """Direct mode: the DevTools command that stands in for the policy's DownloadRestrictions / DownloadDirectory."""
+    if downloads is None:
+        return {"behavior": "deny"}
+    return {"behavior": "allow", "downloadPath": str(downloads)}
+
+
 async def start(slug: str, profile: Path, run: Path, policy: dict, downloads: Path | None) -> asyncio.subprocess.Process | None:
     """Start the unit (or, direct mode, the host script). The caller then waits for `ready()`."""
     chrome = chrome_bin()
@@ -327,7 +336,8 @@ async def http_get(sock: Path, path: str, timeout: float = 5.0) -> dict:
         body = await asyncio.wait_for(r.readexactly(min(size, 1 << 20)), timeout) if size else b""
     finally:
         w.close()
-    return json.loads(body or b"{}")
+    d = json.loads(body or b"{}")
+    return d if isinstance(d, dict) else {}
 
 
 async def ready(run: Path, proc: asyncio.subprocess.Process | None, slug: str) -> str:
@@ -346,7 +356,8 @@ async def ready(run: Path, proc: asyncio.subprocess.Process | None, slug: str) -
                 url = str(v.get("webSocketDebuggerUrl") or "")
                 if "/devtools/" in url:
                     return "/devtools/" + url.split("/devtools/", 1)[1]
-            except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
+            except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+                    asyncio.LimitOverrunError) as e:
                 last = str(e) or type(e).__name__
         await asyncio.sleep(0.25)
     raise RuntimeError("the browser did not answer in time" + (f" ({last})" if last else ""))
