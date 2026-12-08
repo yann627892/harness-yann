@@ -126,7 +126,9 @@ Fixed:
 ### Added by this fork (not upstream)
 
 - **LLM gateways at the same time** (OpenCode Zen/Go, OpenRouter, custom) beside a token or an API key; each session
-  picks its credential with its model, in Settings -> Engine -> Claude Code.
+  picks its credential with its model, in Settings -> Engine -> Claude Code. The picker keeps each model's gateway
+  (its name shows next to the model, and choosing the model chooses that credential) and lists the gateway's own
+  catalogue, OpenRouter's prefixed ids included.
 - **One suggested follow-up** above the message box, written by the smallest model, one call per idle turn.
 - **Run a command** on a server from the Infra page, with its exit code, output and duration.
 - **OVHcloud domains** in Infra: expiry, auto-renew and DNS zone records.
