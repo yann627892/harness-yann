@@ -709,7 +709,7 @@ function MessageRow({
                 )}
               >
                 <Linkified text={m.text} mine={mine} />
-                <span className={cn('ml-2 inline-flex translate-y-0.5 items-center gap-1 text-[10.5px] tabular-nums', mine ? 'text-primary-foreground/70' : 'text-muted-foreground')}>
+                <span className={cn('ml-2 inline-flex translate-y-0.5 items-center gap-1 text-[10.5px] tabular-nums', mine ? 'text-primary-foreground' : 'text-muted-foreground')}>
                   {!!m.edited && <span>{t('team.msg.edited')}</span>}
                   {clock(m.at, lang)}
                   {mine && !!m.pending?.length && (

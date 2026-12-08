@@ -32,7 +32,7 @@ const SWATCH: Record<string, string> = {
   amber: 'oklch(0.75 0.16 75)',
   rose: 'oklch(0.63 0.2 12)',
   teal: 'oklch(0.65 0.11 190)',
-  zinc: 'oklch(0.6 0.01 286)',
+  zinc: 'oklch(0.52 0.01 286)',
 }
 /** CSS colour of a task project colour (palette name or #rrggbb written by hand). */
 export function projectColor(c: string | undefined | null): string {

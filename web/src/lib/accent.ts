@@ -3,7 +3,7 @@
 import type { Accent } from '@/stores/ui'
 
 export const ACCENT_HEX: Record<'light' | 'dark', Record<Accent, string>> = {
-  light: { blue: '#0076ed', clay: '#ea7e00', violet: '#a126d7', green: '#25931c', amber: '#e0bb00', rose: '#e62e1e' },
+  light: { blue: '#006fe6', clay: '#ea7e00', violet: '#a126d7', green: '#0d8500', amber: '#e0bb00', rose: '#df2414' },
   dark: { blue: '#3c91fd', clay: '#f8962d', violet: '#c25af3', green: '#55cc4b', amber: '#f1d025', rose: '#fc523a' },
 }
 
