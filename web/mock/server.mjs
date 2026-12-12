@@ -2437,7 +2437,7 @@ function jarvisStatus() {
   let s = jarvisSid && S.sessions.find((x) => x.id === jarvisSid)
   if (!s && S.settings.jarvis_feature) {
     const t = now()
-    s = { id: uuid(), title: 'Jarvis', path: JARVIS_PATH, state: 'idle', queue: 0, created: t, updated: t, turns: 0, cost_usd: 0, model: '', real_model: null,
+    s = { id: uuid(), title: 'Jarvis', path: JARVIS_PATH, state: 'idle', queue: 0, created: t, updated: t, turns: 2, cost_usd: 0, model: '', real_model: null,
       context_tokens: null, context_window: null, archived: false, notify: false, source: 'web', unread: false, last_text: '', error: null }
     S.sessions.push(s); S.events[s.id] = []; jarvisSid = s.id
     if (process.env.MOCK_JARVIS_EVENTS) S.events[s.id] = JSON.parse(fs.readFileSync(process.env.MOCK_JARVIS_EVENTS, 'utf8')).events // a real conversation, for layout checks
@@ -2451,6 +2451,10 @@ function jarvisStatus() {
     last_brief: '', last_dream: '', work, open: work.length, asks: 1, conversations: [] }
 }
 R('GET', '/api/jarvis', () => jarvisStatus())
+/* The follow-up chip above the composer: Jarvis's conversation has one, as a session's has (MOCK_SUGGESTIONS keeps
+   the other mock sessions unchanged). */
+R('GET', '/api/sessions/:id/suggestions', ({ params }) => ({
+  suggestions: params.id === jarvisSid ? [process.env.MOCK_SUGGESTIONS || 'Montre-moi les mises à jour Docker en attente'] : [] }))
 R('POST', '/api/jarvis/open', () => jarvisStatus())
 R('POST', '/api/jarvis/new', () => { jarvisSid = ''; return jarvisStatus() })
 R('PUT', '/api/jarvis/settings', () => jarvisStatus())
