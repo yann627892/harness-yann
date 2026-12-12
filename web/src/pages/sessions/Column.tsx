@@ -525,12 +525,12 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
   const notFound = (isError && isApiError(error) && error.status === 404) || deleted
   const running = session?.state === 'running'
   const path = session?.path ?? ''
-  // Follow-up chips: idle, with history, nothing waiting and not an agent's own run. The conversation of a feature
-  // page (Jarvis) gets them too: it is the owner's chat, not a run an agent manages.
+  // Follow-up chips: idle, with history, nothing waiting. Every conversation the owner can type in gets them: a
+  // session, a feature page's chat (Jarvis), an agent's own conversation and its runs (their reply box is the owner's).
   const { data: suggested } = useSessionSuggestions(
     sid,
     session?.turns ?? 0,
-    !!session && !runOfAgent && !running && !session.queue && !session.plan_ready,
+    !!session && !running && !session.queue && !session.plan_ready,
   )
   // Message actions of the thread: Edit (a stopped message back into this composer), New session from a message
   // (a new session of the same topic, its composer filled; the URL opens it, on a phone too).

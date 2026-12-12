@@ -7,10 +7,11 @@ shown in the product. Newest first, same version headings as `CHANGELOG.md`.
 
 ## Unreleased
 
-- Follow-up suggestions (`pages/sessions/Column.tsx`): `useSessionSuggestions` is enabled for a feature page's own
-  conversation (Jarvis, `own`) too; only the runs an agent manages (`agentRun` prop, `runOfAgent` in the column) keep
-  the chip off. The mock (`web/mock/server.mjs`) answers `/api/sessions/:id/suggestions` for Jarvis's session
-  (`MOCK_SUGGESTIONS` changes the text) and gives that session `turns: 2`, so the chip can be checked without a model call.
+- Follow-up suggestions (`pages/sessions/Column.tsx`): `useSessionSuggestions` is enabled for every conversation the
+  owner can type in (sessions, a feature page's own conversation - Jarvis, `own` - and an agent's conversation or run,
+  `agentRun` no longer gates it); only `running`, `queue`, `plan_ready` and an empty history keep the chip off. The mock
+  (`web/mock/server.mjs`) answers `/api/sessions/:id/suggestions` for Jarvis's session (`MOCK_SUGGESTIONS` changes the
+  text) and gives that session `turns: 2`, so the chip can be checked without a model call.
 - Dependencies: `npm update` in `web/` and `uv lock --upgrade` in `server/` (minor and patch only); `scripts/bump-pins.sh` then `scripts/check-tools.sh` (all tools OK): Scrapling 0.5.2 -> 0.5.3, Remotion 4.0.547 -> 4.0.548 (`templates/remotion`), uv 0.13.10 -> 0.13.13, Claude Code 2.1.326 -> 2.1.332 in `deps.toml`; Node.js stays 22.23.5. Majors left alone: emojibase-data 18, mermaid 12. No dependency PR or issue open.
 
 ## 2.1.1 - 2026-12-06
