@@ -344,7 +344,7 @@ export function ListHead({ label, icon: Icon, search, children }: { label: strin
           }}
           placeholder={search.placeholder || t('common.search')}
           aria-label={search.placeholder || t('common.search')}
-          className={cn('w-full rounded-lg border border-input bg-transparent pr-8 pl-8 text-sm outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/25 dark:bg-input/30', touch ? 'h-10 text-base' : 'h-8')}
+          className={cn('w-full rounded-lg border border-input bg-transparent pr-8 pl-8 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/25 dark:bg-input/30', touch ? 'h-10 text-base' : 'h-8')}
           data-testid="list-search-field"
         />
         {search.value && (

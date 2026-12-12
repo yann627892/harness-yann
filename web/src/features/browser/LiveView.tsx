@@ -487,6 +487,7 @@ export function LiveView({ profile, nav, session, who, start, onMinimize, classN
         }}
       >
         {frame && running && !front?.asleep ? (
+          // impeccable-disable-next-line broken-image: src is set imperatively (live frames)
           <img
             ref={(el) => {
               imgEl.current = el

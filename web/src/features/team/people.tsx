@@ -79,12 +79,12 @@ export function ChatAvatar({ team, chat, size = 'lg' }: { team: TeamState | unde
   )
 }
 
-/** Three dots that bounce: someone is writing. */
+/** Three dots that pulse: someone is writing. */
 export function TypingDots({ className }: { className?: string }) {
   return (
     <span className={cn('inline-flex items-center gap-[3px]', className)} aria-hidden>
       {[0, 1, 2].map((i) => (
-        <span key={i} className="size-[5px] animate-bounce rounded-full bg-current" style={{ animationDelay: `${i * 150}ms`, animationDuration: '1s' }} />
+        <span key={i} className="size-[5px] animate-pulse rounded-full bg-current" style={{ animationDelay: `${i * 150}ms`, animationDuration: '1s' }} />
       ))}
     </span>
   )
