@@ -9,7 +9,7 @@ Changed:
 - **Dependencies updated** (minor and patch versions only): web (@tanstack/react-query 5.108.4 -> 5.108.6, lucide-react 1.84.0 -> 1.88.0, vite 8.4.0 -> 8.4.1, @vitejs/plugin-react 6.3.0 -> 6.3.1, tailwind-merge 3.7.1 -> 3.7.3, the @radix-ui and @fontsource-variable packages) and server (fastapi 0.165.0 -> 0.165.2, httpx2 2.16.2 -> 2.18.0, huggingface-hub 2.5.0 -> 2.6.0, opentelemetry-api 1.45.2 -> 1.46.1, ctranslate2, filelock, idna). **Tools updated:** Scrapling 0.5.3, Remotion 4.0.548, uv 0.13.13, Claude Code 2.1.332; your server moves to them by itself after the update.
 
 Fixed:
-- **Jarvis suggests the next message.** The follow-up chip that the smallest model writes above the message box of an idle conversation now appears in Jarvis too, as in a session: one click sends it (Settings -> Engine -> Claude Code -> Suggestions turns it off).
+- **Every chat suggests the next message.** The follow-up chip that the smallest model writes above the message box of an idle conversation now appears in Jarvis and on the Agents page too (an agent's conversation and its runs), not only in sessions: one click sends it (Settings -> Engine -> Claude Code -> Suggestions turns it off).
 
 
 ## 2.1.1 - 2026-12-06
