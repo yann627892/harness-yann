@@ -7,6 +7,13 @@ shown in the product. Newest first, same version headings as `CHANGELOG.md`.
 
 ## Unreleased
 
+- Model pickers keep the gateway with the model (`pages/sessions/Column.tsx`, `features/agents/AgentPage.tsx`,
+  `pages/sessions/slashCommands.ts`): the failed-turn card's `ModelPicker` now gets `chosenProvider={session.provider}`
+  and forwards `onChange(m, p)` to `actions.model` (it dropped `p` before, so picking a gateway model patched only
+  `model` and the next turn ran Claude Code with a gateway id on Anthropic: "the selected model does not exist"); the
+  agent conversation's picker forwards `p` to `patchSession({model, provider})` and shows `chat.provider`; `/model`
+  passes the matched entry's `provider` (`''` for Default, undefined for an unknown typed id). The agent chat's
+  first-message picker (`/run`) still sends no provider: the agent config and `RunIn` have no provider field.
 - Follow-up suggestions (`pages/sessions/Column.tsx`): `useSessionSuggestions` is enabled for every conversation the
   owner can type in (sessions, a feature page's own conversation - Jarvis, `own` - and an agent's conversation or run,
   `agentRun` no longer gates it); only `running`, `queue`, `plan_ready` and an empty history keep the chip off. The mock

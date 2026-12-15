@@ -3,13 +3,15 @@ import * as React from 'react'
 import { useT } from '@/i18n'
 import { toast } from '@/components/ui'
 import { useClaudeStatus, useTopicSkills, type Skill } from '@/lib/queries'
-import { EFFORTS, type Effort } from '@/lib/types'
+import { EFFORTS, type ClaudeProvider, type Effort } from '@/lib/types'
 import type { SlashCommand } from './SlashMenu'
 import { modelLabel } from './util'
 
 type SlashActions = {
   model: string
-  onModel: (model: string) => void
+  /** The model picked; `provider` is its gateway when the model list knows it (the picker's rule: choosing a
+   *  model chooses its credential too), `''` for Default (back to the default provider), undefined: keep it. */
+  onModel: (model: string, provider?: '' | ClaudeProvider) => void
   effort: Effort | ''
   onEffort: (effort: Effort | '') => void
   plan?: boolean
@@ -52,8 +54,10 @@ export function useSlashCommands(path: string, a: SlashActions): SlashCommand[] 
         // "/model opus" works too: an alias, an id or the beginning of a label
         run: (arg) => {
           const q = arg.trim().toLowerCase()
-          const hit = !q ? '' : (models || []).find((m) => m.id === q || (m.label || '').toLowerCase().startsWith(q))?.id ?? q
-          live.current.onModel(hit === t('sessions.model.default').toLowerCase() ? '' : hit)
+          const entry = q ? (models || []).find((m) => m.id === q || (m.label || '').toLowerCase().startsWith(q)) : undefined
+          const hit = entry?.id ?? q
+          if (hit === t('sessions.model.default').toLowerCase()) live.current.onModel('', '')
+          else live.current.onModel(hit, hit ? entry?.provider : '')
         },
       },
       {

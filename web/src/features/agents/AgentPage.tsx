@@ -25,7 +25,7 @@ import {
   agentRoute, useAgent, useAgentSandbox, useAgentSeen, useAgentTemplates, useAgentThread, fetchAgentThreadBefore, useCrons, useFileContent, useNewAgentChat, usePatchAgent, useAgentRoleHistory, useRestoreAgentRole, useRunAgent, useStopSession, useWorkspace, useWriteFile,
   uploadAttachment, useCompactSession, usePatchSession, useSession,
 } from '@/lib/queries'
-import type { AgentDetail, AgentMessage, Approval, Cron, Effort, ToolKind } from '@/lib/types'
+import type { AgentDetail, AgentMessage, Approval, ClaudeProvider, Cron, Effort, ToolKind } from '@/lib/types'
 import { fmtDuration, fmtRelative } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useMediaQuery } from '@/stores/media'
@@ -960,7 +960,9 @@ function Composer({ agent: a, replyTo, onCancelReply, onSend, ref }: { agent: Ag
   // "" = the agent's model (the runner falls back to it), shown as "Default" with that model beside it
   const model = chat ? chat.model || '' : (picked ?? '')
   const effort = chat ? chat.effort || '' : pickedEffort
-  const onModel = (m: string) => (chat ? patchSession.mutate({ id: chat.id, model: m }) : setModel(m))
+  // the gateway of the model goes with it, as in the composer's picker: a gateway model keeps its credential
+  const onModel = (m: string, p?: '' | ClaudeProvider) =>
+    chat ? patchSession.mutate({ id: chat.id, model: m, ...(p !== undefined ? { provider: p } : {}) }) : setModel(m)
   const onEffort = (e: Effort | '') => (chat ? patchSession.mutate({ id: chat.id, effort: e }) : setEffort(e))
   const chatRunning = !!chat && (chat.state === 'running' || !!chat.queue)
   const commands = useSlashCommands(a.path, {
@@ -1115,7 +1117,7 @@ function Composer({ agent: a, replyTo, onCancelReply, onSend, ref }: { agent: Ag
       toolbar={
         showModel ? (
           <>
-            <ModelPicker chosen={model} defaultModel={setting || undefined} real={chat?.real_model} contextTokens={chat?.context_tokens} onChange={onModel} effort={effort} onEffort={onEffort} />
+            <ModelPicker chosen={model} chosenProvider={chat?.provider} defaultModel={setting || undefined} real={chat?.real_model} contextTokens={chat?.context_tokens} onChange={onModel} effort={effort} onEffort={onEffort} />
             <CompactGauge tokens={chat?.context_tokens} window={chat?.context_window} model={model || chat?.model} realModel={chat?.real_model} />
           </>
         ) : null
