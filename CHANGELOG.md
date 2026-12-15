@@ -10,6 +10,7 @@ Changed:
 
 Fixed:
 - **Every chat suggests the next message.** The follow-up chip that the smallest model writes above the message box of an idle conversation now appears in Jarvis and on the Agents page too (an agent's conversation and its runs), not only in sessions: one click sends it (Settings -> Engine -> Claude Code -> Suggestions turns it off).
+- **Choosing a model in the stopped-turn card keeps its gateway.** In the card of a turn stopped by the usage limit or an error (Resume), the model picker now switches the credential with the model, as the composer's does, and shows the selected one: a gateway model (OpenCode Go, OpenRouter...) no longer runs on the Anthropic side and fails as unknown. `/model` does the same in a session, a new session and an agent's conversation.
 
 
 ## 2.1.1 - 2026-12-06

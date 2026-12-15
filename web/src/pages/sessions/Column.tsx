@@ -715,6 +715,7 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
   cutDo.current = { send: onSend, model: actions.model }
   const endsOnCut = useLogSelect(sid, (st) => !!endingCut(st.items))
   const cutModel = session?.model
+  const cutProvider = session?.provider
   const cutReal = session?.real_model
   const cutTokens = session?.context_tokens
   const cutError = session?.state === 'error' ? session.error : null
@@ -725,10 +726,11 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
         ? { error: cutError }
         : {
             resume: (text) => void cutDo.current.send(text, []),
-            model: <ModelPicker chosen={cutModel || ''} real={cutReal} contextTokens={cutTokens} onChange={(m) => cutDo.current.model(m)} />,
+            // the gateway of the model travels with it, as in the composer (a gateway model keeps its credential)
+            model: <ModelPicker chosen={cutModel || ''} chosenProvider={cutProvider} real={cutReal} contextTokens={cutTokens} onChange={(m, p) => cutDo.current.model(m, p)} />,
             error: cutError,
           },
-    [cutOff, cutModel, cutReal, cutTokens, cutError],
+    [cutOff, cutModel, cutProvider, cutReal, cutTokens, cutError],
   )
 
   // The composer's "/" menu: the commands of this session, then the skills of its topic.
@@ -1338,7 +1340,7 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
   const copy = useNewCopy(col.path, hasTask(`new:${col.path}`))
   const eng = useActiveEngine()
   const planOk = !eng.caps || eng.caps.plan_mode
-  const newCommands = useSlashCommands(col.path, { model, onModel: setModel, effort, onEffort: setEffort, plan: planMode, onPlan: planOk ? () => setPlanMode((p) => !p) : undefined, planOff: planOk ? undefined : t('engoff.notWith', { engine: eng.caps?.label || eng.id }), copy: copy.want, onCopy: copy.available ? () => copy.toggle(!copy.want) : undefined })
+  const newCommands = useSlashCommands(col.path, { model, onModel: (m, p) => { setModel(m); if (p !== undefined) setProvider(p) }, effort, onEffort: setEffort, plan: planMode, onPlan: planOk ? () => setPlanMode((p) => !p) : undefined, planOff: planOk ? undefined : t('engoff.notWith', { engine: eng.caps?.label || eng.id }), copy: copy.want, onCopy: copy.available ? () => copy.toggle(!copy.want) : undefined })
   const composer = React.useRef<ComposerHandle>(null)
   const drop = useFileDrop(col.key, null, composer)
   const mask = useMask()
