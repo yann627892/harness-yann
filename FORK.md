@@ -3,18 +3,19 @@
 **Harness Yann** (`yann627892/harness-yann`) is an unofficial fork of Harness Maxxing
 (`makushingu/harness-maxxing`) plus five features kept on top of upstream. It follows upstream `stable` closely:
 every update is a merge, not a rebase, so `maxxing update` on the server gets upstream's versions **and** these
-features. `NOTICE.md` states the filiation and what the Fair Source license allows; the repository, its releases
+features. `NOTICE.md` states the filiation and the license: GNU AGPL-3.0-only with upstream's additional terms (attribution,
+modified versions marked as such, names and trademarks kept for describing the origin). The repository, its releases
 and any listing must not use the names "Harness Maxxing" or "Maxxing" beyond saying the work is based on them.
 
 Branches: `stable` and `gateway-providers` are the same commit (the server updates from `stable`). Never push to
-`origin` (403): push to `fork`.
+`origin` (403): push to `fork`. Upstream 2.2.0+ is AGPL-3.0-only; `NOTICE.md` and `LICENSE` follow upstream.
 
 ## What the fork adds
 
 | Feature | Entry points | Code |
 |---|---|---|
 | Several LLM gateways at once (OpenCode Zen, OpenCode Go, OpenRouter, custom) beside a token or an API key; each session picks its credential with its model | Settings -> Engine -> Claude Code; model picker tags; `provider` on sessions; `POST /api/claude/auth` | `server/maxxing/gateway.py`, `api/claude.py`, `claude_auth.py`, `sessions/spawn.py` (`auth_env`, `_drop_env_gateway`), `engines/claude_code.py` (`claude_env`, `credentials_env`, `_env`), `sessions/runner.py`, `sessions/service.py` (`_check_provider`, `public`), `web/src/features/claude/ClaudeConnect.tsx`, `web/src/pages/sessions/Widgets.tsx` |
-| Follow-up suggestions above the composer (small model, one call per idle turn, cache + per-session lock) | `GET /api/sessions/{id}/suggestions`; Settings -> Claude -> Follow-up suggestions (`config.suggestions`, default `true`) | `server/maxxing/sessions/suggest.py`, `api/sessions.py`, `web/src/pages/sessions/Composer.tsx`, `Column.tsx` |
+| Follow-up suggestions above the composer in every conversation (sessions, Jarvis, agent conversations and runs; small model, one call per idle turn, cache + per-session lock) | `GET /api/sessions/{id}/suggestions`; Settings -> Engine -> Claude Code -> Follow-up suggestions (`config.suggestions`, default `true`) | `server/maxxing/sessions/suggest.py`, `api/sessions.py`, `web/src/pages/sessions/Composer.tsx`, `Column.tsx` |
 | Run a command on a server from the Infra page | `POST /api/infra/exec`; **Run a command** | `server/maxxing/api/infra.py`, `web/src/features/infra/RunCommand.tsx`, `InfraPage.tsx` |
 | OVHcloud as an Infra source: domains with expiry/auto-renew and DNS zone records | Settings -> Keys -> OVHcloud (`OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY`, optional `OVH_ENDPOINT`); Infra page | `server/maxxing/infra/platforms.py` (`ovh`), `web/src/features/infra/{shared,places}.tsx` |
 | Docker image update indicator (read-only, never pulls or restarts) | Infra -> a server's details: images to update, or up to date | `server/maxxing/infra/{probe,images,build}.py`, `web/src/features/infra/{InfraPage,shared}.tsx` |
@@ -29,6 +30,11 @@ connection — that migration must keep working.
 - **`provider` travels with the session**: accepted by create/patch, returned by `public()`, carried into the
   turn's `env` as `MAXXING_PROVIDER` and read by `engines/claude_code.py` (`claude_env`, `_env`). `"gateway"` (no
   id) is the historical alias for the default gateway; a gateway turn reads the model id as the gateway's own.
+- **A gateway turn runs on Claude Code only**: `runner.py` reads `engines.of_session(meta, cfg)` (upstream's
+  per-session engine) first; when that engine is not Claude Code the session's gateway provider is ignored (`None`)
+  and the engine resolves its own model. When it is Claude Code and the provider is a gateway, the turn stays on
+  Claude Code and skips `fallback.pick`. The picker only sends `provider` to a session for `anthropic` / `gateway*`
+  sides, never another engine's own provider (openai, openrouter...).
 - **Gateway turns get `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` + the `ANTHROPIC_DEFAULT_*_MODEL` pins;
   Anthropic turns must never see them** (`spawn._drop_env_gateway`). `ANTHROPIC_BASE_URL` and
   `ANTHROPIC_AUTH_TOKEN` are reserved names in `spawn`'s env allow-list.

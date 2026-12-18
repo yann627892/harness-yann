@@ -48,7 +48,7 @@ const routes: RouteObject[] = [
           { path: 'jarvis', lazy: page(() => import('./pages/jarvis'), ['jarvis', 'files']) },
           // `files` stays on demand (first-load dictionary budget): `engoff`/`pcolor` are the pickers' labels
           { path: 'sessions/*', lazy: page(() => import('./pages/sessions'), ['engoff', 'pcolor']) },
-          { path: 'files/*', lazy: page(() => import('./pages/files'), ['files', 'media', 'ctext']) },
+          { path: 'files/*', lazy: page(() => import('./pages/files'), ['files', 'media', 'ctext', 'docs']) },
           { path: 'tasks/*', lazy: page(() => import('./pages/tasks'), ['tasks']) },
           // Crons moved into Settings (links in old notifications, Telegram reports and bookmarks keep working)
           { path: 'crons/*', Component: CronsMoved },
@@ -61,6 +61,7 @@ const routes: RouteObject[] = [
           { path: 'infra', lazy: page(() => import('./features/infra/InfraPage'), ['infra']) },
           { path: 'mail/server', lazy: page(() => import('./features/mail/server/MailServerPage'), ['mail']) },
           { path: 'mail', lazy: page(() => import('./features/mail/MailPage'), ['mail']) },
+          { path: 'accounts', lazy: page(() => import('./features/accounts/AccountsPage'), ['accounts']) },
           { path: 'local-models', lazy: page(() => import('./features/localModels/LocalModelsPage'), ['local']) },
           { path: 'browser', element: <BrowserMoved /> },
           // Settings & docs

@@ -4,7 +4,8 @@ the nearer one wins on a name), given as a short catalogue in the engine's instr
 when a task matches, as Claude Code does (only the names and descriptions are sent up front). Stdlib only."""
 from __future__ import annotations
 
-import re
+import os
+import stat
 from pathlib import Path
 
 MAX_SKILLS = 120
@@ -14,13 +15,18 @@ INTRO = ("## Skills\nSkills are written procedures for specific tasks. When a ta
 
 
 def _front(text: str) -> dict:
-    m = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
-    out: dict = {}
-    for line in (m.group(1) if m else "").splitlines():
-        k, _, v = line.partition(":")
-        if v and k.strip() in ("name", "description"):
-            out[k.strip()] = v.strip().strip("\"'")
-    return out
+    """The front matter as Settings -> Skills reads it (folded values, top-level keys only)."""
+    from maxxing.skills import _front as front
+    return front(text)
+
+
+def _head(f: Path, n: int = 4000) -> str:
+    """The first n bytes of a regular file (never a pipe or a device that would block or never end)."""
+    fd = os.open(f, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"{f}: not a regular file")
+        return fh.read(n).decode("utf-8", errors="replace")
 
 
 def folders(cwd: str) -> list[Path]:
@@ -48,8 +54,11 @@ def found(cwd: str) -> dict[str, dict]:
         for s in entries:
             f = s / "SKILL.md"
             try:
-                fm = _front(f.read_text(errors="replace")[:4000])
+                fm = _front(_head(f))
             except OSError:
+                continue
+            if fm.get("disable-model-invocation", "").lower() == "true":
+                out.pop(fm.get("name") or s.name, None)    # only started by /name: never offered to an engine
                 continue
             name = fm.get("name") or s.name
             out[name] = {"description": (fm.get("description") or "")[:MAX_DESC], "path": str(f)}

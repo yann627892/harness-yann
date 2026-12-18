@@ -312,24 +312,18 @@ async def settings(body: SettingsIn):
                                              "message": "claude_provider: anthropic or gateway:<id>"})
         gateway.set_default_provider(p)                     # also moves default_model with it
         service.forget_models_cache()                       # the picker's "default" line follows
-    if body.auto_compact_tokens is not None:
-        changes["auto_compact_tokens"] = body.auto_compact_tokens
-    if body.idle_compact_tokens is not None:
-        changes["idle_compact_tokens"] = body.idle_compact_tokens
-    if body.idle_compact_after_s is not None:
-        changes["idle_compact_after_s"] = body.idle_compact_after_s
-    if body.smart_resume_tokens is not None:
-        changes["smart_resume_tokens"] = body.smart_resume_tokens
-    if body.protect_secrets is not None:
-        changes["protect_secrets"] = body.protect_secrets
-    if body.short_titles is not None:
-        changes["short_titles"] = body.short_titles
-    if body.short_titles_model is not None:
-        changes["short_titles_model"] = body.short_titles_model
-    if body.suggestions is not None:
-        changes["suggestions"] = body.suggestions
-    if body.claude_auto_update is not None:
-        changes["claude_auto_update"] = body.claude_auto_update
-    if changes:
+    for key in ("auto_compact_tokens", "idle_compact_tokens", "idle_compact_after_s", "smart_resume_tokens",
+                "protect_secrets", "short_titles", "short_titles_model", "suggestions", "claude_auto_update"):
+        if getattr(body, key) is not None:
+            changes[key] = getattr(body, key)
+    if "permission_mode" in changes:
+        # a mode is chosen (full access too, the default, which _chosen never writes): the install's sandbox
+        # fallback warning is answered - a key taken out of the config is not written back
+        with config._lock:                # noqa: SLF001 - one writer at a time, as update_config
+            cfg = config.load_config()
+            cfg.pop("sandbox_fallback", None)
+            cfg.update(changes)
+            config.save_config(cfg)
+    elif changes:
         config.update_config(**changes)
     return {"ok": True}

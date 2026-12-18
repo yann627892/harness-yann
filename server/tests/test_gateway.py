@@ -409,3 +409,25 @@ def test_role_pins_fall_back_to_the_default_model(client, mx):
     cfg["gateways"]["custom"]["models"] = {"opus": "", "sonnet": "", "haiku": "", "test": "gw-haiku-test"}
     config.save_config(cfg)
     assert gateway.test_model() == "gw-haiku-test"                   # the test id stays editable
+
+
+def test_another_engine_ignores_the_gateway_provider(client, topic, mx, monkeypatch):
+    """A gateway is a Claude Code credential side: a session whose own engine is not Claude Code runs on
+    that engine with its own provider, not on the gateway (upstream's per-session engine)."""
+    from pathlib import Path
+    from maxxing import vault
+
+    fake = Path(__file__).parent / "fake_opencode.py"
+    monkeypatch.setenv("MAXXING_OPENCODE_BIN", str(fake))
+    monkeypatch.setenv("FAKE_OPENCODE_DIR", str(mx["tmp"] / "fake-oc"))
+    (mx["tmp"] / "fake-oc").mkdir(exist_ok=True)
+    vault.put("MY_OPENROUTER", "sk-or-test")
+    config.update_config(providers={"openrouter": {"key": "MY_OPENROUTER"}})
+    client.post("/api/claude/auth", json={"kind": "gateway", "value": ZEN_KEY, "provider": "zen_go"})
+    s = client.post("/api/sessions", json={"path": topic, "message": "oc NOTOOL", "engine": "opencode",
+                                           "provider": "gateway:zen_go"}).json()
+    wait_idle(client, s["id"])
+    oc_calls = [json.loads(x) for x in (mx["tmp"] / "fake-oc" / "calls.jsonl").read_text().splitlines()]
+    assert oc_calls                                         # OpenCode ran
+    assert not [c for c in _calls(mx) if "oc NOTOOL" in c["prompt"]]   # Claude Code got no turn
+    assert client.get(f"/api/sessions/{s['id']}").json()["engine"] == "opencode"

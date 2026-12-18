@@ -35,7 +35,10 @@ export function useSessions(path?: string | null, archived = false, enabled = tr
 export function useSession(id: string | null | undefined) {
   return useQuery({ ...sessionQuery(id || ''), enabled: !!id })
 }
-
+/** The engine that answered a session last (Session.engine), without drawing again when its other fields move. */
+export function useAnsweredBy(id: string | null | undefined): string {
+  return useQuery({ ...sessionQuery(id || ''), enabled: !!id, select: (s: Session) => s.engine || '' }).data || ''
+}
 
 /** Follow-up chips above the composer of an idle session: the server makes them once per turn (cached). */
 export function useSessionSuggestions(id: string | null | undefined, turns: number, enabled: boolean) {
@@ -83,6 +86,9 @@ const invSessions = unlessBus([qk.sessions.all])
 /** Puts a Session the server just returned in its place: its own cache, and the lists it belongs to (added to them,
  *  moved out of them when archived or moved to another topic, updated otherwise). */
 export function placeSession(qc: QueryClient, s: Session) {
+  // a later state already came (the session's stream, the bus) while the request was on its way: it stays
+  const cur = qc.getQueryData<Session>(qk.sessions.one(s.id))
+  if (cur && cur.updated > s.updated) return
   qc.setQueryData(qk.sessions.one(s.id), s)
   for (const [key, list] of qc.getQueriesData<Session[]>({ queryKey: ['sessions', 'list'] })) {
     if (!list) continue
@@ -113,6 +119,7 @@ export function usePatchSession() {
     optimistic: ({ id, ...b }) => {
       const change: Partial<Session> = {}
       for (const k of INSTANT_FIELDS) if (b[k] !== undefined) Object.assign(change, { [k]: b[k] })
+      if (b.engine !== undefined) change.engine_choice = b.engine   // the picker lists that engine's models at once
       if (!Object.keys(change).length) return []
       return [
         { key: qk.sessions.one(id), update: (s: Session) => ({ ...s, ...change }) },
