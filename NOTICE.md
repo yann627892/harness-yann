@@ -1,28 +1,58 @@
 # Notice
 
-**Harness Yann** is an unofficial fork of [Harness Maxxing](https://github.com/makushingu/harness-maxxing),
-based on upstream `2.0.0-alpha.156` (commit `b3a157c8d`). It is **not** Harness Maxxing, is not maintained by
-the Harness Maxxing authors, and its name is not a claim on theirs. The application itself keeps the name
-Harness Maxxing, as the software it is.
+Harness Maxxing
+Copyright (C) 2026 Harness Maxxing - FEU and RomainPlus.
 
-`LICENSE` is the Harness Maxxing Fair Source License 1.0, **unchanged**, copyright notice included, as its
-section 4 requires. This fork is modified, and the changes are listed below. Under that license the fork may be
-used, copied, modified and redistributed free of charge; it may not be sold, rented or licensed, included in a
-paid product or a paid service, or offered as a hosted or managed service for a fee, and the names
-"Harness Maxxing", "Maxxing" and their logos may not be used for the fork beyond stating truthfully that it is
-based on Harness Maxxing.
+SPDX-License-Identifier: AGPL-3.0-only
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General
+Public License as published by the Free Software Foundation, **version 3 only** (see [LICENSE](LICENSE)).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+## Additional terms (section 7 of the GNU AGPL v3)
+
+The following additional terms, permitted by section 7 of the GNU Affero General Public License version 3, apply to
+Harness Maxxing and to every work based on it:
+
+1. **Attribution (section 7 b).** Every copy and every modified version must keep this notice, the copyright notice
+   above and the "Harness Maxxing" author attribution shown in the About section of the interface (Settings ->
+   About), in a reasonable form.
+2. **Modified versions (section 7 c).** A modified version must be clearly marked as modified and must not be
+   presented as the original Harness Maxxing nor as an official release.
+3. **Names and trademarks (section 7 e).** This license grants no right to use the names, trademarks, service marks
+   or logos "Harness Maxxing" and "Makushingu", or anything confusingly similar, except as needed to describe
+   truthfully the origin of the work. See [TRADEMARKS.md](TRADEMARKS.md).
+
+## Contributions
+
+Contributions are accepted under the [Contributor License Agreement](CLA.md).
+
+## Third-party components
+
+Third-party code and fonts shipped or installed with Harness Maxxing keep their own licenses: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Harness Yann (modified version)
+
+**Harness Yann** is an unofficial, modified version of Harness Maxxing, based on upstream `2.3.0`
+(commit `95751bf03`), maintained at `yann627892/harness-yann`. It is **not** Harness Maxxing, is not maintained
+by the Harness Maxxing authors, and its name is not a claim on theirs. The modifications are listed below; the
+application keeps the upstream attribution in About and the Harness Maxxing name for the software it is.
 
 ## Changes
 
-Three features are kept on top of upstream, merged with every upstream release (see `FORK.md` for the files,
+Five features are kept on top of upstream, merged with every upstream release (see `FORK.md` for the files,
 the invariants and the merge checklist).
 
 **Several LLM gateways at once.** An Anthropic-compatible endpoint can be connected beside a subscription token
 or an API key instead of replacing it: OpenCode Zen, OpenCode Go, OpenRouter, or a custom gateway, one of each.
 Each session picks its credential with its model, the picker lists every side's models tagged with the gateway's
-name, Settings -> Claude tests and removes each connection on its own, and the default provider (new sessions,
-session titles, Team summaries) is one of them. An install that already had the single gateway is migrated on
-first start.
+name, Settings -> Engine -> Claude Code tests and removes each connection on its own, and the default provider
+(new sessions, session titles, Team summaries) is one of them. An install that already had the single gateway is
+migrated on first start.
 
 - `server/maxxing/gateway.py` (new): presets, base-URL validation, connection state (`config.json` `gateways`,
   `secrets.json` `gateway_key_<id>`), the turn environment (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
@@ -33,18 +63,25 @@ first start.
 - `server/maxxing/sessions/{spawn,runner,service}.py`: the `provider` of a session travels from create/patch to
   `public()` and to the `claude` process environment; an Anthropic turn never inherits a gateway set in the
   service environment.
-- `web/src/…`: the **Gateway** tab of Settings -> Claude, the gateway tags in the model picker, types and
-  translations (English, French).
+- `web/src/…`: the **Gateway** tab of Settings -> Engine -> Claude Code, the gateway tags in the model picker,
+  types and translations.
 
-**Follow-up suggestions above the message box.** `GET /api/sessions/{id}/suggestions` returns two or three short
-messages written by the smallest model from the end of the conversation, cached per `(session, turns, log size)`
-and locked per session; the UI shows them above the composer and one click sends the message. They can be turned
-off in Settings -> Claude (`config.json` `suggestions`, default `true`).
+**Follow-up suggestions above the message box.** `GET /api/sessions/{id}/suggestions` returns a short message
+written by the smallest model from the end of the conversation, cached per `(session, turns, log size)`
+and locked per session; the UI shows it above the composer in every conversation the owner can type in
+(sessions, Jarvis, an agent's conversation and runs) and one click sends it. It can be turned off in
+Settings -> Engine -> Claude Code (`config.json` `suggestions`, default `true`).
 
 - `server/maxxing/sessions/suggest.py` (new), `server/maxxing/api/sessions.py`, `web/src/pages/sessions/…`.
 
 **Run a command on a server from the Infra page.** `POST /api/infra/exec` runs a command on a listed server and
 returns its exit code, output and duration; `web/src/features/infra/RunCommand.tsx` is the dialog.
+
+**OVHcloud domains in Infra.** Expiry, auto-renew and DNS zone records of the OVHcloud domains of an OVHcloud
+account (Settings -> Keys -> OVHcloud); `server/maxxing/infra/platforms.py`, `web/src/features/infra/…`.
+
+**Docker image updates in Infra (read-only).** Per server, the images whose registry has a newer tag than the
+running container, or up to date; `server/maxxing/infra/{probe,images,build}.py`, `web/src/features/infra/…`.
 
 Documentation, tests and the built UI (`web/dist`, committed as upstream does) are updated with them:
 `docs/dev/API.md`, `docs/dev/INTERNALS.md`, `docs/user/04-sessions.md`, `docs/user/11-settings-and-keys.md`,

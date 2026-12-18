@@ -5,15 +5,14 @@ import { ENGINE_UI } from '@/engines'
 import { store as lsStore } from '@/lib/utils'
 import { useNavigate, useSearchParams } from 'react-router'
 import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Clock, FolderOpen, ListChecks, MessagesSquare, Send, ToggleRight, type LucideIcon } from 'lucide-react'
-import { useActiveEngine, useClaudeStatus, useCompleteOnboarding, useMessaging, useOnboarding, useProfile, useRegister, useSaveLicense, useSaveProfile, useSaveRegister, useSaveSettings, useSettings, qk } from '@/lib/queries'
+import { useActiveEngine, useClaudeStatus, useCompleteOnboarding, useMessaging, useOnboarding, useProfile, useRegister, useSaveProfile, useSaveRegister, useSaveSettings, useSettings, qk } from '@/lib/queries'
 import { useQueryClient } from '@tanstack/react-query'
 import { browserTimezone } from '@/lib/timezones'
 import { useUI } from '@/stores/ui'
 import { cn } from '@/lib/utils'
 import { useT, type TKey } from '@/i18n'
 import type { Language, OnboardingState } from '@/lib/types'
-import { Badge, Button, Checkbox, Input, Label, Sensitive, Skeleton, Switch, toast } from '@/components/ui'
-import { errorMessage } from '@/lib/api'
+import { Badge, Button, Input, Label, Sensitive, Skeleton, Switch, toast } from '@/components/ui'
 import { useBootReady } from '@/lib/bootLoader'
 import { LogoMark } from '@/components/shell/Logo'
 import { useDocumentTitle } from '@/components/shell/Page'
@@ -32,7 +31,6 @@ import { PackChooser } from '@/features/packs/PackPicker'
 import { FeaturePages } from '@/features/settings/FeaturePages'
 import { usePermission } from '@/pages/settings/sections/Notifications'
 import { RegisterFields, validEmail, type RegisterValues } from '@/features/profile/Register'
-import { LicenseKeyField, WhoNeedsAKey, validKey } from '@/features/license/LicenseKey'
 
 type StepId = 'language' | 'profile' | 'claude' | 'import' | 'workspace' | 'features' | 'telegram' | 'backup' | 'done'
 const STEPS: { id: StepId; label: TKey; optional?: boolean }[] = [
@@ -47,6 +45,8 @@ const STEPS: { id: StepId; label: TKey; optional?: boolean }[] = [
   { id: 'done', label: 'onb.step.done' },
 ]
 const LS_KEY = 'mx-onboarding-step'
+/** Set once the language step saved a time zone: a UTC chosen there is a choice, not the default to guess over. */
+const LS_TZ = 'mx-onboarding-tz'
 
 function stepDone(id: StepId, o: OnboardingState | undefined): boolean {
   if (!o) return false
@@ -66,13 +66,15 @@ export default function OnboardingPage() {
   const current: StepId = STEPS.some((s) => s.id === fromUrl) ? fromUrl! : STEPS.some((s) => s.id === stored) ? stored! : 'language'
   const idx = STEPS.findIndex((s) => s.id === current)
   const top = React.useRef<HTMLDivElement>(null)
+  // The page scrolls inside this box, not the document: on a touch screen html and body never scroll (globals.css)
+  const scroller = React.useRef<HTMLDivElement>(null)
 
   const go = React.useCallback(
     (id: StepId) => {
       lsStore.set(LS_KEY, id)
       setParams({ step: id })
       top.current?.focus({ preventScroll: true })
-      window.scrollTo({ top: 0 })
+      scroller.current?.scrollTo({ top: 0 })
     },
     [setParams],
   )
@@ -80,7 +82,7 @@ export default function OnboardingPage() {
   const back = () => go(STEPS[Math.max(idx - 1, 0)].id)
 
   return (
-    <div className="min-h-dvh bg-background pt-[var(--safe-top)] pb-[var(--safe-bottom)]">
+    <div ref={scroller} className="h-dvh overflow-y-auto overscroll-contain bg-background pt-[var(--safe-top)] pb-[var(--safe-bottom)]">
       <div aria-hidden className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-[radial-gradient(50rem_20rem_at_30%_-20%,color-mix(in_oklch,var(--primary)_12%,transparent),transparent_70%)]" />
       <div className="relative mx-auto grid max-w-5xl gap-8 px-4 py-6 md:grid-cols-[220px_1fr] md:gap-12 md:px-8 md:py-12">
         {/* Stepper */}
@@ -171,18 +173,18 @@ function StepHeader({ step, title, description }: { step: StepId; title: string;
   )
 }
 
-function StepFooter({ onBack, onNext, nextLabel, nextDisabled, loading, onSkip, skipLabel }: { onBack?: () => void; onNext?: () => void; nextLabel?: string; nextDisabled?: boolean; loading?: boolean; onSkip?: () => void; skipLabel?: string }) {
+function StepFooter({ onBack, onNext, nextLabel, nextDisabled, loading, onSkip, skipLabel, busy }: { onBack?: () => void; onNext?: () => void; nextLabel?: string; nextDisabled?: boolean; loading?: boolean; onSkip?: () => void; skipLabel?: string; busy?: boolean }) {
   const t = useT()
   return (
     <div className="mt-10 flex flex-col-reverse gap-3 border-t pt-6 sm:flex-row sm:items-center">
       {onBack && (
-        <Button variant="ghost" onClick={onBack}>
+        <Button variant="ghost" onClick={onBack} disabled={busy}>
           <ArrowLeft /> {t('common.back')}
         </Button>
       )}
       <div className="flex-1" />
       {onSkip && (
-        <Button variant="outline" onClick={onSkip}>
+        <Button variant="outline" onClick={onSkip} disabled={busy}>
           {skipLabel || t('onb.skip')}
         </Button>
       )}
@@ -195,20 +197,40 @@ function StepFooter({ onBack, onNext, nextLabel, nextDisabled, loading, onSkip, 
   )
 }
 
+/** A step whose data could not be read (the server did not answer): say it, and try again. */
+function StepLoadError({ onRetry }: { onRetry: () => void }) {
+  const t = useT()
+  return (
+    <Callout
+      tone="error"
+      title={t('onb.loadFailed')}
+      action={
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          {t('common.retry')}
+        </Button>
+      }
+    >
+      {t('onb.loadFailedDesc')}
+    </Callout>
+  )
+}
+
 function LanguageStep({ onNext }: { onNext: () => void }) {
   const t = useT()
-  const { data: settings } = useSettings()
+  const { data: settings, isError, refetch } = useSettings()
   const save = useSaveSettings()
   const language = useUI((s) => s.language)
   const setLanguage = useUI((s) => s.setLanguage)
   const [tz, setTz] = React.useState<string | null>(null)
   React.useEffect(() => {
-    if (settings && tz === null) setTz(!settings.timezone || settings.timezone === 'UTC' ? browserTimezone() : settings.timezone)
+    if (settings && tz === null) setTz(!settings.timezone || (settings.timezone === 'UTC' && !lsStore.get(LS_TZ)) ? browserTimezone() : settings.timezone)
   }, [settings, tz])
   return (
     <>
       <StepHeader step="language" title={t('onb.language.title')} description={t('onb.language.desc')} />
-      {tz === null ? (
+      {tz === null && isError ? (
+        <StepLoadError onRetry={() => void refetch()} />
+      ) : tz === null ? (
         <div className="grid gap-5">
           <Skeleton className="h-16 w-64" />
           <Skeleton className="h-16" />
@@ -221,7 +243,17 @@ function LanguageStep({ onNext }: { onNext: () => void }) {
       <StepFooter
         loading={save.isPending}
         nextDisabled={tz === null}
-        onNext={() => save.mutate({ language, timezone: tz || 'UTC' }, { onSuccess: onNext })}
+        onNext={() =>
+          save.mutate(
+            { language, timezone: tz || 'UTC' },
+            {
+              onSuccess: () => {
+                lsStore.set(LS_TZ, '1')
+                onNext()
+              },
+            },
+          )
+        }
       />
     </>
   )
@@ -229,16 +261,14 @@ function LanguageStep({ onNext }: { onNext: () => void }) {
 
 function ProfileStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
   const t = useT()
-  const { data: profile } = useProfile()
-  const { data: reg } = useRegister()
+  const profileQ = useProfile()
+  const regQ = useRegister()
+  const profile = profileQ.data
+  const reg = regQ.data
   const saveProfile = useSaveProfile()
   const saveRegister = useSaveRegister()
   const [name, setName] = React.useState<string | null>(null)
   const [v, setV] = React.useState<RegisterValues | null>(null)
-  const saveLicense = useSaveLicense()
-  const [keyOpen, setKeyOpen] = React.useState(false)
-  const [key, setKey] = React.useState('')
-  const [keyError, setKeyError] = React.useState('')
   React.useEffect(() => {
     if (profile && name === null) setName(profile.name)
   }, [profile, name])
@@ -247,24 +277,36 @@ function ProfileStep({ onNext, onBack }: { onNext: () => void; onBack: () => voi
     if (reg && v === null) setV({ email: reg.email, news: reg.news, count: reg.count })
   }, [reg, v])
   const ready = profile && reg && name !== null && v !== null
+  const failed = !ready && (profileQ.isError || regQ.isError)
+  // Back (or the stepper) while the saves run: this step is gone, the page stays where the user went
+  const alive = React.useRef(true)
+  React.useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
   const go = async () => {
     if (!ready) return
-    if (name.trim() !== profile.name) await saveProfile.mutateAsync({ ...profile, name: name.trim().slice(0, 32) })
-    await saveRegister.mutateAsync({ email: v.email.trim(), news: v.news, asked: true })
-    if (key.trim()) {
-      try {
-        await saveLicense.mutateAsync(key.trim())
-      } catch (e) {
-        setKeyError(errorMessage(e))
-        return
-      }
+    try {
+      if (name.trim() !== profile.name) await saveProfile.mutateAsync({ ...profile, name: name.trim().slice(0, 32) })
+      await saveRegister.mutateAsync({ email: v.email.trim(), news: v.news, asked: true })
+    } catch {
+      return // the error is shown by the save itself
     }
-    onNext()
+    if (alive.current) onNext()
   }
   return (
     <>
       <StepHeader step="profile" title={t('onb.profile.title')} description={t('onb.profile.desc')} />
-      {!ready ? (
+      {failed ? (
+        <StepLoadError
+          onRetry={() => {
+            if (profileQ.isError) void profileQ.refetch()
+            if (regQ.isError) void regQ.refetch()
+          }}
+        />
+      ) : !ready ? (
         <div className="grid gap-5">
           <Skeleton className="h-16 w-64" />
           <Skeleton className="h-28" />
@@ -278,24 +320,9 @@ function ProfileStep({ onNext, onBack }: { onNext: () => void; onBack: () => voi
           </div>
           <RegisterFields v={v} onChange={setV} counter={false} />
           <p className="text-xs text-muted-foreground">{t(reg.count && !reg.count_blocked ? 'onb.profile.counterOn' : 'register.privacy')}</p>
-          <div className="grid gap-3 border-t pt-4">
-            <label className="flex items-start gap-2.5 text-sm">
-              <Checkbox className="mt-0.5" checked={keyOpen} onCheckedChange={(c) => (setKeyOpen(c === true), c !== true && (setKey(''), setKeyError('')))} />
-              <span>
-                {t('license.onbToggle')}
-                <span className="block text-xs text-muted-foreground">{t('license.onbToggleDesc')}</span>
-              </span>
-            </label>
-            {keyOpen && (
-              <div className="grid gap-3 pl-6">
-                <WhoNeedsAKey />
-                <LicenseKeyField value={key} onChange={(k) => (setKey(k), setKeyError(''))} error={keyError} />
-              </div>
-            )}
-          </div>
         </div>
       )}
-      <StepFooter onBack={onBack} onNext={go} loading={saveProfile.isPending || saveRegister.isPending || saveLicense.isPending} nextDisabled={!ready || !validEmail(v.email) || (!!key.trim() && !validKey(key))} />
+      <StepFooter onBack={onBack} onNext={go} onSkip={failed ? onNext : undefined} loading={saveProfile.isPending || saveRegister.isPending} nextDisabled={!ready || !validEmail(v.email)} />
     </>
   )
 }
@@ -368,7 +395,7 @@ function WorkspaceStep({ onNext, onBack }: { onNext: () => void; onBack: () => v
       <div className="grid gap-6">
         <PackChooser
           onDone={onNext}
-          footer={(next, busy) => (
+          footer={(next, busy, waiting) => (
             <>
               <div className="grid gap-3">
                 {created ? (
@@ -387,7 +414,7 @@ function WorkspaceStep({ onNext, onBack }: { onNext: () => void; onBack: () => v
                   </button>
                 )}
               </div>
-              <StepFooter onBack={onBack} onNext={next} loading={busy} />
+              <StepFooter onBack={onBack} onNext={next} loading={busy} busy={busy} nextDisabled={waiting} />
             </>
           )}
         />
@@ -399,11 +426,12 @@ function WorkspaceStep({ onNext, onBack }: { onNext: () => void; onBack: () => v
 function ImportStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
   const t = useT()
   const [done, setDone] = React.useState(false)
+  const [busy, setBusy] = React.useState(false)
   return (
     <>
       <StepHeader step="import" title={t('onb.import.title')} description={t('onb.import.desc')} />
-      <ImportWizard compact autoFinish onDone={() => setDone(true)} />
-      <StepFooter onBack={onBack} onNext={done ? onNext : undefined} onSkip={done ? undefined : onNext} skipLabel={done ? undefined : t('onb.import.skip')} />
+      <ImportWizard compact autoFinish onApplied={() => setDone(true)} onBusy={setBusy} onDone={onNext} />
+      <StepFooter busy={busy} onBack={onBack} onNext={done ? onNext : undefined} onSkip={done ? undefined : onNext} skipLabel={done ? undefined : t('onb.import.skip')} />
     </>
   )
 }
@@ -520,9 +548,14 @@ function DoneStep({ onBack, onboarding }: { onBack: () => void; onboarding: Onbo
     ui.setNotify({ notifyDone: on })
     if (on && perm !== 'granted' && (await ask()) === 'denied') toast.error(t('notify.blocked'), t('notify.blockedDesc'))
   }
-  const rows: { label: TKey; ok: boolean; optional?: boolean }[] = [
+  // another engine than Claude: its own connection, not Claude's
+  const { id: engine, caps } = useActiveEngine()
+  const ownEngine = !ENGINE_UI[engine]?.ownOnboarding
+  const rows: { label: TKey; text?: string; ok: boolean; optional?: boolean }[] = [
     { label: 'onb.summary.password', ok: !!onboarding?.steps.password },
-    { label: 'onb.summary.claude', ok: !!onboarding?.steps.claude },
+    ownEngine
+      ? { label: 'onb.summary.engine', text: t('onb.summary.engine', { engine: caps?.label || engine }), ok: !!caps?.ready }
+      : { label: 'onb.summary.claude', ok: !!onboarding?.steps.claude },
     { label: 'onb.summary.workspace', ok: !!onboarding?.steps.workspace },
     { label: 'onb.summary.telegram', ok: !!onboarding?.steps.telegram, optional: true },
     { label: 'onb.summary.backup', ok: !!onboarding?.steps.backup, optional: true },
@@ -537,7 +570,7 @@ function DoneStep({ onBack, onboarding }: { onBack: () => void; onboarding: Onbo
               <span className={cn('flex size-5 items-center justify-center rounded-full', r.ok ? 'bg-success/15 text-success' : 'bg-muted text-muted-foreground')}>
                 {r.ok ? <Check className="size-3.5" strokeWidth={3} /> : <span className="size-1.5 rounded-full bg-current" />}
               </span>
-              <span className={cn(!r.ok && 'text-muted-foreground')}>{t(r.label)}</span>
+              <span className={cn(!r.ok && 'text-muted-foreground')}>{r.text ?? t(r.label)}</span>
               {!r.ok && <span className="text-xs text-muted-foreground">{r.optional ? t('onb.summary.skipped') : t('onb.summary.todo')}</span>}
             </li>
           ))}
