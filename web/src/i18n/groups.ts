@@ -4,11 +4,19 @@
 // A namespace not listed stays in the core, which main.tsx waits for before the first render: list here only
 // namespaces the shell (sidebar, tab bar, palette, dialogs) and the dashboard do not show.
 export const GROUPS = {
+  // Settings: the section list, its search and the palette's section titles (`settings.*`); the shared texts of the
+  // sections; then the biggest sections' own texts, loaded with their section (SECTION_GROUPS, pages/settings)
+  snav: ['settings'],
   settings: [
-    'mcp', 'system', 'stats', 'keys', 'memory', 'trash', 'features', 'security', 'profile', 'fonts', 'accent',
-    'density', 'tint', 'backup', 'import', 'telegram', 'packs', 'license', 'register', 'cdef',
-    'keyfiles', 'about', 'appearance', 'layout', 'skills', 'emoji', 'cconn', 'push', 'pkg', 'msg',
+    'keys', 'memory', 'trash', 'features', 'security', 'profile', 'fonts', 'accent',
+    'density', 'tint', 'backup', 'import', 'packs', 'license', 'register', 'cdef',
+    'keyfiles', 'about', 'appearance', 'layout', 'skills', 'emoji', 'push', 'pkg', 'attach',
   ],
+  ssys: ['system'],
+  stg: ['telegram'],
+  sstats: ['stats'],
+  smsg: ['msg'],
+  smcp: ['mcp'],
   auth: ['onb', 'setup', 'login', 'pw', 'twofa'],
   // the desktop of the Windows layout (Settings -> Appearance -> Layout): loaded with it
   desktop: ['desktop'],
@@ -26,7 +34,7 @@ export const GROUPS = {
   // Devices (Settings -> Devices, the session line, the live view window, an agent's devices)
   devices: ['devices'],
   // Engines (Settings -> Engine, its switch in Features, the engine of a new session)
-  engines: ['engines', 'providers'],
+  engines: ['engines', 'providers', 'cconn'],
   // what the active engine cannot do, as the chat says it (greyed buttons, a favourite without its key): with the
   // sessions page, a few lines
   engoff: ['engoff'],
@@ -41,6 +49,7 @@ export const GROUPS = {
   // Settings -> Webhooks and Events (features/webhooks), the link of Settings -> Notifications
   webhooks: ['webhooks'],
   tasks: ['tasks', 'crons'],
+  // the Files page and the file viewer; on Sessions, its file menu, downloads and comments (first text asked, idle warm-up)
   files: ['files', 'viewer'],
   // the media player: on the first player shown (a conversation shows one only for an audio file or in the viewer)
   media: ['media'],
@@ -72,7 +81,7 @@ export const GROUPS = {
   code: ['code', 'copy', 'pr'],
   // the terminal drawer and its setting (features/terminal)
   term: ['term'],
-  // "Copy the text" of a file (features/files/copyText.tsx): with the Files page, else on the first file shown in the viewer
+  // "Copy the text" of a file (features/files/copyText.tsx): when its menu opens
   ctext: ['ctext'],
   sel: ['sel'],
   // the `sandbox` permission mode (Settings -> Engine, a topic's Permissions, a job): on its first text asked
@@ -83,6 +92,8 @@ export const GROUPS = {
   rmark: ['rmark'],
   // the quotes card above the message box (pages/sessions/Composer.tsx): on its first text asked
   qcard: ['qcard'],
+  // the voice message of the message box (its recorder row and its chip, features/voice): on its first text asked
+  vchip: ['vchip'],
   // Office documents and the page-by-page PDF reader (features/files/docs.tsx, pdfPages.tsx): on the first one opened
   docs: ['doc'],
   // the sentences of the status line (components/shell/mood.ts): fetched once the shell shows, not before it
@@ -98,10 +109,10 @@ export const GROUPS = {
   // the plain-language titles of tool calls in a thread (pages/sessions/toolLabel.ts): on the first title shown
   tlabel: ['tl'],
   // rarely shown, on their first text asked: the install dialog of the app (pwa/), the donation links, a diagram's
-  // and a presentation's controls, the side question panel of a session
+  // controls, the side question panel of a session (a presentation's three labels stay in the core)
   pwa: ['pwa'],
   donation: ['donation'],
-  diagram: ['diagram', 'presentation'],
+  diagram: ['diagram'],
   aside: ['aside'],
 } as const satisfies Record<string, readonly string[]>
 

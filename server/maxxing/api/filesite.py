@@ -118,7 +118,7 @@ def _issued_after_sign_out(issued: object) -> bool:
     is dead, like the cookies of that time. Tokens without an issue time (before 2.0.0a70) are refused."""
     if not isinstance(issued, int):
         return False
-    return issued >= security.cutoff(config.load_secrets().get("sessions_not_before"))
+    return issued >= security.cutoff(config.load_secrets().get("sessions_not_before"), "sessions_not_before")
 
 
 def url_for(p: Path, cookie: str | None = None) -> str:
@@ -146,14 +146,20 @@ async def site(token: str, rel: str, request: Request):
     if request.headers.get("sec-fetch-site") == "same-origin" and request.headers.get("sec-fetch-dest") in _RUNS:
         raise _err(403, "forbidden", "A preview's scripts run in its sandboxed page only")
     folder, only = tok
-    base = folder.resolve()
+    try:
+        base = folder.resolve()
+    except (OSError, RuntimeError):                # the page folder became a symlink loop after the link: was a 500
+        raise _err(404, "not_found", "File not found") from None
     root = _root()
     if "\x00" in rel:                                # resolve() raises ValueError on a NUL byte: a 500
         raise _err(404, "not_found", "File not found")
     if _hidden(Path(rel)):
         raise _err(403, "forbidden", "Hidden files are not served")
     if only is not None:                           # single-file token: that file, nothing else
-        p = (folder / only).resolve()
+        try:
+            p = (folder / only).resolve()
+        except (OSError, RuntimeError):            # RuntimeError: a symlink loop (Python 3.12), was a 500
+            raise _err(404, "not_found", "File not found") from None
         if rel != only or p.parent != base or not _inside(p, root):
             raise _err(403, "forbidden", "Outside the page folder")
         if _hidden(p.relative_to(root)) or p.suffix.lower().lstrip(".") not in ASSETS:
@@ -163,7 +169,7 @@ async def site(token: str, rel: str, request: Request):
             p = (folder / rel).resolve()
             if p.is_dir():
                 p = (p / "index.html").resolve()
-        except OSError:                            # a name longer than 255 bytes (ENAMETOOLONG): was a 500
+        except (OSError, RuntimeError):            # ENAMETOOLONG, or a symlink loop (RuntimeError): was a 500
             raise _err(404, "not_found", "File not found") from None
         if not _inside(p, base) or not _inside(p, root) or _hidden(p.relative_to(base)):
             raise _err(403, "forbidden", "Outside the page folder")

@@ -37,8 +37,8 @@ Third-party code and fonts shipped or installed with Harness Maxxing keep their 
 
 ## Harness Yann (modified version)
 
-**Harness Yann** is an unofficial, modified version of Harness Maxxing, based on upstream `2.3.0`
-(commit `95751bf03`), maintained at `yann627892/harness-yann`. It is **not** Harness Maxxing, is not maintained
+**Harness Yann** is an unofficial, modified version of Harness Maxxing, based on upstream `2.4.0`
+(commit `3e6850f88`), maintained at `yann627892/harness-yann`. It is **not** Harness Maxxing, is not maintained
 by the Harness Maxxing authors, and its name is not a claim on theirs. The modifications are listed below; the
 application keeps the upstream attribution in About and the Harness Maxxing name for the software it is.
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from maxxing.sessions import store, trace
 
@@ -137,3 +138,112 @@ def test_a_message_added_during_a_turn_stays_in_that_turn(mx):
     steps = trace.turn(m["id"], 1)["steps"]
     assert any(s["kind"] == "note" and s["text"] == "message added: also this" for s in steps)
     assert trace.turn(m["id"], 2)["prompt"] == "next"
+
+
+def test_turns_are_cached_and_a_grown_log_is_read_from_its_last_turn(mx, monkeypatch):
+    """GET /api/sessions/{sid}/turns (each opening of the panel): the same log is not read again, a log that grew is
+    read from the start of its last turn only - and the answer is the one of a full read."""
+    sid = _make()
+    read: list[str] = []
+    events = trace.journal.events
+
+    def counting(lines, *a, **k):
+        return events((read.append(x) or x for x in lines), *a, **k)
+    monkeypatch.setattr(trace.journal, "events", counting)
+    first = trace.turns(sid)
+    assert len(first) == 3 and len(read) > 10
+    read.clear()
+    assert trace.turns(sid) == first and read == []                  # unchanged: nothing read
+    more = [{"type": "mx_done", "code": 0, "stopped": False, "timed_out": False, "at": 302.0},
+            {"type": "mx_user", "text": "fourth", "at": 400.0},
+            _assistant("m6", 401.0, [{"type": "text", "text": "ok"}], _usage(1, 1, 0, 0))]
+    with open(store.log_path(sid), "a") as f:
+        f.write("".join(json.dumps(ev) + "\n" for ev in more))
+    got = trace.turns(sid)
+    assert [json.loads(x).get("text") for x in read if '"mx_user"' in x] == ["third", "fourth"]
+    assert len(read) == 2 + len(more)                                  # the last turn ("third") and what was added
+    trace._cache.clear()
+    assert got == trace.turns(sid)
+    assert [t["prompt"] for t in got[1:]] == ["again", "third", "fourth"]
+    assert [t["n"] for t in got] == [1, 2, 3, 4] and got[2]["state"] == "done"
+
+
+def test_a_log_compacted_back_onto_the_same_inode_is_read_again_in_full(mx):
+    """Two compactions (temp file + os.replace) can give the log back its first inode: same key, a larger size, but
+    earlier lines shortened, so the cached offset of the last turn lands in the middle of another one - read it all."""
+    sid = _make()
+    assert [t["prompt"] for t in trace.turns(sid)][1:] == ["again", "third"]
+    lines = [ev if isinstance(ev, str) else json.dumps(ev) for ev in LOG]
+    lines[1] = json.dumps({**LOG[1], "text": "fix the bug"})        # an earlier line got shorter
+    more = [{"type": "mx_done", "code": 0, "stopped": False, "timed_out": False, "at": 302.0},
+            {"type": "mx_user", "text": "fourth " + "y" * 600, "at": 400.0},
+            _assistant("m6", 401.0, [{"type": "text", "text": "ok"}], _usage(1, 1, 0, 0))]
+    path = store.log_path(sid)
+    ino, size = os.stat(path).st_ino, os.stat(path).st_size
+    with open(path, "r+") as f:                                      # rewritten in place: the inode is kept
+        f.write("".join(x + "\n" for x in lines + [json.dumps(ev) for ev in more]))
+        f.truncate()
+    assert os.stat(path).st_ino == ino and os.stat(path).st_size > size
+    got = trace.turns(sid)
+    trace._cache.clear()
+    assert got == trace.turns(sid)
+    assert [t["n"] for t in got] == [1, 2, 3, 4] and got[3]["prompt"].startswith("fourth")
+
+
+def test_a_first_message_read_while_it_is_written_is_not_lost(mx):
+    """The log read while the first (long) message line is still half written: the next read starts at that line,
+    not in the middle of it."""
+    m = store.new_meta("", "S")
+    store.create(m)
+    line = (json.dumps({"type": "mx_user", "text": "p" * 20000, "at": 1.0}) + "\n").encode()
+    with open(store.log_path(m["id"]), "ab") as f:
+        f.write(line[:9000])
+    assert trace.turns(m["id"]) == []
+    with open(store.log_path(m["id"]), "ab") as f:
+        f.write(line[9000:])
+    got = trace.turns(m["id"])
+    assert len(got) == 1 and got[0]["n"] == 1
+    trace._cache.clear()
+    assert got == trace.turns(m["id"])
+
+
+def test_a_cached_turn_list_is_not_deep_copied(mx, monkeypatch):
+    """A long session's panel refreshes often: each answer is a flat copy of the cached list (a deep copy of 5000
+    turns cost more than the cached read itself), still safe to change for the caller."""
+    import copy
+    sid = _make()
+    first = trace.turns(sid)
+
+    def refused(*a, **k):
+        raise AssertionError("deep copy of the turn list")
+    monkeypatch.setattr(copy, "deepcopy", refused)
+    again = trace.turns(sid)
+    assert again == first
+    again[0]["prompt"] = "changed"
+    again.append({})
+    assert trace.turns(sid) == first
+
+
+def test_one_turn_is_read_from_where_it_starts(mx, monkeypatch):
+    """GET /turns/{n}: the index of the list of turns gives where turn n starts; the answer is the full read's."""
+    sid = _make()
+    full = {n: trace._read(sid, n) for n in (1, 2, 3)}
+    reads = {"n": 0}
+    real = trace._read
+
+    def counting(sid_, n):
+        reads["n"] += 1
+        return real(sid_, n)
+    monkeypatch.setattr(trace, "_read", counting)
+    for n in (1, 2, 3):
+        t = trace.turn(sid, n)
+        assert t == {**full[n][0], "n": n}
+    assert trace.turn(sid, 4) is None and trace.turn(sid, 0) is None and reads["n"] == 0
+    with open(store.log_path(sid), "a") as f:                          # a new turn: the index follows
+        f.write(json.dumps({"type": "mx_user", "text": "four", "at": 500.0}) + "\n")
+    assert trace.turn(sid, 4)["prompt"] == "four" and reads["n"] == 0
+    p = store.log_path(sid)                                            # rewritten (a compaction): another inode
+    tmp = p.with_name("x.tmp")
+    tmp.write_bytes(p.read_bytes())
+    os.replace(tmp, p)
+    assert trace.turn(sid, 2) == {**full[2][0], "n": 2}

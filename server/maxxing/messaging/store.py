@@ -6,12 +6,15 @@
 - <state>/messaging/<id>.json: the pending link code, the last session per chat, session places (`threads`: sid ->
   {chat, thread, title, renamed}), the places of the reports (`specials`: crons / alerts / notifications), alert
   messages, and which message belongs to which session (so a reply continues the right one). Small, capped, atomic
-  writes.
+  writes, under a file lock (<id>.json.lock): the server and the `maxxing messaging` command never lose each other's.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
 import json
+import os
 import secrets as _secrets
 import threading
 import time
@@ -88,7 +91,9 @@ def forget(cid: str) -> None:
     names = [n for n in config.load_secrets() if n.startswith(secret_name(cid, ""))]
     if names:
         config.set_secrets({n: None for n in names})
-    _path(cid).unlink(missing_ok=True)
+    path = _path(cid)
+    with _lock, _file_lock(cid):                           # a write in progress is never put back after this
+        path.unlink(missing_ok=True)
 
 
 # ---- the Keys vault --------------------------------------------------------------------------
@@ -125,9 +130,53 @@ def unreadable(cid: str) -> bool:
         return True
 
 
+class StateUnreadable(OSError):
+    """The state file of an app exists but cannot be read: nothing is written over it (it may hold a linked account
+    that a write of {} would lose: Signal wipes the keys of an account it no longer finds)."""
+
+
+def _keep_damaged_once(path: Path) -> None:
+    """A copy of the damaged state, once per content (every write attempt fails while the file stays damaged)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return
+    for old in path.parent.glob(f"{path.name}.damaged-*"):
+        try:
+            if old.read_bytes() == raw:
+                return
+        except OSError:
+            continue
+    config.keep_damaged(path)
+
+
+@contextlib.contextmanager
+def _file_lock(cid: str):
+    """Across processes (the server and the `maxxing messaging` command): one read-modify-write at a time."""
+    path = _path(cid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                                   # closing releases the lock
+
+
 def change(cid: str, fn: Callable[[dict], Any]) -> Any:
-    with _lock:
-        d = load(cid)
+    """Read-modify-write the state of `cid`. Raises StateUnreadable (a copy is kept) when the file cannot be read."""
+    with _lock, _file_lock(cid):
+        path = _path(cid)
+        try:                                           # one read: {} when missing, refused when damaged
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {}
+        except (OSError, ValueError, RecursionError):
+            d = None
+        if not isinstance(d, dict):
+            _keep_damaged_once(path)
+            raise StateUnreadable(f"messaging/{cid}.json cannot be read: repair or remove it")
         out = fn(d)
         config.write_json(_path(cid), d, mode=0o600)
         return out

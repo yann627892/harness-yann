@@ -5,13 +5,12 @@ import asyncio
 import re
 from pathlib import Path
 from typing import Literal, Optional
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StrictFloat, StrictInt
 
-from .. import budget, bus, config, crons, memory, profile_photo, usage_alerts
+from .. import budget, bus, config, crons, memory, profile_photo, usage_alerts, workspace_time
 from ..engines import accounts
 from ..security import require_auth
 from ..sessions import limitretry
@@ -20,7 +19,7 @@ from ..vault import _is_text as _utf8
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
 
 KEYS = ("timezone", "language", "public_url", "files_root", "presentation_default", "usage_widget", "tasks_page", "git_page", "infra_page", "team_page", "agents_page", "mail_page", "browser_feature", "devices_feature", "local_models_feature", "accounts_feature", "jarvis_feature", "screenshot_button",
-        "maxxing_mode", "memory_max_lines", "archive_keep_days", "cpu_priorities", "result_line_hidden", "donation_hidden", "sidebar_order", "sidebar_hidden", "sidebar_added", "apps_layout", "app_icons", "nav_badges_hidden",
+        "maxxing_mode", "memory_max_lines", "archive_keep_days", "attachments_cleanup", "attachments_voice_hours", "attachments_image_hours", "attachments_big_days", "attachments_big_mb", "cpu_priorities", "result_line_hidden", "donation_hidden", "sidebar_order", "sidebar_hidden", "sidebar_added", "apps_layout", "app_icons", "nav_badges_hidden",
         "daily_budget_usd", "daily_budget_hard", "limit_retry", "limit_retry_delay_s", "session_limit_retry", "alert_spend_factor", "alert_turn_usd", "alert_tool_errors", "plan_alert_pct", "account_auto_switch")
 RESULT_FIELDS = ("model", "duration", "cost", "tokens", "cache")   # parts of the line under each answer
 BADGE_PAGES = ("/", "/sessions", "/team", "/agents")                 # sidebar entries with a counter badge
@@ -62,6 +61,11 @@ class SettingsIn(BaseModel):
     screenshot_button: Optional[bool] = None      # Settings -> Features: the sidebar Screenshot button (PNG download)
     memory_max_lines: Optional[int] = None
     archive_keep_days: Optional[StrictInt] = None  # Settings -> Trash: archived sessions older than this go to the trash, 0 = never
+    attachments_cleanup: Optional[bool] = None     # Settings -> Attachments (maxxing/attachments.py), off by default
+    attachments_voice_hours: Optional[StrictInt] = None   # ...voice recordings this long after their transcription (0-8760)
+    attachments_image_hours: Optional[StrictInt] = None   # ...pictures re-encoded lighter after this long (1-8760)
+    attachments_big_days: Optional[StrictInt] = None      # ...videos, archives, big files deleted after (1-3650)
+    attachments_big_mb: Optional[StrictInt] = None        # ...what a big file is (1-100000 MB)
     result_line_hidden: Optional[list[Literal[RESULT_FIELDS]]] = None  # type: ignore[valid-type]
     donation_hidden: Optional[bool] = None
     cpu_priorities: Optional[bool] = None         # Settings -> System: the UI first when the processor is full
@@ -106,6 +110,7 @@ def current() -> dict:
             "limit_retry_delay_s": int(crons.limit_retry_delay()),
             "memory_max_lines": memory.max_lines(),
             "archive_keep_days": _archive_keep_days(cfg),
+            **_attachments(cfg),
             "cpu_priorities": cfg.get("cpu_priorities", True) is not False,
             "result_line_hidden": [f for f in RESULT_FIELDS if f in hidden],
             "sidebar_order": sidebar_order(cfg.get("sidebar_order")),
@@ -126,6 +131,11 @@ def _managed() -> dict | None:
 def _archive_keep_days(cfg: dict) -> int:
     from ..sessions import service
     return service.archive_keep_days(cfg)
+
+
+def _attachments(cfg: dict) -> dict:
+    from .. import attachments
+    return attachments.settings(cfg)
 
 
 def _list(v: object) -> list:
@@ -402,16 +412,13 @@ def put_settings(body: SettingsIn):
     if changes.get("accounts_feature") and managed.active():
         raise HTTPException(403, detail={"error": "managed", "message": "An account of an organization cannot host accounts"})
     if "timezone" in changes:
-        changes["timezone"] = config.LEGACY_ZONES.get(changes["timezone"], changes["timezone"])
-        try:
-            if changes["timezone"] in config.PSEUDO_ZONES:
-                raise ValueError
-            ZoneInfo(changes["timezone"])
-        except Exception:
-            raise _err("invalid_timezone", f"unknown time zone {changes['timezone']!r}") from None
+        zone = workspace_time.valid_zone(changes["timezone"])
+        if zone is None:
+            raise _err("invalid_timezone", f"unknown time zone {changes['timezone']!r}")
+        changes["timezone"] = zone
     if "public_url" in changes:
         url = changes["public_url"].strip().rstrip("/")
-        if url and not (_URL.match(url) and _utf8(url)):
+        if (url or changes["public_url"].strip()) and not (_URL.match(url) and _utf8(url)):    # "///" is not an empty URL
             raise _err("invalid_url", "public_url must look like https://ui.example.com")
         changes["public_url"] = url
     if "memory_max_lines" in changes:
@@ -420,6 +427,10 @@ def put_settings(body: SettingsIn):
             raise _err("invalid_memory_max_lines", "memory_max_lines is 0 (no limit) or between 50 and 5000")
     if "archive_keep_days" in changes and not 0 <= changes["archive_keep_days"] <= 3650:
         raise _err("invalid_archive_keep_days", "archive_keep_days is 0 (never) or between 1 and 3650 days")
+    from .. import attachments
+    for k, (lo, hi) in attachments.LIMITS.items():
+        if k in changes and not lo <= changes[k] <= hi:
+            raise _err(f"invalid_{k}", f"{k} is between {lo} and {hi}")
     if "limit_retry_delay_s" in changes and not 0 <= changes["limit_retry_delay_s"] <= 3600:
         raise _err("invalid_limit_retry_delay", "limit_retry_delay_s is between 0 and 3600 seconds")
     if "daily_budget_usd" in changes:
@@ -492,12 +503,11 @@ def put_settings(body: SettingsIn):
             config.update_config(**changes)
         changes.update(whole)
         if "timezone" in changes:
-            if not crons.keep_system_clock() and not crons.align_system_timezone(changes["timezone"]):
-                # cron must fire at the times the UI shows: the system zone cannot be switched, so the server
-                # clock is kept and the crontab lines check the schedule in the new zone
-                config.update_config(system_clock="keep")
-            if crons.keep_system_clock():
-                crons.sync_crontab()                          # guarded lines follow the new zone
+            # cron must fire at the times the UI shows: the system zone follows, else the server clock is kept and
+            # the crontab lines check the schedule in the new zone
+            crons.apply_timezone()
+            from .. import stats
+            stats.invalidate()                                # its days are the old zone's
         topics = ["health"]
         if "timezone" in changes:
             topics += ["crons", "tasks"]
@@ -505,6 +515,8 @@ def put_settings(body: SettingsIn):
             topics.append("extensions")
         if "daily_budget_usd" in changes or "daily_budget_hard" in changes:     # its alert opens or closes now, not at the next turn end
             budget.check_quietly()
+        if changes.get("attachments_cleanup"):       # switched on: its first pass soon, into the trash again
+            attachments.switched_on()
         if "cpu_priorities" in changes:               # the slices' weights now (the server runs as root)
             from .. import cmd_core
             cmd_core.ensure_cpu_slices()

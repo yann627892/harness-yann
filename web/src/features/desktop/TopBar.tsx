@@ -1,5 +1,5 @@
 // The bar at the top of the desktop: the logo, the project spaces (focus.ts), the search, then the server at a
-// glance (CPU / RAM / disk and the Claude quota, the figures of the sidebar's status block, which opens under them),
+// glance (CPU / RAM / disk and the plan quota, the figures of the sidebar's status block, which opens under them),
 // the widgets of the desktop and the time.
 import * as React from 'react'
 import { useNavigate } from 'react-router'
@@ -7,28 +7,32 @@ import { LayoutDashboard, LayoutGrid, Search } from 'lucide-react'
 import { Kbd, MOD, NamedIcon, Popover, PopoverContent, PopoverTrigger, Sensitive, Switch, Tooltip } from '@/components/ui'
 import { openPalette } from '@/commands/registry'
 import { useLang, useT } from '@/i18n'
-import { useDashboard, useDesk, useHealth, useSaveDesk, useSessions, useWorkspace } from '@/lib/queries'
+import { useDashboard, useDesk, useSaveDesk, useSessions, useWorkspace } from '@/lib/queries'
 import { cn } from '@/lib/utils'
 import { pcVars } from '@/features/pcolor'
-import { healthTone, StatusBlock, useHealthRows } from '@/components/shell/HealthIndicator'
+import { StatusBlock, useHealthRows } from '@/components/shell/HealthIndicator'
+import { useHealthState } from '@/components/shell/healthState'
 import { HelpMenu } from '@/components/shell/HelpMenu'
 import { Logo } from '@/components/shell/Logo'
 import { MeterBar, MeterIcon, MeterValue, RingArc } from '@/components/shell/Meter'
-import { useClaudeRing } from '@/components/shell/UsageIndicator'
+import { useFocusedRing } from '@/components/shell/UsageIndicator'
 import { UpdateIndicator } from '@/components/shell/UpdateIndicator'
 import { useFocusProject } from './focus'
 import { chooseFocusProject } from './unsaved'
+import { useWorkspaceTime } from '@/lib/useWorkspaceTime'
 
 const item = 'flex h-8 shrink-0 items-center gap-2 rounded-md px-2 outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-accent'
 const dot = { ok: 'bg-success', warn: 'bg-warning', error: 'bg-destructive', idle: 'bg-muted-foreground/40' } as const
 
+/** The time of the workspace zone (Settings -> General), as every date of Harness: not the device's. */
 function Clock() {
-  const [now, setNow] = React.useState(() => new Date())
+  const wt = useWorkspaceTime()
+  const [now, setNow] = React.useState(() => Date.now() / 1000)
   React.useEffect(() => {
-    const h = setInterval(() => setNow(new Date()), 15_000)
+    const h = setInterval(() => setNow(Date.now() / 1000), 15_000)
     return () => clearInterval(h)
   }, [])
-  return <time className="px-1.5 text-[13px] font-medium tabular-nums whitespace-nowrap max-lg:hidden">{now.toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</time>
+  return <time className="px-1.5 text-[13px] font-medium tabular-nums whitespace-nowrap max-lg:hidden">{wt.format(now, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</time>
 }
 
 /** The project spaces: every project, then one per project (its emoji, its colour, a dot while one of its sessions
@@ -76,15 +80,14 @@ function Spaces() {
   )
 }
 
-/** CPU / RAM / disk and the Claude quota, always on screen; a click opens the sidebar's own status block (the
+/** CPU / RAM / disk and the plan quota, always on screen; a click opens the sidebar's own status block (the
  *  health line, the same meters in full, the quota, theme, presentation mode, Help). */
 function Status() {
   const t = useT()
   const lang = useLang()
-  const { data: health } = useHealth()
-  const tone = healthTone(health)
+  const { tone } = useHealthState()
   const rows = useHealthRows()
-  const claude = useClaudeRing()
+  const quota = useFocusedRing()
   const pct = (n: number) => (lang === 'en' ? `${n}%` : `${n} %`)
   return (
     <Popover>
@@ -100,18 +103,25 @@ function Status() {
                 <MeterBar pct={r.pct ?? 0} tone={r.tone} label={r.label} className="h-1 w-8 bg-muted-foreground/15" />
               </span>
             ))}
-            {claude && (
+            {quota && 'amount' in quota ? (
+              <span className={cn('text-xs tabular-nums max-md:hidden', quota.level === 2 && 'text-destructive', quota.level === 1 && 'text-warning')} data-testid="desk-quota">
+                {quota.pct != null && <svg width={18} height={18} viewBox="0 0 18 18" aria-hidden className="mr-1 inline-block">
+                  <RingArc r={7.5} width={3} pct={quota.pct} tone={quota.level === 2 ? 'error' : quota.level === 1 ? 'warn' : undefined} size={18} />
+                </svg>}
+                <Sensitive length={8}>{quota.amount}</Sensitive>
+              </span>
+            ) : quota && (
               <span className="flex items-center gap-1.5 text-xs max-md:hidden" data-testid="desk-quota">
                 <svg width={18} height={18} viewBox="0 0 18 18" aria-hidden className="shrink-0">
-                  <RingArc r={7.5} width={3} pct={claude.main.pct} tone={claude.main.tone} size={18} />
+                  <RingArc r={7.5} width={3} pct={quota.main.pct} tone={quota.main.tone} size={18} />
                 </svg>
                 <Sensitive length={8}>
                   <span className="whitespace-nowrap">
-                    {claude.main.label} <MeterValue pct={claude.main.pct} tone={claude.main.tone} render={pct} className="font-medium" />
-                    {claude.second && (
+                    {quota.main.label} <MeterValue pct={quota.main.pct} tone={quota.main.tone} render={pct} className="font-medium" />
+                    {quota.second && (
                       <span className="max-lg:hidden">
                         {' · '}
-                        {claude.second.label} <MeterValue pct={claude.second.pct} tone={claude.second.tone} render={pct} className="font-medium" />
+                        {quota.second.label} <MeterValue pct={quota.second.pct} tone={quota.second.tone} render={pct} className="font-medium" />
                       </span>
                     )}
                   </span>

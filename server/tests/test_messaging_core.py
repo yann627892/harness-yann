@@ -221,6 +221,32 @@ def test_alert_goes_home_with_buttons_and_is_edited(env, monkeypatch):
     run(go())
 
 
+
+def test_alert_reaches_the_next_app_when_one_app_state_is_damaged(env, mx):
+    """discord.json unreadable: the alert still goes out on Slack (an approval request is never lost)."""
+    c, ch, _ = env
+
+    class Slack(Fake):
+        id = "slack"
+    sl = Slack(c)
+    c.channels["slack"] = sl
+    for cid in ("discord", "slack"):
+        store.update(cid, enabled=True, owners=["u1"], home="dm1")
+    p = mx["state"] / "messaging" / "discord.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{not json")
+    ev = {"id": 7, "title": "Agent wants to run rm", "body": "rm -rf x", "level": "warning", "ref": "approval:r1",
+          "actions": [{"id": "allow", "label": "Allow"}]}
+
+    async def go():
+        c.loop = asyncio.get_running_loop()
+        await c.alert(ev)
+        assert ch.sent and sl.sent
+        await c.alert_update(None, {**ev, "resolved": True, "resolution": "Allowed"})
+        assert sl.edits
+    run(go())
+    assert p.read_text() == "{not json"
+
 def test_files_are_saved_in_the_topic(env, mx):
     c, ch, svc = env
     store.update("discord", enabled=True, owners=["u1"], home="dm1")
@@ -235,6 +261,24 @@ def test_files_are_saved_in_the_topic(env, mx):
     _, text, files, _, _ = svc.messages[-1]
     assert files and Path(files[0]).name == "a.pdf" and "/attachments/discord/" in files[0]
     assert "a.pdf" in text
+
+
+def test_a_file_with_a_long_cjk_name_reaches_the_session(env, mx):
+    """A file of 150 CJK characters (450 bytes) could not be saved ("File name too long"): the message was lost."""
+    c, ch, svc = env
+    store.update("discord", enabled=True, owners=["u1"], home="dm1")
+    raw = "\u6587" * 150 + ".pdf"
+
+    async def go():
+        c.loop = asyncio.get_running_loop()
+        await c.receive(ch, Incoming(chat="dm1", user="u1", text="", msg_id="9", files=[FileIn(ref="x", name=raw)]))
+        for p in list(c._pending.values()):
+            if p.task:
+                p.task.cancel()
+    run(go())
+    _, _, files, _, _ = svc.messages[-1]
+    assert files and Path(files[0]).exists() and Path(files[0]).name.endswith(".pdf")
+    assert Path(files[0]).name.startswith("\u6587") and len(Path(files[0]).name.encode()) <= 200
 
 
 @pytest.mark.parametrize("flavour,expect", [
@@ -309,8 +353,73 @@ def test_two_attachments_of_the_same_name_at_once_get_two_names(tmp_path):
     assert a != b and a.exists() and b.name == "report-2.pdf"
 
 
+@pytest.mark.parametrize("raw", ["a" * 200 + ".pdf", "\u6587" * 150 + ".pdf", "\u6587" * 90 + ".pdf"])
+def test_a_long_attachment_name_keeps_its_extension_and_fits_a_file_name(raw, tmp_path):
+    """The name was cut to 120 characters: the extension was lost, and 85 CJK characters or more (3 bytes each)
+    went past the 255 bytes Linux allows, so the file could not be created."""
+    name = mcore._safe_name(raw, "file")
+    assert name.endswith(".pdf") and len(name) <= 120 and len(name.encode()) <= 200
+    assert mcore._unique(tmp_path / name).exists()
+
+
+def test_a_short_attachment_name_is_kept_as_it_is():
+    assert mcore._safe_name("_report 2026.pdf_", "file") == "report 2026.pdf"
+    assert mcore._safe_name("", "file") == "file"
+
+
 def test_a_tab_before_backticks_inside_a_block_does_not_close_it():
     """A tab is 4 columns (CommonMark): a tab + ``` line is code, not the closer - it closed the block, the rest
     came out as text and an orphan fence was left open."""
     out = mfmt.convert("```\n\t```\nx\n```", "markdown")
     assert out.count("\n```") == 1 and out.startswith("```\n\t`") and out.endswith("\nx\n```")
+
+
+@pytest.mark.parametrize("cid", ["discord", "slack", "signal", "matrix"])
+def test_owner_message_reaches_its_session_with_a_damaged_state_file(mx, monkeypatch, cid):
+    """messaging/<id>.json unreadable (kept as it is): the owner's messages still go to a session, nothing is lost."""
+    svc = FakeService()
+    monkeypatch.setattr(mcore, "_service", lambda: svc)
+    c = mcore.Core()
+
+    class F(Fake):
+        id = cid
+    ch = F(c)
+    c.channels[cid] = ch
+    store.update(cid, enabled=True, owners=["u1"], home="dm1")
+    p = mx["state"] / "messaging" / f"{cid}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{not json")
+
+    async def go():
+        c.loop = asyncio.get_running_loop()
+        await c.receive(ch, Incoming(chat="dm1", user="u1", text="do it", msg_id="10"))
+        await c.receive(ch, Incoming(chat="dm1", user="u1", text="again", msg_id="11"))
+        for pend in list(c._pending.values()):
+            if pend.task:
+                pend.task.cancel()
+    run(go())
+    assert [m[1] for m in svc.messages] == ["do it", "again"]
+    assert p.read_text() == "{not json"                # never written over
+
+
+def test_wrong_link_codes_sent_at_once_are_capped(env, monkeypatch):
+    """40 codes from 40 chats at the same time (one queue per chat): no more than LINK_MISSES wrong ones are compared
+    with the pending code before it is burnt."""
+    c, ch, _ = env
+    store.update("discord", enabled=True)
+    real = store.new_link("discord")["code"]
+    compared = []
+    orig = mcore.hmac.compare_digest
+    monkeypatch.setattr(mcore.hmac, "compare_digest", lambda a, b: compared.append(a) or orig(a, b))
+    wrong = [f"HM-{100000 + i}" for i in range(41) if f"HM-{100000 + i}" != real][:39]
+
+    async def go():
+        c.loop = asyncio.get_running_loop()
+        msgs = [c.receive(ch, Incoming(chat=f"dm{i}", user=f"att{i}", text=g, msg_id=str(i)))
+                for i, g in enumerate(wrong)]
+        msgs.append(c.receive(ch, Incoming(chat="dmX", user="attX", text=real, msg_id="X")))
+        await asyncio.gather(*msgs)
+    run(go())
+    assert len([a for a in compared if a.decode() != real]) <= mcore.LINK_MISSES
+    assert store.pending_link("discord") is None
+    assert store.settings("discord")["owners"] in ([], ["attX"])

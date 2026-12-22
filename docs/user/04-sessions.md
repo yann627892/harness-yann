@@ -232,6 +232,8 @@ sub-agents it started in the background keep running. While a sub-agent is at wo
 others stay in the composer. The **×** of the card empties the queue at once too (it comes back if the server
 refuses). **Stop** still cancels the turn
 and the queue (background work included).
+A message, and all the messages waiting behind a turn together, hold at most 4 000 000 characters in
+all: a bigger text is refused ("too long") and goes as a file instead.
 
 **Add to the task, without interrupting.** **Add to task** (in the same card) hands the waiting messages to the
 task that runs, without stopping anything: Claude reads them at its next step, between two actions, and goes on
@@ -346,6 +348,16 @@ into another app, the content arrives as plain text (a file as its path).
 - **Choose what the line shows**: click the ⚙ at its end (it appears on hover; always there on a touch screen),
   or **Settings → Features → Line under each answer**. The choice applies to every device; hiding the cost also
   hides the session total in the header.
+
+## Answer a question
+
+When Claude Code, Qwen Code or Maxxing Code sends a question, a card appears above the composer. Pick one
+option, check several, or type your own reply where offered. Complete each question and press **Answer**.
+**Cancel** closes the request. Answering never grants tool permissions. Use Keys for secrets.
+
+Notifications and Telegram offer direct choices for a short single question with up to three short options.
+Open longer forms in the session. Only the first response counts. Stopping a turn closes its pending requests.
+An engine can also ask in plain conversation. Reply to those messages in the composer as usual.
 
 ## Claude artifacts
 

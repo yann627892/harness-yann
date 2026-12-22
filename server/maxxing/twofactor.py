@@ -170,6 +170,7 @@ class Challenge:
     created: float = 0.0
     delay: float = 0.0         # what the attempt limiter asks to wait after the last wrong app / recovery code
     silent: bool = False       # no Telegram message: only an app or recovery code answers it
+    pw_hash: str | None = None  # sign-in: the hash the password was verified against (its cookie checks it)
 
 
 class Refused(Exception):
@@ -236,8 +237,14 @@ def set_on(on: bool) -> None:
         config.save_config(cfg)
     if not on:
         forget_devices()
-        if not totp_on():
-            config.set_secret("recovery_codes", None)
+        drop_unused_recovery_codes()
+
+
+def drop_unused_recovery_codes() -> None:
+    """Messaging second step off: without the app the recovery codes replace nothing, they must not work again
+    if two-step sign-in is turned back on later."""
+    if not totp_on():
+        config.set_secret("recovery_codes", None)
 
 
 # ---- trusted browsers ----------------------------------------------------------------------
@@ -323,11 +330,19 @@ def totp_uri(secret: str, account: str) -> str:
 
 
 def totp_begin() -> str:
-    """Start an enrolment -> the new Base32 secret (160 bits). Not active until `totp_confirm`."""
+    """Start an enrolment -> the new Base32 secret (160 bits). Not active until `totp_confirm`. Raises AlreadyOn
+    when an app is already on: replacing it goes through `totp_off` (password + a code of the current app)."""
     secret = base64.b32encode(secrets.token_bytes(20)).decode()
     with config._lock:                                          # noqa: SLF001
-        config.set_secret("totp", {**_totp(), "pending": secret, "pending_at": int(time.time())})
+        st = _totp()
+        if st.get("secret"):
+            raise AlreadyOn
+        config.set_secret("totp", {**st, "pending": secret, "pending_at": int(time.time())})
     return secret
+
+
+class AlreadyOn(Exception):
+    """An authenticator app is already on."""
 
 
 def totp_confirm(code: str, now: float | None = None) -> list[str] | None:
@@ -336,6 +351,8 @@ def totp_confirm(code: str, now: float | None = None) -> list[str] | None:
     now = time.time() if now is None else now
     with config._lock:                                          # noqa: SLF001
         st = _totp()
+        if st.get("secret"):                                    # never replaces an active app (see totp_begin)
+            return None
         pending = st.get("pending")
         try:
             fresh = 0 <= now - float(st.get("pending_at") or 0) < TOTP_PENDING_S
@@ -371,6 +388,8 @@ def totp_off() -> None:
         config.set_secret("totp", None)
         if not enabled():
             config.set_secret("recovery_codes", None)
+    if not enabled():                           # no second step left: a browser trusted today must not skip the next one
+        forget_devices()
 
 
 # ---- recovery codes ------------------------------------------------------------------------
@@ -438,6 +457,7 @@ def start(purpose: str, ip: str, ua: str) -> Challenge:
     authenticator app on and no Telegram (not linked, or the message was refused) gets a silent challenge."""
     silent_ok = purpose == "login" and totp_on()
     send = purpose != "login" or enabled() or not totp_on()      # the app alone: no Telegram message
+    _not_before()                                                   # a damaged limit is fixed before, not after
     now = time.time()
     with _lock:
         _prune(now)
@@ -473,7 +493,7 @@ def start(purpose: str, ip: str, ua: str) -> Challenge:
 
 
 def _not_before() -> float:
-    return security.cutoff(config.get_secret("challenges_not_before"))
+    return security.cutoff(config.get_secret("challenges_not_before"), "challenges_not_before")
 
 
 def purpose(cid: str) -> str | None:

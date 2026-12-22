@@ -104,7 +104,7 @@ def test_gateway_models_refresh_without_waiting(client, mx):
     client.post("/api/claude/auth", json={"kind": "gateway", "value": ZEN_KEY, "provider": "openrouter"})
     st = client.get("/api/claude/status").json()
     ids = [m["id"] for m in st["models"]]
-    assert "anthropic/claude-sonnet-5.5" in ids and "claude-sonnet-5-5" not in ids
+    assert "anthropic/claude-sonnet-5.5" in ids and "claude-sonnet-5-6" not in ids
     labels = {m["id"]: m["label"] for m in st["models"]}
     assert labels["anthropic/claude-sonnet-5.5"] == "Sonnet 5.5"
     assert labels["z-ai/glm-5.3-prime"] == "GLM 5.3 Prime"          # readable labels for other families
@@ -207,7 +207,7 @@ def test_default_provider_setting_moves_the_default_model(client, mx):
     r = client.put("/api/claude/settings", json={"claude_provider": "anthropic"})
     assert r.status_code == 200
     assert gateway.default_provider() == "anthropic"
-    assert config.load_config()["default_model"] == "claude-sonnet-5-5"  # moved with the side
+    assert config.load_config()["default_model"] == "claude-sonnet-5-6"  # moved with the side
     assert client.get("/api/claude/status").json()["auth"]["method"] == "api_key"  # auth follows it
     client.put("/api/claude/settings", json={"claude_provider": "gateway:openrouter"})
     assert gateway.default_provider() == "gateway:openrouter"
@@ -276,7 +276,7 @@ def test_models_list_tags_each_side(client, mx):
     models = client.get("/api/claude/status").json()["models"]           # both: the picker lists both
     tags = {m["id"]: m["provider"] for m in models}
     assert tags["anthropic/claude-sonnet-5.5"] == "gateway:openrouter"
-    assert tags["claude-sonnet-5-5"] == "anthropic"
+    assert tags["claude-sonnet-5-6"] == "anthropic"
     client.delete("/api/claude/auth", params={"kind": "gateway"})
     models = client.get("/api/claude/status").json()["models"]
     assert models and all(m["provider"] == "anthropic" for m in models)
@@ -369,13 +369,13 @@ def test_turn_env_routes_through_the_gateway(client, topic, mx):
 
 def test_model_picker_lists_gateway_ids(client, topic, mx):
     ids = [m["id"] for m in client.get("/api/claude/status").json()["models"]]
-    assert "claude-opus-5-5" in ids                                   # the Anthropic built-ins
+    assert "claude-opus-5-6" in ids                                   # the Anthropic built-ins
     client.post("/api/claude/auth", json={"kind": "gateway", "value": ZEN_KEY, "provider": "openrouter"})
     service._models_cache = (0, [])                                  # models() is cached 60 s
     models = client.get("/api/claude/status").json()["models"]
     ids = [m["id"] for m in models]
     assert "anthropic/claude-sonnet-5.5" in ids and "anthropic/claude-haiku-5.5" in ids
-    assert "claude-opus-5-5" not in ids                               # gateway ids replace them
+    assert "claude-opus-5-6" not in ids                               # gateway ids replace them
     label = next(m for m in models if m["id"] == "anthropic/claude-opus-5.5")["label"]
     assert label == "Opus 5.5"                                        # the provider part is not shown
 

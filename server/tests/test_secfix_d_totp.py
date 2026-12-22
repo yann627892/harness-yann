@@ -179,6 +179,23 @@ def test_turning_off_needs_password_and_code(client):
     assert client.post("/api/auth/recovery-codes", json={"password": PW}).status_code == 409
 
 
+def test_turning_the_app_off_forgets_trusted_browsers(client):
+    """App off then a new app on: a browser trusted with the old app goes through the second step again."""
+    secret, codes = _enrol(client)
+    other = _stranger(client)
+    ch = _login(other)["two_factor"]["challenge"]
+    r = other.post("/api/auth/two-factor", json={"challenge": ch, "code": _code(secret, 1), "trust": True})
+    assert r.status_code == 200, r.text
+    dev = other.cookies.get(twofactor.DEVICE_COOKIE)
+    assert dev and twofactor.device_trusted(dev)
+    assert client.post("/api/auth/totp/off", json={"password": PW, "code": codes[0]}).status_code == 200
+    assert not twofactor.device_trusted(dev)
+    _enrol(client)
+    fresh = _stranger(client)
+    fresh.cookies.set(twofactor.DEVICE_COOKIE, dev, path="/api/auth")
+    assert "two_factor" in _login(fresh)
+
+
 def test_recovery_codes_need_second_factor_when_app_on(client):
     """Password + cookie alone cannot mint recovery codes, then use one to turn the app off."""
     secret, codes = _enrol(client)
@@ -240,6 +257,21 @@ def test_recovery_code_with_telegram_only(client, monkeypatch):
     assert r.status_code == 400 and not twofactor.is_on()
 
 
+@pytest.mark.parametrize("app", [False, True])
+def test_unlinking_telegram_drops_recovery_codes_unless_the_app_is_on(client, monkeypatch, app):
+    import asyncio
+    from maxxing.telegram import gateway
+    if app:
+        _enrol(client)
+    config.update_config(telegram={"chat_id": 1, "user_ids": [2], "two_factor": True})
+    config.set_secret("telegram_token", "1:x")
+    monkeypatch.setattr(twofactor, "_send", lambda c: True)
+    twofactor.new_recovery_codes()
+    asyncio.run(gateway.forget())                      # Settings -> Telegram -> unlink
+    assert not twofactor.is_on()
+    assert twofactor.recovery_left() == (twofactor.RECOVERY_N if app else 0)
+
+
 def test_cli_way_out(client, capsys):
     from maxxing import cmd_twofactor
     _enrol(client)
@@ -267,3 +299,13 @@ def test_a_giant_pending_time_does_not_raise(mx):
     config.set_secret("totp", {"pending": RFC_SECRET, "pending_at": int("1" + "0" * 400)})
     now = 1_700_000_015.0
     assert twofactor.totp_confirm(twofactor.totp_at(RFC_SECRET, int(now // 30)), now) is None
+
+
+def test_confirm_never_replaces_an_active_app(mx):
+    """An enrolment started before the app was turned on (two tabs: the route's "already on" check is passed by both)
+    cannot replace it: that would skip /totp/off's rule (password + a code of the current app)."""
+    config.set_secret("totp", {"secret": RFC_SECRET, "pending": "JBSWY3DPEHPK3PXP", "pending_at": int(time.time())})
+    assert twofactor.totp_confirm(_code("JBSWY3DPEHPK3PXP")) is None
+    assert config.load_secrets()["totp"]["secret"] == RFC_SECRET
+    with pytest.raises(twofactor.AlreadyOn):
+        twofactor.totp_begin()

@@ -237,6 +237,17 @@ def test_keycheck_scrub_url_encoded_value():
         assert shown not in out and "[hidden]" in out and "401" in out, out
 
 
+
+def test_keycheck_scrub_json_escaped_and_lowercase_percent_encoded_value():
+    value = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    chunks = {value[i:i + 5] for i in range(len(value) - 4)}
+    escaped = json.dumps({"secret": value}).replace("/", "\\/")                    # PHP json_encode: "\/"
+    lower = "".join(c if c.isalnum() else "%%%02x" % ord(c) for c in value)      # %2f, not %2F
+    for text in (escaped, f"GET /?k={lower} 401"):
+        out = keychecks._scrub(text, value)
+        assert not any(c in out for c in chunks) and "[hidden]" in out, out
+
+
 def test_key_check_api(client, mx):
     vault.put("API_TOKEN", "tok_abc_secret_9")
     assert client.put("/api/secrets/NOPE/check", json={"command": "true"}).status_code == 404
@@ -263,3 +274,17 @@ def test_agents_never_set_or_run_key_checks(client, topic, mx, monkeypatch, caps
     capsys.readouterr()
     assert cli.main(["agents", "check", "--json"]) in (0, 1)
     assert json.loads(capsys.readouterr().out)["path"] == A                 # its own report only
+
+
+def test_keycheck_scrub_twice_escaped_uppercase_escaped_and_folded_value():
+    value = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"                   # AWS's documentation example
+    chunks = {value[i:i + 12] for i in range(len(value) - 11)}
+    twice = json.dumps(json.dumps({"k": value}).replace("/", "\\/"))   # PHP json_encode, then escaped again
+    for text in (f"body {twice} 401", f"{value[:20]}\n{value[20:]}\n401",  # folded by the output
+                 f"> key {value[:20]}\n> {value[20:]}\n401"):            # written in two parts
+        out = keychecks._scrub(text, value)
+        assert not any(c[:8] in out for c in chunks) and "401" in out, out
+    accented = "p\xe9" + value
+    java = json.dumps(accented)[1:-1].replace("\\u00e9", "\\u00E9")      # Jackson, .NET: upper-case escapes
+    assert keychecks._scrub(f'{{"k": "{java}"}} 401', accented) == '{"k": "[hidden]"} 401'
+    assert keychecks._scrub("GET /x?a=1 HTTP/1.1\nwJalrXUtnFE 401", value) == "GET /x?a=1 HTTP/1.1\nwJalrXUtnFE 401"

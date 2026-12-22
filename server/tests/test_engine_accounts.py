@@ -487,3 +487,52 @@ def test_a_new_account_never_takes_the_name_of_another(mx, capsys):
             um.patch.object(accounts, "use", lambda e, i: (_ for _ in ()).throw(AssertionError("used"))):
         assert cli.main(["engines", "accounts", "use", "claude-code", "Work"]) == 2
     assert "a_x, a_y" in capsys.readouterr().err
+
+
+@pytest.fixture
+def utc_server():
+    """The server's own clock in UTC, so a workspace zone that differs from it shows."""
+    import os
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    yield
+    if previous is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = previous
+    time.tzset()
+
+
+def test_the_cli_tells_when_a_limit_ends_in_the_workspace_time_zone(mx, capsys, utc_server):
+    import argparse
+    from datetime import datetime
+
+    from maxxing import cmd_engines
+    _two()
+    config.update_config(timezone="Asia/Tokyo")
+    until = time.time() + 3600
+    accounts.mark_limited("claude-code", until)
+    capsys.readouterr()
+    assert cmd_engines._accounts(argparse.Namespace(words=["claude-code"], json=False)) == 0
+    out = capsys.readouterr().out
+    tokyo = datetime.fromtimestamp(until, crons.tz()).strftime("%H:%M")
+    utc = time.strftime("%H:%M", time.gmtime(until))
+    assert f"limit reached, back at {tokyo}" in out and utc not in out
+
+
+def test_the_switch_note_tells_the_hour_in_the_workspace_time_zone(client, topic, mx, monkeypatch, utc_server):
+    """The turn's runner runs with the server's clock (UTC here): the "back at" hour of its note is the workspace's."""
+    from datetime import datetime
+    ids = _two()
+    accounts.use("claude-code", ids["Account 1"])
+    config.update_config(timezone="Asia/Tokyo")
+    until = time.time() + 7200
+    accounts.mark_limited("claude-code", until)
+    _limit_on(mx, monkeypatch)
+    sid = client.post("/api/sessions", json={"path": topic, "message": "Hello NOTOOL"}).json()["id"]
+    wait_idle(client, sid)
+    tokyo = datetime.fromtimestamp(until, crons.tz()).strftime("%H:%M")
+    utc = time.strftime("%H:%M", time.gmtime(until))
+    note = next(n for n in _notes(client, sid) if "reached its usage limit" in n)
+    assert f"back at {tokyo}" in note and utc not in note, note

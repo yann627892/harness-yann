@@ -154,7 +154,7 @@ export type AgentTrigger = { id: string; kind: 'feed' | 'agent'; enabled: boolea
 export type AgentChainOn = 'ok' | 'error' | 'any'
 export type AgentTriggerInput = Partial<AgentTrigger>
 type AgentThreadKind = 'note' | 'run' | 'result' | 'skip' | 'approval' | 'review'
-export type AgentMessage = { id: string; at: number; kind: AgentThreadKind; text: string; trigger?: string; source?: string; session?: string; ok?: boolean; cost?: number; reason?: string; /** run: the thread message it answers (its session went on) */ reply_to?: string; /** approval / its note: the request id */ approval?: string; /** note of an approval: allow, deny, timeout, expired */ status?: string; /** run: the files sent with it (absolute paths) */ attachments?: string[]; /** run: typed by the owner (page, Telegram) */ owner?: boolean; /** run: it started a new conversation */ chat?: 'new'; /** result: the tools its turn used (the last 40), how many in all, its model and duration */ tools?: AgentStep[]; tools_total?: number; model?: string; duration_ms?: number; /** note of a change: the files changed, and what changed (a role proposal applied...) */ files?: string[]; detail?: string; /** its text was cut: its whole length */ cut?: number; /** run of the owner: waits for the run that holds the budget */ waiting?: boolean; /** run of the owner: a voice message sent directly (its recording; `text` = its transcript once heard) */ voice?: string[]; /** its voice message could not be transcribed */ voice_error?: string; /** review: the request id (`maxxing agents ask`), its answer buttons, text excerpts of its files, the owner's answer */ review?: string; options?: string[]; excerpts?: Record<string, string>; choice?: string; comment?: string; expires?: number }
+export type AgentMessage = { id: string; at: number; kind: AgentThreadKind; text: string; trigger?: string; source?: string; session?: string; ok?: boolean; cost?: number; reason?: string; /** run: the thread message it answers (its session went on) */ reply_to?: string; /** approval / its note: the request id */ approval?: string; /** note of an approval: allow, deny, timeout, expired */ status?: string; /** run: the files sent with it (absolute paths) */ attachments?: string[]; /** run: typed by the owner (page, Telegram) */ owner?: boolean; /** run: it started a new conversation */ chat?: 'new'; /** result: the tools its turn used (the last 40), how many in all, its model and duration */ tools?: AgentStep[]; tools_total?: number; model?: string; duration_ms?: number; /** note of a change: the files changed, and what changed (a role proposal applied...) */ files?: string[]; detail?: string; /** its text was cut: its whole length */ cut?: number; /** run of the owner: waits for the run that holds the budget */ waiting?: boolean; /** run of the owner: a voice message sent directly (its recording; `text` = its transcript once heard) */ voice?: string[]; /** its voice message could not be transcribed */ voice_error?: string; /** its transcript when the owner also typed words (`text` keeps them; '' until transcribed) */ heard?: string; /** review: the request id (`maxxing agents ask`), its answer buttons, text excerpts of its files, the owner's answer */ review?: string; options?: string[]; excerpts?: Record<string, string>; choice?: string; comment?: string; expires?: number }
 /** A review request of an agent (GET /api/agents/{p}/{t}/{a}/reviews). */
 export type AgentReview = { id: string; at: number; expires: number; question: string; files: string[]; excerpts: Record<string, string>; options: string[]; status: 'pending' | 'answered' | 'cancelled' | 'expired'; choice?: string | null; comment?: string | null; done_at?: number | null; by?: string | null }
 /** A tool a turn of an agent used, as kept in its thread. */
@@ -168,6 +168,7 @@ export type AgentSandboxStatus = { ok: boolean; missing: string[] }
 export type AgentImportResult = Agent & { ignored: string[] }
 /** An agent = a folder projects/<p>/topics/<t>/agents/<name>/ (CLAUDE.md = its role, memory.md, agent.json). */
 export type Agent = {
+  model_engine?: string
   /** answer of a save only: its first outside source (webhook, feed, mailbox) turned its sandbox on */
   sandbox_auto?: boolean
   /** projects/<p>/topics/<t>/agents/<name>: also a session path */
@@ -373,6 +374,7 @@ export type AgentInput = {
   avatar?: Partial<AgentAvatar>
   enabled?: boolean
   model?: string
+  model_engine?: string
   permission_mode?: '' | PermissionMode
   allowed_tools?: string[]
   disallowed_tools?: string[]
@@ -491,6 +493,7 @@ type SessionCopy = {
 export type AgentRoleVersion = { version: number; at: number; by: string; why: string; chars: number }
 /** A tool call an agent waits on (agents with `approvals`): Allow / Deny in the session. */
 export type Approval = {
+  questions?: { prompt: string; multi: boolean; text: boolean; options: { label: string; description: string }[] }[]
   id: string
   session: string
   agent_path: string
@@ -507,7 +510,7 @@ export type Approval = {
   summary: string
   at: number
   expires: number | null
-  status: 'pending' | 'allow' | 'deny' | 'timeout' | 'expired'
+  status: 'pending' | 'allow' | 'deny' | 'answer' | 'timeout' | 'expired'
   message: string
   decided_at: number | null
   /** The input was too long to keep whole: only Deny (the server refuses Allow). */
@@ -753,7 +756,7 @@ export type ImportResult = {
 }
 
 /* ---------------------------------------------------------------- Trash */
-export type TrashKind = 'file' | 'folder' | 'topic' | 'project' | 'session' | 'previous_versions'
+export type TrashKind = 'file' | 'folder' | 'topic' | 'project' | 'session' | 'attachments' | 'previous_versions'
 export type TrashItem = { id: string; kind: TrashKind; name: string; original: string; at: number; size: number; sessions: number; restorable: boolean }
 export type TrashList = { items: TrashItem[]; keep_days: number }
 export type TrashRestoreResult = { ok: boolean; kind: TrashKind; restored_to: string; sessions: number }
@@ -962,6 +965,8 @@ export type DevicesStatus = {
   /** download targets this server can hand out (linux-amd64, …, android) */
   available: string[]
   latest: string
+  /** the ready-to-run Mac app can be built (a Harness Link 0.4.0 or later for Apple Silicon is published) */
+  mac_app?: boolean
   devices: Device[]
   invites: { os: string; expires_at: number }[]
   asks: DeviceAsk[]
@@ -1161,6 +1166,16 @@ export type Settings = {
   memory_max_lines: number
   /** Archived sessions untouched for this many days go to the trash on the nightly pass (0 = never, default 90). */
   archive_keep_days: number
+  /** Settings -> Attachments (server/maxxing/attachments.py): off by default. */
+  attachments_cleanup?: boolean
+  /** hours after their transcription that voice recordings are deleted (0 = once their turn ended) */
+  attachments_voice_hours?: number
+  /** hours after which pictures are re-encoded lighter at the same path */
+  attachments_image_hours?: number
+  /** days after which videos, archives and big files are deleted */
+  attachments_big_days?: number
+  /** what a big file is, in MB */
+  attachments_big_mb?: number
   /** Parts of the line under each answer that are hidden (every browser of the installation). */
   result_line_hidden?: ResultField[]
   /** Settings -> About: hide the donation links of What's new and Feedback (every browser). */
@@ -1190,6 +1205,8 @@ export type MemoryReview = { mode: 'auto' | 'ask' | 'off'; items: MemoryReviewIt
 export type MemoryInfo = { max_lines: number; max_bytes?: number; files: MemoryFile[] }
 export type TokenCounts = { input: number; output: number; cache_read: number; cache_write: number; total: number; cost_usd: number; turns: number; sessions: number }
 export type TokenStats = {
+  facets?: Record<string, string[]>
+  models?: (TokenCounts & { model: string })[]
   totals: TokenCounts
   projects: (TokenCounts & { name: string })[]
   topics: (TokenCounts & { path: string })[]
@@ -1223,8 +1240,18 @@ export type SecretPutBody = { value?: string; note?: string; expose?: boolean; t
 /** `seen`: marked as seen - it does not count in the sidebar until it changes or for 24 h. */
 /** `text`: one short sentence; `detail`: the rest (a raw error, what to do), folded under it. */
 export type HealthIssue = { level: 'info' | 'warn' | 'error'; code: string; text: string; detail?: string; id?: string; seen?: boolean }
+/** One measure of the health: ok = a recent check succeeded, warn = degraded, error = a real failure, unknown = not
+ *  measured, never verified, or off (`enabled` false: it does not count). */
+export type HealthCheck = { status: 'ok' | 'warn' | 'error' | 'unknown'; checked_at: number | null; reason: string; enabled: boolean }
+export type HealthCheckId = 'disk' | 'memory' | 'cpu' | 'services' | 'engine' | 'telegram' | 'backup' | 'crons' | 'logins'
 export type Health = {
   ok: boolean
+  /** the worst of the enabled checks (error > warn > unknown > ok), seen issues included; absent on older servers */
+  status?: HealthCheck['status']
+  checks?: Partial<Record<HealthCheckId, HealthCheck>>
+  /** the engine whose sign-in `claude_auth` is about (its historical name) */
+  engine_id?: string
+  engine_label?: string
   issues: HealthIssue[]
   /** null when the server could not read /proc/stat */
   cpu_pct: number | null
@@ -1353,7 +1380,19 @@ export type UsagePayload = {
   retry_at?: number
   /** The active engine and what pays its default model: provider "claude" = the plan above; "openrouter" = the credits
    *  of its key (`quota`, dollars). */
-  engine?: { id: string; label: string; model: string; provider: string; provider_label: string; quota: { used: number; limit: number | null; remaining: number | null } | null }
+  engine?: { id: string; label: string; model: string; provider: string; provider_label: string; plan_usage?: { windows: (UsageWindow & { minutes: number | null })[]; plan: string; seen_at: number } | null; /** false: a plan whose usage nothing tells (no reading, never "0 %") */ plan_readable?: boolean; balances?: Balance[]; quota: { used: number; limit: number | null; remaining: number | null } | null }
+}
+
+/** GET /api/stats/plans: the plan usage of another engine's subscription (ChatGPT for Codex), signed in to it only.
+ *  `windows`: what its last turn printed (minutes 300 = 5 h, 10080 = week, 43200 = 30 days); [] before the first turn. */
+export type SubscriptionPlan = {
+  id: string
+  label: string
+  engine: string
+  engine_label: string
+  plan: string
+  windows: (UsageWindow & { minutes: number | null })[]
+  seen_at: number | null
 }
 
 /* ---------------------------------------------------------------- Docs */
@@ -2050,7 +2089,7 @@ export type BrowserOwner = {
 }
 
 /** Settings -> System -> Disk space (GET /api/system/cleanup): what Harness can free by itself, measured only. */
-export type CleanupPartId = 'leftovers' | 'caches' | 'journal' | 'apt' | 'previews' | 'trash'
+export type CleanupPartId = 'leftovers' | 'caches' | 'journal' | 'apt' | 'previews' | 'trash' | 'attachments'
 interface CleanupPart {
   id: CleanupPartId
   bytes: number
@@ -2196,14 +2235,20 @@ export type Engine = {
 /** ONE active engine for the whole of Harness; `default`: the engine of an installation that never chose. */
 export type EnginesState = { active: string; default: string; engines: Engine[]; problems?: Record<string, string>; fallback?: string[] }
 /** GET /api/engines/{id}/impact: what a switch to it would refuse. */
-export type EngineImpact = { engine: string; plan_sessions: number; agents: number; agents_boxed: number; modes: string[]; aside: boolean }
+export type EngineImpact = { engine: string; plan_sessions: number; agents: number; agents_boxed: number; agent_issues?: Record<string, number>; modes: string[]; aside: boolean }
 /** GET /api/engines/models: the chat's list for the active engine (its own models, then the favourites). */
 export type ChatModel = { id: string; label?: string; provider: string; base: boolean; missing: string; free: boolean; context_window?: number | null }
 export type ChatModels = { engine: string; label: string; default: string; models: ChatModel[] }
 /** GET /api/engines/{id}/catalog: every model it could run, by provider (favourites). */
 export type EngineCatalog = { engine: string; groups: { provider: string; label: string; connected: boolean | null; models: { id: string; name: string; free: boolean }[] }[] }
 /** GET /api/providers (Settings -> Providers). */
+export type Balance = {
+  ref: string; scope: 'account' | 'key'; amount: number; currency: string; at: number; stale: boolean
+  low: number; critical: number; level: number; limit?: number; granted?: number | null; paid?: number | null
+}
+
 export type Provider = {
+  balances?: Balance[]
   id: string
   label: string
   kind: 'subscription' | 'key'
@@ -2338,3 +2383,15 @@ export type HubEvent = { at: number; action: string; account: string; detail: st
 export type HubOrgBody = { name?: string; domain?: string; brand_name?: string; limits?: Partial<HubLimits>; features?: Partial<Record<HubFeature, HubRule>>; keys?: string[]; share?: boolean }
 export type HubAccountBody = { id: string; name?: string; password: string; limits?: Partial<HubLimits>; features?: Partial<Record<HubFeature, boolean>>; claude?: 'own' | 'org' }
 export type HubAccountEdit = { name?: string; limits?: Partial<HubLimits>; features?: Partial<Record<HubFeature, boolean>>; claude?: 'own' | 'org' }
+
+/** GET /api/attachments: the size of each attachments folder (owner path: a topic, an agent, a group, '' = root). */
+export interface AttachmentsInfo {
+  attachments_cleanup: boolean
+  attachments_voice_hours: number
+  attachments_image_hours: number
+  attachments_big_days: number
+  attachments_big_mb: number
+  usage: { total: number; files: number; owners: { path: string; bytes: number; files: number }[] }
+  last: { at: number; unsent: number; voice: number; pictures: number; big: number; archived: number; freed: number } | null
+  first_done: boolean
+}

@@ -14,6 +14,8 @@ Stdlib only: imported by the turn runner (through spawn).
 from __future__ import annotations
 
 import json
+import math
+import threading
 import time
 import urllib.request
 
@@ -208,7 +210,34 @@ def engine_env(cfg: dict, engine: str, model: str = "", agent: bool = False) -> 
     return out
 
 
+def confirmed_plan(cfg: dict, engine: str, model: str) -> bool:
+    """Require positive evidence before relaxing a built-in allowance. Usage can infer a plan by
+    elimination, but a missing API key or an unknown price is never enough here."""
+    from maxxing import engines
+    via = engines.provider_of(model)
+    if via:
+        return bool((get(via) or {}).get("plan") and key_value(cfg, via))
+    signed = getattr(engines.module(engine), "subscription_signed_in", None)
+    return bool(callable(signed) and signed())
+
+
 def billing(cfg: dict, engine: str, model: str = "", agent: bool = False) -> str:
+    return _payer(cfg, engine, model, agent)[0]
+
+
+def billing_source(cfg: dict, engine: str, model: str, agent: bool) -> tuple[str, dict]:
+    """Only attach a vault revision when this turn actually uses the selected provider key."""
+    from maxxing import vault
+    pid, selected = _payer(cfg, engine, model, agent)
+    payer = get(pid)
+    funding = "unknown"
+    if payer:
+        funding = "subscription" if payer.get("plan") or payer["kind"] == "subscription" else "api"
+    ref = vault.connection_ref(chosen_key(cfg, pid)) if selected else ""
+    return pid, {"funding": funding, "key": ref or "unknown"}
+
+
+def _payer(cfg: dict, engine: str, model: str = "", agent: bool = False) -> tuple[str, bool]:
     """Who pays a turn of `engine` on `model` (Settings -> Usage, subscription / API cost): the id of the key provider
     it goes through, else the engine's subscription id (Claude, ChatGPT: its own sign-in), else "" (unknown).
     The same choice as engine_env: a `provider/...` model goes through that provider's key; a vendor key the engine
@@ -220,26 +249,58 @@ def billing(cfg: dict, engine: str, model: str = "", agent: bool = False) -> str
     sub_id = str(sub.get("id") or "") if isinstance(sub, dict) else ""
     via = engines.provider_of(model)
     if via and (get(via) or {}).get("kind") == "key" and key_value(cfg, via):
-        return via
+        return via, True
     env = engine_env(cfg, engine, model, agent)
     # a variable shared by an API and its plan (ZHIPU_API_KEY: zai, zai-coding-plan) is paid by the one whose key it holds
     used = [p["id"] for p in for_engine(engine)
             if p["kind"] == "key" and env.get(p["env"]) and env.get(p["env"]) == key_value(cfg, p["id"])]
     if not sub_id:
-        return used[0] if used else ""
+        return (used[0], True) if used else ("", False)
     if sub_id == "claude":
         s = config.load_secrets()
         if s.get("anthropic_api_key") and not s.get("claude_oauth_token"):
-            return "anthropic"
-        return sub_id
+            return "anthropic", False
+        return sub_id, False
+    # an engine whose credential says its mode (Codex: auth.json): decided by that mode, never by a login check that
+    # may time out - its plan's sign-in is used over any key (the vault key reaches it only without an auth.json)
+    plan = getattr(mod, "subscription_signed_in", None)
+    if callable(plan):
+        try:
+            if plan():
+                return sub_id, False
+            own = own_key(engine)
+            if own:                      # signed in with an API key of its own (`codex login --with-api-key`)
+                return own, False
+        except Exception:  # noqa: BLE001 - its credential unreadable: the key it got, else its plan
+            pass
+        return (used[0], True) if used else (sub_id, False)
     signed = getattr(mod, "signed_in", None)
     if used and callable(signed):
         try:
             if not signed():
-                return used[0]
+                return used[0], True
         except Exception:  # noqa: BLE001 - its sign-in unreadable: its plan, as before
             pass
-    return sub_id
+    return sub_id, False
+
+
+def own_key(engine: str) -> str:
+    """The vendor key provider an engine pays when it is signed in by itself with an API key (Codex: an auth.json
+    holding OPENAI_API_KEY and no ChatGPT tokens) -> "openai"; "" otherwise. Read from the credential's mode (whether
+    a key is there, never its value), not from a login check."""
+    from maxxing import engines
+    mod = engines.module(engine)
+    plan, auth = getattr(mod, "subscription_signed_in", None), getattr(mod, "_auth_file", None)
+    if not (callable(plan) and callable(auth)) or plan():
+        return ""
+    try:
+        d = json.loads(auth().read_text())
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if not (isinstance(d, dict) and d.get("OPENAI_API_KEY")):
+        return ""
+    own = [p["id"] for p in for_engine(engine) if p["kind"] == "key" and not (p.get("anthropic") or p.get("openai"))]
+    return own[0] if own else ""
 
 
 def cli_model(engine: str, model: str) -> str:
@@ -269,6 +330,21 @@ def missing_for(cfg: dict, engine: str, model: str) -> str:
 
 # ---- remaining usage ------------------------------------------------------------------------------------------------
 _cache: dict[str, tuple[float, dict | None]] = {}
+_usage_locks: dict[str, threading.Lock] = {}
+_usage_locks_guard = threading.Lock()
+
+
+def _finite(v: object) -> float | None:
+    """A JSON number as a finite float, else None: a text or an object (the client formats numbers), a bool, NaN /
+    Infinity (json.loads reads them, and 1e400 as inf: strict JSON encoders refuse them), an integer past the float
+    range."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def openrouter_usage(key: str, max_age_s: float = 120) -> dict | None:
@@ -276,13 +352,24 @@ def openrouter_usage(key: str, max_age_s: float = 120) -> dict | None:
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < max_age_s:
         return hit[1]
+    with _usage_locks_guard:
+        lock = _usage_locks.setdefault(key, threading.Lock())
+    with lock:                                   # one request in flight per key: the others wait for its reading
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < max_age_s:
+            return hit[1]
+        return _openrouter_read(key)
+
+
+def _openrouter_read(key: str) -> dict | None:
+    """GET /api/v1/key of OpenRouter, its reading cached (None too: offline, revoked key)."""
     out = None
     try:
         req = urllib.request.Request("https://openrouter.ai/api/v1/key", headers={"Authorization": f"Bearer {key}"})
         with urllib.request.urlopen(req, timeout=8) as r:
             d = (json.loads(r.read()) or {}).get("data") or {}
-        out = {"used": float(d.get("usage") or 0), "limit": d.get("limit"),
-               "remaining": d.get("limit_remaining"), "free_tier": bool(d.get("is_free_tier"))}
+        out = {"used": _finite(d.get("usage")) or 0.0, "limit": _finite(d.get("limit")),
+               "remaining": _finite(d.get("limit_remaining")), "free_tier": bool(d.get("is_free_tier"))}
     except Exception:  # noqa: BLE001 - offline, revoked key: nothing shown
         out = None
     _cache[key] = (time.time(), out)

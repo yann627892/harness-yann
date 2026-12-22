@@ -58,7 +58,7 @@ switch to turn it off and on. Open a row to see:
 - **The last calls** (the last 50 are kept): time, a summary (*Sale: 49.00 EUR*, *push on main*), the result, how
   long it took; open one to read what was received and what the command printed; **Replay** runs it again with the
   same request (after you fixed the script, for example). A call that a filter left out shows as *Ignored*;
-- **The data** of a webhook that stores it: the last rows, a 7-day count, **Download CSV**;
+- **The data** of a webhook that stores it: the last rows, a 7-day count, **Download CSV** (times in the workspace time zone, with their UTC offset, e.g. `2026-10-25T02:30:00+01:00`);
 - **Send a test**: a realistic example of what the service sends (a Stripe sale, a GitHub push...), so you see the
   webhook work before the service calls it. A test really runs the action: a test of a stored webhook adds a sample
   row, a test of a webhook that calls a URL calls it;
@@ -101,7 +101,7 @@ NFC tag can start the Shortcut or the task. Harness gives you the exact steps fo
 ## Good to know
 
 - **Limits**: a body of 1 MB by default (up to 50 MB per webhook, 20 MB for a phone), 20 files, 120 calls a minute per
-  webhook (then `429`). Calls run one at a time by default; when 50 are already waiting, the service gets `503`
+  webhook, wrong keys and signatures included (then `429`). Calls run one at a time by default; when 50 are already waiting, the service gets `503`
   with *Retry-After* and sends it again later. A caller that waits for the result waits 30 seconds at most (then
   `504`; the work goes on), and 4 callers can wait at once.
 - **Nothing is lost**: a call is written down before it runs; if the server restarts, it is resumed. A delivery that a

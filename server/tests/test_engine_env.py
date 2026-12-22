@@ -139,6 +139,7 @@ def test_impact_says_what_the_turns_refuse(client, topic, mx):
         assert bool(api._agent_refused("codex", a, cfg)) == (a["name"] in ("web", "edits")), a["name"]
     imp = api.impact("codex")
     assert imp["agents_boxed"] == 2 and imp["agents"] == 0
+    assert imp["agent_issues"] == {"rules": 1, "permissions": 1}
     for m, refused in (("bypass", False), ("sandbox", False), ("acceptEdits", True), ("ask", True), ("plan", True)):
         assert bool(api._mode_refused("codex", m)) == refused, m
 
@@ -232,9 +233,43 @@ def test_the_sidebar_names_what_pays_codex(mx):
     assert health.engine_usage()["provider"] == "openai"     # the selected OpenAI key
     auth.write_text(json.dumps({"OPENAI_API_KEY": None, "tokens": {"access_token": "t"}}))
     assert health.engine_usage()["provider"] == "chatgpt"
+    codex.record_rate_limits({"primary": {"used_percent": 13, "window_minutes": 300},
+                              "secondary": {"used_percent": 16, "window_minutes": 10080}})
+    config.update_config(engine="claude-code")
+    assert "plan_usage" not in health.engine_usage()
+    assert [w["pct"] for w in health.engine_usage("codex")["plan_usage"]["windows"]] == [13, 16]
+    assert health.engine_usage("unknown")["id"] == health.engine_usage()["id"]
+    config.update_config(engine="codex")
     auth.unlink()
+    assert "plan_usage" not in health.engine_usage()
     config.update_config(providers={"openai": {"key": ""}})
     assert health.engine_usage()["provider"] == "chatgpt"    # nothing yet: the plan to sign in to
+
+
+def test_every_plan_says_whether_its_usage_is_readable(mx, monkeypatch):
+    """The sidebar shows any plan like the Claude one: an engine's subscription with its windows (read from its turns,
+    no network call), any window length, the age of the reading; a plan that tells nothing is said, never "0 %"."""
+    from maxxing.engines import codex
+    auth = codex.home() / "codex-home" / "auth.json"
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    auth.write_text(json.dumps({"OPENAI_API_KEY": None, "tokens": {"access_token": "t"}}))
+    config.update_config(engine="codex")
+    row = health.engine_usage()
+    assert row["provider"] == "chatgpt" and row["plan_readable"] is True and row["plan_usage"] is None   # never read
+    codex.record_rate_limits({"primary": {"used_percent": 42, "window_minutes": 43200}})                 # a 30-day plan
+    pu = health.engine_usage()["plan_usage"]
+    assert [(w["minutes"], w["pct"]) for w in pu["windows"]] == [(43200, 42)] and pu["seen_at"]
+    monkeypatch.setattr(codex, "limits", lambda: 1 / 0)
+    row = health.engine_usage()
+    assert row["plan_readable"] is True and row["plan_usage"] is None                                    # never a 500
+    _keys(mx, **{"zai-coding-plan": ("MY_ZAI", "fixture")})
+    model = "zai-coding-plan/glm-sample"
+    eng = next(e for e in ("opencode", "maxxing-code", "codex") if engines.usable(e) and engines.model_fits(e, model))
+    row = health.engine_usage(eng, model)
+    assert row["provider"] == "zai-coding-plan" and row["plan_readable"] is False and "plan_usage" not in row
+    _keys(mx, openrouter=("MY_OR", "fixture"))
+    monkeypatch.setattr(providers, "openrouter_usage", lambda key: None)
+    assert "plan_readable" not in health.engine_usage(eng, "openrouter/vendor/sample")                  # a key, not a plan
 
 
 @pytest.fixture
@@ -357,3 +392,39 @@ def test_an_approved_mcp_json_reaches_other_engines_without_a_claude_json(claude
     (folder / ".claude" / "settings.json").write_text(json.dumps({"enabledMcpjsonServers": ["projecttools"]}))
     out, _ = mcp_bridge.servers(contract.TurnSpec(session="s", cwd=str(folder)), str(folder), "grok")
     assert out.get("projecttools", {}).get("command") == "pt-mcp", out
+
+
+@pytest.mark.parametrize("engine", [e for e in engines.registry() if engines.usable(e)])
+def test_sidebar_follows_each_engines_session_provider(mx, monkeypatch, engine):
+    credits = {"used": 3, "limit": 10, "remaining": 7}
+    monkeypatch.setattr(providers, "openrouter_usage", lambda key: credits)
+    default = health.engine_usage(engine)
+    assert default["id"] == engine and default["quota"] is None
+    assert default["provider"] == (engines.provider_of(default["model"]) or
+                                   engines.module(engine).SUBSCRIPTION["id"])
+    _keys(mx, openrouter=("TEST_ROUTER", "fixture"))
+    for provider in providers.for_engine(engine):
+        model = provider["id"] + "/sample"
+        if provider["kind"] != "key" or not engines.model_fits(engine, model):
+            continue
+        row = health.engine_usage(engine, model)
+        assert row["provider"] == provider["id"] and row["model"] == model
+        assert row["quota"] == (credits if provider["id"] == "openrouter" else None)
+        assert "plan_usage" not in row
+
+
+def test_sidebar_api_overrides_default_provider_and_does_not_borrow_plan(client, monkeypatch):
+    config.update_config(engine="codex", engines={"codex": {"model": "openrouter/vendor/sample"}})
+    monkeypatch.setattr(providers, "openrouter_usage", lambda key: None)
+
+    def read(**params):
+        return client.get("/api/usage", params=params).json()["engine"]
+
+    assert read()["provider"] == "openrouter"
+    assert read(model="gpt-5")["provider"] == "chatgpt"
+    assert read(engine="claude-code", model="sonnet")["provider"] == "claude"
+    for prefix in ("chatgpt", "claude"):
+        row = read(engine="opencode", model=prefix + "/custom")
+        assert row["provider"] == "openrouter" and "plan_usage" not in row
+    config.set_secrets({"anthropic_api_key": "fixture", "claude_oauth_token": ""})
+    assert read(engine="claude-code")["provider"] == "anthropic"

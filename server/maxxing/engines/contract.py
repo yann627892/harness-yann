@@ -128,8 +128,9 @@ def result(ok: bool, *, stop_reason: str = "", cost_usd: float | None = None, th
 
 
 def _int(v: Any) -> int:
+    """A count >= 0: a negative token count would lower the cost of a turn and its budget would never stop it."""
     try:
-        return int(v or 0)
+        return max(int(v or 0), 0)
     except (TypeError, ValueError, OverflowError):
         return 0
 
@@ -187,10 +188,20 @@ def summary(name: str, kind: str, inp: dict, server: str = "") -> str:
 def tool_use(id: str, name: str, kind: str, inp: dict | None = None, *, server: str = "", paths: Iterable[str] = (),
              summary_text: str = "", input_lines: dict | None = None, sub: bool = False) -> dict:
     """A tool call. `kind` outside TOOL_KINDS becomes "other"."""
+    from maxxing.sessions import clip           # lazy: the helper programs of the engines import this module
     inp = inp if isinstance(inp, dict) else {}
     kind = kind if kind in TOOL_KINDS else "other"
+    clipped_here = False
+    if input_lines is None:                     # this driver did not clip (only claude_code does): the journal
+        new, clipped = clip.clipped_input(inp)  # never carries a whole file - clipping again an input already
+        clipped_here = new is not inp           # clipped would only shorten its marker and lose the real counts
+        inp = new
+        if clipped:
+            input_lines = clipped
     out = ev("tool_use", id=str(id or ""), name=str(name or ""), kind=kind, input=inp,
              summary=summary_text or summary(str(name or ""), kind, inp, server))
+    if clipped_here:                            # even when only an edit of `edits` was cut (no input_lines): the
+        out["mx_clipped"] = True                # log compaction (clip.clip_event) does not clip it again
     if server:
         out["server"] = server
     files = [str(p) for p in paths if isinstance(p, str) and p]
@@ -341,6 +352,7 @@ class TurnSpec:
     #                                      {"mcpServers": {name: {command, args?, env?} | {type, url, headers?}}}:
     #                                      read them with `mcp_servers(spec)`
     mcp_strict: bool = False             # only those servers (False: the ones the user configured for the engine too)
+    question_context: dict | None = None  # interactive turns only, independent of tool permissions
     approval_tool: str = ""              # the MCP tool (`mcp__server__tool`) the engine calls before a tool that is
     #                                      not pre-allowed ("" = the turn does not ask)
     tools_free: list[str] = field(default_factory=list)  # tool rules that never ask in this turn (an agent's list,
@@ -546,6 +558,9 @@ class Engine:
     id = ""
     label = ""
     plain_prompt = False     # the CLI can read the prompt as plain text when the process does not stay open (no steer)
+    # a message written while background tasks run leaves them running (the engine keeps them across turns); False:
+    # the runner waits for them before writing anything to the process (sessions/runner.py, B2.15)
+    inject_keeps_tasks = False
 
     # -- a turn --
     def launch(self, spec: TurnSpec) -> LaunchPlan:

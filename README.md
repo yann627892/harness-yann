@@ -28,7 +28,7 @@
 
 > ### Unofficial fork of Harness Maxxing
 >
-> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.3.0), this
+> **Not Harness Maxxing, and not maintained by its authors.** Based on upstream `stable` (2.4.0), this
 > fork adds five things:
 >
 > - **Several Anthropic-compatible LLM gateways at once** - OpenCode Zen, OpenCode Go, OpenRouter or a custom
@@ -141,6 +141,7 @@ _Screenshots from the [live demo](https://harness-maxxing.com/demo/) (fake data)
   skills and MCP servers are shared, and the rules of a beta engine hold inside the Sandbox (`maxxing engines`; adapters: `docs/dev/ENGINES.md`);
   several subscription accounts per engine, with an optional automatic switch at the usage limit, and a list of
   engines that carry on when the main one stops.
+- **Usage** tracks plan windows, DeepSeek balances and OpenRouter key limits. Set credit alerts and filter usage by provider, engine, model or key revision. Export the same selection as CSV or JSON.
 - **Jarvis** (optional) - one assistant to talk to who runs Harness: it creates projects and topics, hands work to
   sessions and agents, gets their answers back by itself (work board), gives a morning brief and tidies its memory
   every night (`maxxing jarvis`).
@@ -155,7 +156,7 @@ _Screenshots from the [live demo](https://harness-maxxing.com/demo/) (fake data)
 - **Telegram** - built-in gateway: one thread per open session, the same sessions as the web UI, photos
   and files, voice notes, sign-in alerts.
 - **Voice messages** - mic button in every session and Telegram voice notes, transcribed on your
-  server (Whisper, private and free) or by Groq / OpenAI; a voice mode with a wake word of your choice.
+  server (Whisper, private and free) or through OpenRouter, Groq or OpenAI; a voice mode with a wake word of your choice.
 - **Memory backup** - daily push to a private GitHub repository, whitelist, secret scanner,
   one-click restore, used by the installer to move to a new server.
 - **Dashboard & extensions** - built-in widgets arranged on the grid itself, your own widgets as JSON cards and

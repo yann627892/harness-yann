@@ -24,7 +24,7 @@ skipped when you turn it back on (each agent says how many in its thread).
 itself lives. Agents' runs never show in Sessions: the Agents page has its own list of every agent (its face, its
 topic, a dot for running / waiting for you / to read / failed / off), grouped by project, in the second bar next to
 the sidebar on a computer (see [Sessions](04-sessions.md#layout)). From top to bottom: the **Overview**, then chips on one line that filter by state (**All**, *Waiting for you*, *To read*,
-*Running*, *Active*, *Off*, each with its count; a state no agent is in is hidden). **New agent** sits at the top
+*Running*, *Active*, *Off*, each with its count; a state no agent is in is hidden) and, next to them, a button that folds every project (only their names are left) or unfolds them all, as in Sessions. **New agent** sits at the top
 right of the page (its **▾** holds **New group**); the **🔍** facing the list's title filters the agents by name, and
 **Ctrl/⌘+K** finds an agent or a group from anywhere. In the Sessions list, a topic's agents show **under its row**: their
 face, their name and a dot when one works, waits for you, has something to read or failed (the ones that need you
@@ -158,9 +158,9 @@ answers you, and the message of a run you reply to shows as a card on top of it.
   memory. A run of the agent (a schedule, a webhook) is one turn and is never summarized.
 - **The box works like a session's**: the model and the intelligence are picked under it (they change the next turns
   of the conversation, or start the next one with them), `/` opens the same menu (`/model`, `/effort`, `/new`,
-  `/compact` and the skills of its topic), and the microphone sends a **voice message** directly when **Send voice
-  messages right away** is on (Settings -> Voice, the default): the recording shows at once, its words appear under it
-  once transcribed. Off, the words are put in the box for you to check first.
+  `/compact` and the skills of its topic), and the microphone records a **voice message** when **Send recordings as
+  voice messages** is on (Settings -> Voice, the default): it waits in the box beside the files and goes with the
+  message; its words appear under it once transcribed. Off, the words are put in the box for you to check first.
 - **In the conversation, the agent manages itself** (see [Who changes an agent](#who-changes-an-agent)): ask it to
   remember something, rewrite its role, add a schedule or stop a webhook, and it does it; what it changed of itself
   shows in green (**Memory updated**, **Changed its role**). A change of its safety settings shows up as a card to
@@ -325,6 +325,20 @@ request you allow or deny); you set it directly.
 The server runs it once a day (30 s at most, exit code 0 = it works); a failure posts one notification naming the
 agents that use the key, and the next success ends it. `maxxing keys check [NAME]` runs them now. Only you set a
 check: an agent's turn cannot.
+
+## Switching engines
+
+In the agent's settings, **Default** follows the active engine. Choose a model for runs and, optionally,
+a different one for your conversation. Harness remembers these choices for each engine. For example, an
+existing Sonnet agent uses the Codex default until you choose a Codex model. Switching back restores Sonnet.
+
+Before switching, check the affected agents in Settings -> Engine. Open an agent's profile to see why it
+cannot run. A missing provider key, unsupported approvals or tool restrictions can block it. For unattended
+runs, you can explicitly configure a compatible fallback engine. Each attempt checks the agent's protections.
+
+Agents can run on a confirmed subscription with no per-turn price. Usage may still show an estimate.
+The daily dollar limit applies again on metered routes. A budget blocks an API call whose price is unknown.
+Run frequency, timeouts and safety rules still apply.
 
 ## When an agent needs you
 
@@ -506,8 +520,8 @@ You, and the agent when **you** ask it in its conversation.
   --remove`), add webhooks and feed triggers, switch itself off and change its other settings (`maxxing agents set
   <agent> FIELD=VALUE`: name, model, Telegram, limits such as **New conversation after**). Only on itself: never
   another agent, never a new one. A lasting rule you give it goes in its role with `maxxing agents teach`.
-- **A rule for good, from anywhere.** `maxxing agents teach <agent> "Never post on Sundays"` adds a dated line under
-  **Owner's rules** in its role (`--section NAME` for another section), from any session or from its conversation,
+- **A rule for good, from anywhere.** `maxxing agents teach <agent> "Never post on Sundays"` adds a line dated (day in the time zone of
+  Settings -> General) under **Owner's rules** in its role (`--section NAME` for another section), from any session or from its conversation,
   never from its runs. Each change of the role (a rule taught, a proposal applied, a restore) keeps the role it
   replaced: the last 20 versions, under **History** next to **Its role** on its Profile, or `maxxing agents
   role-history <agent>` and `role-restore <agent> N`. It shows in green in its conversation: **Changed its role**.

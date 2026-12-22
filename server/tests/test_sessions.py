@@ -505,6 +505,130 @@ def test_dead_runner_out_of_memory_says_so(client, topic, monkeypatch):
     assert spawn.unit_end_reason("maxxing-deadbeef") == "oom"
 
 
+def test_a_queue_left_by_a_dead_turn_runs_again(client, topic, monkeypatch):
+    """#305: a turn that dies with messages waiting (crash, OOM, kill) leaves them queued with nothing ever
+    to run them - the repair starts a runner for them instead of waiting for a new message. A spawn that
+    keeps failing is tried a bounded number of times, then the error state is the truth (no spawn storm)."""
+    from maxxing.sessions import service
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="running", spawned_at=time.time() - 3600, pid=None,
+                 queue=[{"text": "one", "attachments": []}, {"text": "two", "attachments": []}])
+    spawned = []
+    # a spawn that fails: _spawn clears the start grace (spawned_at), as the real one does on an error
+    monkeypatch.setattr(service, "_spawn", lambda sid: spawned.append(sid) or store.update(sid, spawned_at=None))
+    got = client.get(f"/api/sessions/{s['id']}").json()          # the read repairs the session
+    assert got["state"] == "error" and spawned == [s["id"]]      # ...and starts a runner for its queue
+    m = store.read(s["id"])
+    assert m["respawn_attempts"] == 1 and len(m["queue"]) == 2   # one try used, its messages still there
+    for _ in range(service.RESPAWN_MAX - 1):                     # the spawn failed: the next reads try again
+        client.get(f"/api/sessions/{s['id']}")
+    assert len(spawned) == service.RESPAWN_MAX
+    client.get(f"/api/sessions/{s['id']}")
+    assert len(spawned) == service.RESPAWN_MAX                    # the cap: a spawn that keeps failing stops
+
+
+def test_a_repair_spawn_that_started_is_not_redone(client, topic, monkeypatch):
+    """A repair spawn that worked (unit started, its runner not holding the run lock yet) is not done again by
+    the next reads of the session (UI poll, list, another tab): one runner, one try counted."""
+    import threading
+    from maxxing.sessions import service, spawn
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="running", spawned_at=time.time() - 3600, pid=None,
+                 queue=[{"text": "one", "attachments": []}])
+    started = []
+    monkeypatch.setattr(spawn, "start", lambda sid: started.append(sid) or "maxxing-unit")
+    monkeypatch.setattr(spawn, "unit_end_reason", lambda u: None)
+    for _ in range(3):
+        client.get(f"/api/sessions/{s['id']}")
+    m = store.read(s["id"])
+    assert len(started) == 1 and m["respawn_attempts"] == 1 and m["state"] == "error"
+    # the same with reads in parallel, all of them having seen the dead turn before any repairs it
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="running", spawned_at=time.time() - 3600, pid=None,
+                 queue=[{"text": "one", "attachments": []}])
+    started.clear()
+    gate = threading.Barrier(4)
+    monkeypatch.setattr(spawn, "unit_end_reason", lambda u: (gate.wait(10), None)[1])
+    stale = store.read(s["id"])
+    ts = [threading.Thread(target=service._effective, args=(dict(stale),)) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join(10) for t in ts]
+    assert len(started) == 1 and store.read(s["id"])["respawn_attempts"] == 1
+
+
+def test_a_surplus_runner_keeps_the_error_of_the_turn(client, topic):
+    """A runner that gets the run lock with nothing in the queue (a surplus spawn) after a turn failed does not
+    write idle over the error of that turn."""
+    from maxxing.sessions import runner
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="error", error="Claude failed", queue=[], pid=None, spawned_at=None)
+    assert runner.Runner(s["id"]).run() == 0
+    m = store.read(s["id"])
+    assert m["state"] == "error" and m["error"] == "Claude failed"
+
+
+def test_a_held_message_left_by_a_dead_summary_is_plain_again(client, topic, monkeypatch):
+    """#305: a message held behind an idle-compaction summary whose runner died is invisible - not counted
+    as waiting, not shown as sent - and never runs, although the thread shows it as sent. The repair drops
+    the flag: the summary that held it is gone with its runner."""
+    from maxxing.sessions import service
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="running", spawned_at=time.time() - 3600, pid=None,
+                 queue=[{"text": "mine", "attachments": [], "held": True}])
+    monkeypatch.setattr(service, "_spawn", lambda sid: None)
+    got = client.get(f"/api/sessions/{s['id']}").json()
+    assert got["queue"] == 1 and got["queue_items"][0]["text"] == "mine"   # visible: counted as waiting
+    assert store.read(s["id"])["queue"][0].get("held") is None             # the summary is gone
+
+
+def test_stop_releases_a_held_message_when_no_runner_is_left(client, topic):
+    """#305: a Stop on a session with no runner left (its summary died, or it never ran) leaves the held
+    message as a plain queued one instead of invisible for ever."""
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    store.update(s["id"], state="idle", queue=[{"text": "mine", "attachments": [], "held": True}])
+    client.post(f"/api/sessions/{s['id']}/stop")
+    m = store.read(s["id"])
+    assert m["queue"] and m["queue"][0].get("held") is None
+def test_the_compaction_marker_exists_while_the_lock_is_held(mx, monkeypatch):
+    """#307: a runner arriving during a compaction waits on the marker (runner.run); compact_log held the
+    run lock before touching it - never in dry_run - so the runner gave up in silence and its message was
+    dropped. The marker is touched as soon as the lock is taken."""
+    from maxxing.sessions import service
+    meta = store.new_meta("", "t")
+    store.create(meta)
+    sid = meta["id"]
+    store.log_path(sid).write_text('{"v": 2, "type": "mx_user", "text": "x"}\n' * 50, encoding="utf-8")
+    seen = {}
+    real = service._log_marks
+
+    def spy(m):
+        seen["marker"] = store.compacting_path(sid).exists()   # the lock is held right here
+        return real(m)
+
+    monkeypatch.setattr(service, "_log_marks", spy)
+    service.compact_log(sid, dry_run=True)                     # the exact window: lock taken, no copy at all
+    assert seen.get("marker") is True
+
+
+def test_a_failed_voice_turn_records_its_own_end(mx, monkeypatch):
+    """#307: a transcription failure (or a Stop during it) returned from turn() without _record, unlike the
+    five other error paths: state `error` while `error`, `last_turn` and `finished_at` still described the
+    turn before it - the watcher then reported a died end for THAT turn (notifications again, a usage-limit
+    retry planned again for it)."""
+    from maxxing.sessions import runner as runner_mod
+    meta = store.new_meta("", "t")
+    store.create(meta)
+    sid = meta["id"]
+    r = runner_mod.Runner(sid)
+    monkeypatch.setattr(r, "_voice", lambda item, voices: (None, "could not transcribe"))
+    item = {"text": "", "attachments": [], "source": "web", "kind": "user",
+            "voice": [{"id": "v1", "path": "/x.ogg"}]}
+    assert r.turn(item) == "could not transcribe"
+    m = store.read(sid)
+    assert m["turns"] == 1                                     # its own end was recorded...
+    assert "could not transcribe" in (m.get("error") or "")    # ...with its own error
+
+
 def test_bad_path(client):
     assert client.post("/api/sessions", json={"path": "projects/nope/topics/x"}).status_code == 400
     assert client.post("/api/sessions", json={"path": "../etc"}).status_code == 400
@@ -1604,3 +1728,43 @@ def test_a_session_that_cannot_reach_the_trash_keeps_its_history(mx, monkeypatch
     monkeypatch.setattr(service.shutil, "move", full)
     service.trash_sessions([sid], tmp_path / "trash")
     assert store._path(sid, ".log").read_text() == '{"type": "mx_note"}\n'
+
+def test_the_oom_check_does_not_hold_the_meta_lock(mx, monkeypatch):
+    """`unit_end_reason` runs journalctl (up to 5 s): inside `store.edit` every write of that session - its
+    end, an appended note, a Stop - waited behind it. The check now runs before the lock is taken."""
+    import threading
+    from maxxing.sessions import service, spawn
+    meta = store.new_meta("", "t")
+    meta.update(state="running", spawned_at=time.time() - 3600, pid=None, unit="maxxing-x.service")
+    store.create(meta)
+    sid = meta["id"]
+    started, release = threading.Event(), threading.Event()
+
+    def slow(unit):
+        started.set()
+        release.wait(5)                                    # journalctl "runs"
+        return None
+
+    monkeypatch.setattr(spawn, "unit_end_reason", slow)
+    passed = threading.Event()
+
+    def repair():
+        service.public(store.read(sid))
+
+    def write():
+        store.update(sid, title="x")
+        passed.set()
+
+    t, w = threading.Thread(target=repair), None
+    t.start()
+    try:
+        assert started.wait(5)                             # the check is under way
+        w = threading.Thread(target=write)
+        w.start()
+        ok = passed.wait(1.0)                              # the meta lock must be free meanwhile
+    finally:
+        release.set()
+        t.join(5)
+        if w is not None:
+            w.join(5)
+    assert ok, "the meta lock was held while journalctl ran"

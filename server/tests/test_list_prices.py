@@ -138,6 +138,18 @@ def test_a_broken_kept_price_file_is_no_list_not_an_error(mx, monkeypatch, conte
     assert pricelist.cost_of("mistral/mistral-large", USAGE) == 0.0
 
 
+@pytest.mark.parametrize("row", ["bad", {"prompt": 1}, {"prompt": "x", "completion": 1, "cache_read": 1}, None, [1]])
+def test_a_hand_edited_price_row_costs_nothing_not_an_error(mx, monkeypatch, row):
+    """A fresh prices.json with one row that is not prices (edited by hand, damaged) made the cost of a turn throw
+    (TypeError, KeyError) instead of being unknown; the other rows keep their price."""
+    monkeypatch.setattr(pricelist, "_mem", {"at": 0.0, "models": None, "failed": 0.0})
+    f = pricelist._file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"at": time.time(), "models": {"m": row, "ok": {"prompt": 1, "completion": 2, "cache_read": 1}}}))
+    assert pricelist.cost("m", USAGE) == 0.0
+    assert pricelist.cost("ok", {"input": 1, "output": 1}) == 3.0
+
+
 def test_a_failed_fetch_keeps_a_fresh_list_written_meanwhile(mx, monkeypatch):
     """A fetch that failed wrote back the old list read before it, over the fresh one another process wrote while this
     one waited: every process stayed on the old prices."""
@@ -153,3 +165,127 @@ def test_a_failed_fetch_keeps_a_fresh_list_written_meanwhile(mx, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", another_process_then_timeout)
     assert pricelist.table() == new
     assert json.loads(f.read_text())["models"] == new
+
+
+@pytest.mark.parametrize("row", ["bad", {"prompt": 1}, {"prompt": "abc", "completion": 1, "cache_read": 1},
+                                 {"prompt": None, "completion": 1, "cache_read": 1}, None, [1]])
+def test_a_damaged_price_row_costs_nothing_for_the_engines_that_estimate_it(mx, monkeypatch, row):
+    """cost_of / price_of (grok, qwen, vibe, deepseek, agent costs) used a damaged row as is and threw
+    (TypeError, KeyError) instead of counting an unknown model."""
+    import importlib
+    monkeypatch.setattr(pricelist, "_mem", {"at": time.time(), "models": {"x-ai/grok-4": row}, "failed": 0.0})
+    assert pricelist.price_of("openrouter/x-ai/grok-4") == {}
+    assert pricelist.cost_of("openrouter/x-ai/grok-4", USAGE) == 0.0
+    for eng in ("grok", "qwen", "vibe"):
+        assert importlib.import_module(f"maxxing.engines.{eng}").Driver().estimate_cost("openrouter/x-ai/grok-4", USAGE) == 0.0
+    monkeypatch.setitem(pricelist._mem, "models", {"x-ai/grok-4": {"prompt": 1, "completion": 2, "cache_read": 1}})
+    assert pricelist.cost_of("openrouter/x-ai/grok-4", {"input": 1, "output": 1}) == 3.0
+
+
+@pytest.mark.parametrize("bad", ["NaN", "inf", "-inf", 1e400, -3, True])
+def test_a_price_that_is_not_a_finite_positive_number_costs_nothing(mx, monkeypatch, bad):
+    """A price row of NaN, inf or a negative price (catalogue, hand-edited prices.json) made a NaN or negative cost:
+    `cost >= budget` was then never true and the agent's budget no longer stopped the turn."""
+    import math
+    row = {"prompt": bad, "completion": 0, "cache_read": 0}
+    assert pricelist._prices(row) == {}
+    assert math.isfinite(pricelist._priced(row, USAGE)) and pricelist._priced(row, USAGE) == 0.0
+    monkeypatch.setattr(pricelist, "_mem", {"at": time.time(), "models": {"x/y": row}, "failed": 0.0})
+    assert pricelist.cost_of("openrouter/x/y", USAGE) == 0.0
+
+
+def test_a_catalogue_price_of_nan_or_inf_is_left_out(mx, monkeypatch):
+    f = mx["tmp"] / "catalogue-nan.json"
+    f.write_text('{"data": [{"id": "a/nan", "pricing": {"prompt": "NaN", "completion": "0"}},'
+                 ' {"id": "a/inf", "pricing": {"prompt": "0", "completion": "inf"}},'
+                 ' {"id": "a/ok", "pricing": {"prompt": "0.000004", "completion": "0.00002"}}]}')
+    monkeypatch.setattr(pricelist, "URL", f.as_uri())
+    monkeypatch.setattr(pricelist, "_mem", {"at": 0.0, "models": None, "failed": 0.0})
+    assert set(pricelist.table()) == {"a/ok"}
+
+
+def test_a_turn_whose_cost_is_not_a_number_stops_at_its_budget():
+    """A NaN cost (an inf price times 0 tokens) never reached `cost >= budget`: the turn ran without a ceiling."""
+    from maxxing.engines import helper
+    stops = []
+    turn = helper.Turn.__new__(helper.Turn)
+    turn.budget, turn.over_budget, turn.cost = 0.5, False, 0.0
+    turn.interrupt = lambda: stops.append(1)
+    turn.spend(float("inf") * 0)
+    assert turn.over_budget and stops == [1] and turn.cost == 0.0
+
+
+def test_negative_token_counts_never_lower_the_cost_of_a_turn(mx, monkeypatch):
+    """A negative token count (an engine's usage line, accumulated with `+=`) made a negative cost: 10M input tokens
+    at 40 $ cancelled by -10M output tokens, and `cost >= budget` was never true."""
+    from maxxing.engines import contract, helper
+    assert contract.usage(input=-5, output=-1, cache_read=-2, cache_write=-3) == {
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    row = {"prompt": "0.000004", "completion": "0.00002", "cache_read": "0.000001"}
+    usage = {"input": 10_000_000, "output": -10_000_000, "cache_read": -1, "cache_write": -1}
+    assert pricelist._priced(row, usage) == pricelist._priced(row, {"input": 10_000_000}) == 40.0
+    monkeypatch.setattr(pricelist, "_mem", {"at": time.time(), "models": {"openai/gpt-x": row}, "failed": 0.0})
+    cost = pricelist.cost_of("openrouter/openai/gpt-x", usage)
+    assert cost == 40.0
+    stops = []
+    turn = helper.Turn.__new__(helper.Turn)
+    turn.budget, turn.over_budget, turn.cost = 1.0, False, 0.0
+    turn.interrupt = lambda: stops.append(1)
+    turn.spend(cost)
+    assert turn.over_budget and stops == [1]
+
+
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", True, "1e400"])
+def test_a_codex_price_of_nan_or_inf_is_left_out(mx, monkeypatch, bad):
+    """Codex's own copy of the catalogue (and its prices.json) kept a NaN / inf price: the cost of a turn and the
+    estimate of an agent's unbilled tokens were NaN or inf, and the budget never stopped the turn."""
+    import math
+
+    from maxxing import agent_cost
+    f = mx["tmp"] / "catalogue-codex-bad.json"
+    f.write_text(json.dumps({"data": [{"id": "openai/gpt-bad", "pricing": {"prompt": bad, "completion": "0.00002"}},
+                                      {"id": "openai/gpt-6.2-sol", "pricing": {"prompt": "0.000004", "completion": "0.00002"}}]}))
+    monkeypatch.setattr(codex, "PRICES_URL", f.as_uri())
+    monkeypatch.setattr(codex, "_prices_mem", {"at": 0.0, "models": None})
+    monkeypatch.setattr(codex, "_prices_failed", {"at": 0.0})
+    assert set(codex.prices()) == {"openai/gpt-6.2-sol"}
+    assert codex.cost_of("gpt-bad", USAGE) == 0.0
+    assert math.isfinite(agent_cost.cost_of(USAGE, "gpt-bad", "codex"))
+    assert codex.cost_of("gpt-6.2-sol", USAGE) == 0.024
+    # the same row in a fresh prices.json (edited by hand, written by an older version): left out too
+    kept = {"openai/gpt-bad": {"prompt": bad, "completion": 2e-5, "cache_read": 4e-6},
+            "openai/gpt-6.2-sol": {"prompt": 4e-6, "completion": 2e-5, "cache_read": 4e-6}}
+    (codex.home() / "prices.json").write_text(json.dumps({"at": time.time(), "models": kept}))
+    monkeypatch.setattr(codex, "_prices_mem", {"at": 0.0, "models": None})
+    assert set(codex.prices()) == {"openai/gpt-6.2-sol"}
+    assert codex.cost_of("gpt-bad", USAGE) == 0.0
+    assert math.isfinite(agent_cost.cost_of(USAGE, "gpt-bad", "codex"))
+
+
+def test_a_claude_model_newer_than_the_table_takes_the_catalogue_price(mx, monkeypatch):
+    """Opus 5.6 came out after the release: it was counted at the price of the last row."""
+    from maxxing.engines import claude_code
+    monkeypatch.setattr(pricelist, "_mem", {"at": 0.0, "models": None, "failed": 0.0})
+    monkeypatch.setattr(pricelist, "URL", "http://127.0.0.1:9/never")             # pricing a turn never fetches
+    assert claude_code.price("claude-opus-9-1") == claude_code.PRICES[-1][1]       # no list kept: its family's row
+    row = {"prompt": 3e-6, "completion": 1.5e-5, "cache_read": 1.5e-7, "cache_write": 3.75e-6}
+    f = pricelist._file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"at": 1.0, "models": {                                # an old list is still a price
+        "anthropic/claude-opus-9.1": row, "anthropic/claude-sonnet-9": row, "anthropic/claude-opus-5.5": row,
+        "anthropic/claude-haiku-9": {**row, "prompt": 0, "completion": 0}, "anthropic/claude-fable-9": "free"}}))
+    listed = (3.0, 15.0, 0.15, 3.75)
+    for model in ("claude-opus-9-1", "claude-opus-9-1-20270101", "claude-opus-9-1[1m]", "us.anthropic.claude-opus-9-1:0",
+                  "claude-sonnet-9", "claude-sonnet-9-20270101"):
+        assert claude_code.price(model) == listed, model
+    assert claude_code.price("claude-opus-5-5") == (4.0, 20.0, 0.2, 5.0)            # a row of its own wins
+    assert claude_code.price("claude-haiku-9") == (1.0, 5.0, 0.1, 1.25)             # free or damaged: the family's
+    assert claude_code.price("claude-fable-9") == (10.0, 50.0, 1.0, 12.5)
+    assert claude_code.price("opus") == claude_code.price("") == claude_code.PRICES[-1][1]
+
+
+def test_the_prices_of_the_claude_5_6_models():
+    """platform.claude.com pricing, read on 2026-12-21: those of the 5.5."""
+    from maxxing.engines import claude_code
+    assert claude_code.price("claude-opus-5-6") == (4.0, 20.0, 0.2, 5.0)
+    assert claude_code.price("claude-sonnet-5-6") == (2.0, 10.0, 0.1, 2.5)

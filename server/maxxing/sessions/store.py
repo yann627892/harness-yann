@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import stat
 import time
 import uuid
 from contextlib import contextmanager
@@ -60,6 +61,24 @@ def sessions_dir() -> Path:
         pass
     _dir = (config.STATE, d, str(d))
     return d
+
+
+def sessions_dir_ident() -> tuple[Path, tuple[int, int] | None]:
+    """sessions_dir() and the folder's (st_dev, st_ino) (None: gone), one stat for both while the folder is there:
+    the session streams check both on every wake-up (wake.active)."""
+    if _dir is not None and _dir[0] is config.STATE:
+        try:
+            st = os.stat(_dir[2])
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            return _dir[1], (st.st_dev, st.st_ino)
+    d = sessions_dir()
+    try:
+        st = os.stat(d)
+    except OSError:
+        return d, None
+    return d, (st.st_dev, st.st_ino)
 
 
 def is_valid_id(sid: str) -> bool:
@@ -129,22 +148,31 @@ def read_cached(sid: str) -> dict | None:
 
 def forget_cached(keep: set[str]) -> None:
     """Drops cached metas of sessions that are gone (ids not in `keep`)."""
-    for k in [k for k in list(_cache) if Path(k).stem not in keep]:
-        _cache.pop(k, None)
+    # the cached meta holds its id (read() checked it is the file's): no Path built per entry; an entry replaced
+    # meanwhile (another thread read it again) is left alone
+    for k, hit in list(_cache.items()):
+        if hit[1].get("id") not in keep and _cache.get(k) is hit:
+            _cache.pop(k, None)
 
 
 writes = 0                     # metas written by this process: what budget.spent_today's cache watches
 
 
 def _write(sid: str, data: dict) -> None:
+    _write_text(sid, json.dumps(data, ensure_ascii=False))
+
+
+def _write_text(sid: str, text: str) -> None:
     global writes
     writes += 1
     p = meta_path(sid)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
     try:
         with open(tmp, "w") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())                        # on disk before the rename: a power cut never leaves the
+        os.chmod(tmp, 0o600)                            # meta empty (the rule config.write_json follows)
         os.replace(tmp, p)
     finally:
         tmp.unlink(missing_ok=True)                    # a failed write (disk full) leaves no stray file
@@ -181,13 +209,22 @@ def _flock(sid: str) -> Iterator[None]:
 
 @contextmanager
 def edit(sid: str) -> Iterator[dict]:
-    """Locked read-modify-write of a meta: mutate the yielded dict in place. KeyError if missing."""
+    """Locked read-modify-write of a meta: mutate the yielded dict in place. KeyError if missing.
+    Left unchanged, the file is not written again (no fsync, same inode: readers' caches stay valid) - a runner
+    waiting on a condition edits the meta twice a second."""
     with _flock(sid):
-        d = read(sid)
-        if d is None:
+        try:
+            with open(meta_path(sid)) as f:
+                text = f.read()
+            d = json.loads(text)
+        except (OSError, ValueError):
+            d = None
+        if not isinstance(d, dict) or d.get("id") != sid:
             raise KeyError(sid)
         yield d
-        _write(sid, d)
+        out = json.dumps(d, ensure_ascii=False)
+        if out != text:
+            _write_text(sid, out)
 
 
 def update(sid: str, **changes: Any) -> dict:
@@ -208,6 +245,7 @@ def create(meta: dict) -> dict:
 TOKEN_KEYS = (("input", "input_tokens"), ("output", "output_tokens"),
               ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
 DAYS_KEPT = 90
+UNKNOWN_PAYER = "unknown"     # `billing` key of a turn whose payer was not known (a local model, a remote run)
 # 2: every result of a turn counted (a turn steered by a new message has several; before, only its last one):
 # the counters of an older session are taken again from its log once (stats._tokens)
 TOKENS_V = 2
@@ -246,16 +284,12 @@ def thread_estimated(m: dict, csid: str | None) -> float:
 
 def day_of(when: float) -> str:
     """YYYY-MM-DD of `when` in the Harness time zone (Settings -> timezone, the crons' too): the keys of `days`."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    try:
-        zone = ZoneInfo(config.load_config().get("timezone") or "UTC")
-    except Exception:  # noqa: BLE001 - unknown zone name: the system's
-        return time.strftime("%Y-%m-%d", time.localtime(when))
-    return datetime.fromtimestamp(when, zone).strftime("%Y-%m-%d")
+    from .. import workspace_time
+    return workspace_time.day_key(when)
 
 
-def add_usage(m: dict, usage: dict | None, cost: float, when: float, engine: str = "", via: str = "") -> None:
+def add_usage(m: dict, usage: dict | None, cost: float, when: float, engine: str = "", via: str = "",
+              dimensions: dict | None = None, count_turn: bool = True, *, plan_allowance: bool = False) -> None:
     """Add one turn (its `result` usage {input, output, cache_read, cache_write} + cost) to the meta counters. `tokens` is only kept up to date
     once it exists (new sessions; older ones are backfilled from their log first, see stats.py). `engine_usage`
     {engine: {tokens, cost}}: what each engine used in this session (Settings -> Usage, by engine). `billing`
@@ -283,7 +317,26 @@ def add_usage(m: dict, usage: dict | None, cost: float, when: float, engine: str
     day = day_of(when)
     d = days.get(day) if isinstance(days.get(day), dict) else {"tokens": 0, "cost": 0.0}
     days[day] = {"tokens": int(d.get("tokens") or 0) + total, "cost": round(float(d.get("cost") or 0) + float(cost or 0), 6)}
+    # Usage shows the list-price estimate even on a plan. Do not spend the agent's API budget twice.
+    plan_cost = float(d.get("plan_cost") or 0) + (float(cost or 0) if plan_allowance else 0)
+    if plan_cost:
+        days[day]["plan_cost"] = round(plan_cost, 6)
     m["days"] = {k: days[k] for k in sorted(days)[-DAYS_KEPT:]}
+    if dimensions is not None:
+        # Keep joint counters, not a row per message. Fold expired dates into the lifetime total.
+        buckets = m.setdefault("usage_dimensions", {})
+        ident = json.dumps({**dimensions, "engine": engine, "provider": via or UNKNOWN_PAYER}, sort_keys=True)
+        dates = buckets.setdefault(ident, {})
+        row = dates.setdefault(day, {})
+        for k, n in {**u, "turns": int(count_turn), "cost": float(cost or 0)}.items():
+            row[k] = round(row.get(k, 0) + n, 6)
+        for series in buckets.values():
+            for old in list(series):
+                if old and old not in m["days"]:
+                    archive = series.setdefault("", {})
+                    for k, n in series.pop(old).items():
+                        archive[k] = round(archive.get(k, 0) + n, 6)
+
 
 
 def context_window_of(result: dict, real_model: str | None = None) -> int | None:
@@ -327,15 +380,19 @@ def window_for(m: dict, cfg: dict) -> int | None:
 
 
 def record_windows(windows: dict | None) -> None:
-    """Remember the context window an engine reported for each model ({model: tokens}, sub-agents' included)."""
+    """Remember the context window an engine reported for each model ({model: tokens}, sub-agents' included).
+    Under a lock of its own: two turns ending at once on two models read the same file and write it back -
+    one of the two windows was lost (a read-modify-write with no lock over the whole cycle)."""
     seen = {str(k): w for k, v in (windows if isinstance(windows, dict) else {}).items() if (w := _window(v))}
     if not seen:
         return
-    cur = known_windows()
-    if all(cur.get(k) == v for k, v in seen.items()):
-        return
     try:
-        config.write_json(windows_path(), {**cur, **seen})
+        with open(windows_path().with_suffix(".lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)           # the whole read-modify-write, not just the write
+            cur = known_windows()
+            if all(cur.get(k) == v for k, v in seen.items()):
+                return
+            config.write_json(windows_path(), {**cur, **seen})
     except OSError:
         pass
 
@@ -386,6 +443,21 @@ def list_ids() -> list[str]:
     # A scan of a folder changed less than IDS_RACY_S ago may miss a file created in the same tick: not kept.
     _ids.update(key=key if settled else None, ids=ids)
     return list(ids)
+
+
+def ids_with_prefix(prefix: str) -> list[str]:
+    """The session ids starting with `prefix` (a turn's unit name has the first 8 characters), validating only those:
+    no full listing."""
+    out: list[str] = []
+    try:
+        with os.scandir(sessions_dir()) as it:
+            for e in it:
+                n = e.name
+                if n.startswith(prefix) and n.endswith(".json") and is_valid_id(n[:-5]):
+                    out.append(n[:-5])
+    except OSError:
+        pass
+    return out
 
 
 def remove(sid: str) -> None:
@@ -491,21 +563,36 @@ def _idle_since(m: dict, now: float, idle_s: float) -> bool:
 
 
 # ---- raw log -------------------------------------------------------------------------------
-def append_log(sid: str, obj: dict) -> None:
-    """One line at the end of the log. Under an flock of the file: a log compaction (service.compact_log) swaps the
-    file under the same lock, an append that waited for it reopens the new file instead of writing to the old one."""
-    line = json.dumps(obj, ensure_ascii=False) + "\n"
+def append_log_line(sid: str, line: str) -> None:
+    """One line already serialized, at the end of the log: the same lock and inode rules as `append_log`.
+    The runner's own events go through it too (`runner._write_line`), so a server append and a runner
+    append - or two runners of two sessions whose logs are swapped by a compaction - never tear each
+    other's line (a line over 8 KB is written in several `write()` calls)."""
     path = log_path(sid)
+    if not line.endswith("\n"):
+        line += "\n"
     for attempt in range(5):
-        with open(path, "a", opener=_private) as f:
+        with open(path, "a+", opener=_private) as f:      # a+: the last byte is read below (pread)
             fcntl.flock(f, fcntl.LOCK_EX)
+            st = os.fstat(f.fileno())                   # taken under the lock: its size is the end we write at
             try:
-                current = os.fstat(f.fileno()).st_ino == os.stat(path).st_ino
+                current = st.st_ino == os.stat(path).st_ino
             except FileNotFoundError:
                 current = False
             if current or attempt == 4:
+                # a runner killed in the middle of a long line (OOM) left it without its end: this line is
+                # not glued to it (the merged line would be invalid JSON, dropped by every reader)
+                size = st.st_size
+                if size and os.pread(f.fileno(), 1, size - 1) != b"\n":
+                    line = "\n" + line
                 f.write(line)
                 return
+
+
+def append_log(sid: str, obj: dict) -> None:
+    """One line at the end of the log. Under an flock of the file: a log compaction (service.compact_log) swaps the
+    file under the same lock, an append that waited for it reopens the new file instead of writing to the old one."""
+    append_log_line(sid, json.dumps(obj, ensure_ascii=False) + "\n")
 
 
 def compacting_path(sid: str) -> Path:

@@ -14,10 +14,17 @@ Steps:
 Steps of a sub-agent have `sub: true`.
 
 A log compacted by `maxxing sessions compact-logs` keeps every line this reads (it clips tool outputs only).
+
+The list of turns (`turns`) is cached per session, keyed on the log's inode, size and mtime: the same log is not read
+again, and a log that only grew is read from the start of its last turn (the turns before it are final). The cache
+keeps where each turn starts: one turn step by step (`turn`) is read from there, not from the start of the log.
 """
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections import OrderedDict
 
 from ..engines import contract
 from . import journal, store
@@ -26,6 +33,10 @@ STEPS_MAX = 3000           # steps kept of one turn (the first ones)
 PROMPT_MAX = 300
 TEXT_MAX = 200
 _KEYS = contract.USAGE_KEYS
+CACHE_KEEP = 64            # sessions whose list of turns is cached
+
+_cache: OrderedDict[str, dict] = OrderedDict()
+_cache_lock = threading.Lock()
 
 
 def _num(v) -> float | None:
@@ -166,11 +177,18 @@ def _close(t: dict, detail: bool) -> dict:
 _TYPES = ("mx_user", "mx_note", "mx_done", "assistant", "thinking", "tool_use", "tool_result", "usage", "result")
 
 
-def _lines(f, want: int | None):
+def _lines(f, want: int | None, n: int = 0, pos: list | None = None):
     """The lines worth parsing: none before the first message, none of another turn than `want` (found by the cheap
-    `mx_user` check; the few message lines are read to tell an added message from a new turn), none after it."""
-    n = 0
+    `mx_user` check; the few message lines are read to tell an added message from a new turn), none after it.
+    `n`: turns before the first line. `pos` ([offset of the next line, of the current line, of the last turn, and
+    optionally a list the offset of every turn start is added to]): the byte offsets, kept up to date (a binary file)."""
     for raw in f:
+        if pos is not None:
+            if not raw.endswith(b"\n"):         # still being written: the next read starts at this line
+                return
+            pos[1] = pos[0]
+            pos[0] += len(raw)
+            raw = raw.decode("utf-8", errors="replace")
         if '"mx_user"' in raw[:64]:
             try:
                 ev = json.loads(raw)
@@ -180,6 +198,10 @@ def _lines(f, want: int | None):
                 continue
             if not (ev.get("injected") is True and n):          # a message added to the running turn stays in it
                 n += 1
+                if pos is not None:
+                    pos[2] = pos[1]
+                    if len(pos) > 3:
+                        pos[3].append(pos[1])
                 if want is not None and n > want:
                     return
             if want is None or n == want:
@@ -188,60 +210,140 @@ def _lines(f, want: int | None):
             yield raw
 
 
-def _read(sid: str, want: int | None) -> list[dict]:
-    """The turns of a log: every one without its steps (`want` None), or only turn `want` with them. Old (raw) and
-    current journals alike: `journal.events` gives the same events."""
+def _parse(f, want: int | None, n: int = 0, pos: list | None = None) -> list[dict]:
+    """The turns of the lines of `f`: every one without its steps (`want` None), or only turn `want` with them. Old
+    (raw) and current journals alike: `journal.events` gives the same events. `n`, `pos`: see _lines."""
     turns: list[dict] = []
     cur: dict | None = None
-    n = 0
     detail = want is not None
-    try:
-        f = open(store.log_path(sid), encoding="utf-8", errors="replace")
-    except (OSError, KeyError):
-        return []
-    with f:
-        for ev in journal.events(_lines(f, want), _TYPES, sub=True):
-            kind = ev.get("type")
-            if kind == "mx_user" and ev.get("injected") is True and cur is not None:
-                if detail:
-                    text = ev.get("text") if isinstance(ev.get("text"), str) else ""
-                    _add_step(cur, {"kind": "note", "at": _num(ev.get("at")), "level": "info",
-                                    "text": f"message added: {text}"[:TEXT_MAX]})
-                continue
-            if kind == "mx_user":
-                if cur is not None:                        # a turn without its mx_done (crash): closed as it is
-                    turns.append(_close(cur, detail))
-                n += 1
-                cur = _new_turn(n, ev)
-                continue
-            if cur is None:
-                continue
-            if kind in ("assistant", "thinking", "tool_use"):
-                _content(cur, ev, detail)
-            elif kind == "usage":
-                _call(cur, ev, detail)
-            elif kind == "tool_result":
-                _tool_result(cur, ev)
-            elif kind == "result":
-                _result(cur, ev)
-            elif kind == "mx_note" and detail:
-                _add_step(cur, {"kind": "note", "at": _num(ev.get("at")), "level": str(ev.get("level") or "info"),
-                                "text": str(ev.get("text") or "")[:TEXT_MAX]})
-            elif kind == "mx_done":
-                _done(cur, ev)
+    for ev in journal.events(_lines(f, want, n, pos), _TYPES, sub=True):
+        kind = ev.get("type")
+        if kind == "mx_user" and ev.get("injected") is True and cur is not None:
+            if detail:
+                text = ev.get("text") if isinstance(ev.get("text"), str) else ""
+                _add_step(cur, {"kind": "note", "at": _num(ev.get("at")), "level": "info",
+                                "text": f"message added: {text}"[:TEXT_MAX]})
+            continue
+        if kind == "mx_user":
+            if cur is not None:                            # a turn without its mx_done (crash): closed as it is
                 turns.append(_close(cur, detail))
-                cur = None
+            n += 1
+            cur = _new_turn(n, ev)
+            continue
+        if cur is None:
+            continue
+        if kind in ("assistant", "thinking", "tool_use"):
+            _content(cur, ev, detail)
+        elif kind == "usage":
+            _call(cur, ev, detail)
+        elif kind == "tool_result":
+            _tool_result(cur, ev)
+        elif kind == "result":
+            _result(cur, ev)
+        elif kind == "mx_note" and detail:
+            _add_step(cur, {"kind": "note", "at": _num(ev.get("at")), "level": str(ev.get("level") or "info"),
+                            "text": str(ev.get("text") or "")[:TEXT_MAX]})
+        elif kind == "mx_done":
+            _done(cur, ev)
+            turns.append(_close(cur, detail))
+            cur = None
     if cur is not None:
         turns.append(_close(cur, detail))
     return turns
 
 
+def _read(sid: str, want: int) -> list[dict]:
+    try:
+        f = open(store.log_path(sid), encoding="utf-8", errors="replace")
+    except (OSError, KeyError):
+        return []
+    with f:
+        return _parse(f, want)
+
+
+def _mark(f, start: int) -> bytes:
+    """The bytes just before `start`: an append leaves them as they were. Two compactions (temp file + os.replace) can
+    give the log back its inode with a larger size but shorter earlier lines: these bytes differ, the log is read again."""
+    f.seek(max(0, start - 256))
+    return f.read(start - max(0, start - 256))
+
+
+def _index(sid: str) -> dict | None:
+    """The cache entry of the session, brought up to date with its log (None: no log)."""
+    try:
+        f = open(store.log_path(sid), "rb")
+    except (OSError, KeyError):
+        return None
+    with f:
+        st = os.fstat(f.fileno())
+        key = (st.st_dev, st.st_ino)
+        with _cache_lock:
+            c = _cache.get(sid)
+            if c is not None:
+                _cache.move_to_end(sid)
+        if c is not None and c["key"] == key and st.st_size == c["size"] and st.st_mtime_ns == c["mtime"]:
+            return c
+        if c is not None and c["key"] == key and st.st_size > c["size"] and _mark(f, c["start"]) == c["mark"]:
+            done, start = c["done"], c["start"]        # only grew: from the start of its last turn
+            starts = c["starts"][:-1] if c["starts"] and c["starts"][-1] == start else list(c["starts"])
+        else:
+            done, start, starts = [], 0, []
+        f.seek(start)
+        pos = [start, start, None, starts]
+        got = _parse(f, None, len(done), pos)
+        if done and not got:                           # its last turn is gone: not an appended log, read it all
+            done, pos = [], [0, 0, None, []]
+            f.seek(0)
+            got = _parse(f, None, 0, pos)
+        if pos[2] is None:                             # no turn yet: the next read starts where this one ended
+            pos[2] = pos[0]
+        done, last = done + got[:-1], got[-1:]
+        entry = {"key": key, "size": pos[0], "mtime": st.st_mtime_ns if pos[0] == st.st_size else -1,
+                 "done": done, "last": last, "start": pos[2], "mark": _mark(f, pos[2]), "starts": pos[3]}
+    with _cache_lock:
+        _cache[sid] = entry
+        _cache.move_to_end(sid)
+        while len(_cache) > CACHE_KEEP:
+            _cache.popitem(last=False)
+    return entry
+
+
 def turns(sid: str) -> list[dict]:
-    """Every turn of the session, oldest first, without the steps."""
-    return _read(sid, None)
+    """Every turn of the session, oldest first, without the steps (cached: see the top of this file)."""
+    c = _index(sid)
+    return [dict(t) for t in c["done"] + c["last"]] if c else []     # the callers only read: no deep copy
+
+
+def _seek_read(sid: str, n: int) -> list[dict] | None:
+    """Turn `n` read from where it starts (the index of `turns`); None when the index cannot tell (the log was
+    rewritten since, a turn it has not seen yet): read the whole log then."""
+    c = _index(sid)
+    if c is None:
+        return None
+    try:
+        f = open(store.log_path(sid), "rb")
+    except (OSError, KeyError):
+        return None
+    with f:
+        st = os.fstat(f.fileno())
+        if (st.st_dev, st.st_ino) != c["key"] or st.st_size < c["size"] or _mark(f, c["start"]) != c["mark"]:
+            return None
+        if not 1 <= n <= len(c["starts"]):
+            return []                                  # every complete line is indexed: no such turn
+        at = c["starts"][n - 1]
+        f.seek(at)
+        if '"mx_user"' not in f.read(64).decode("utf-8", "replace"):
+            return None                                # not the line it was: read it all
+        f.seek(at)
+        return _parse(f, n, n - 1, [at, at, None])
 
 
 def turn(sid: str, n: int) -> dict | None:
     """Turn `n` (1 = the first) with its steps; None when the session has no such turn."""
-    found = _read(sid, n)
-    return found[0] if found else None
+    found = _seek_read(sid, n)
+    if found is None:
+        found = _read(sid, n)
+    if not found:
+        return None
+    found[0]["n"] = n
+    return found[0]

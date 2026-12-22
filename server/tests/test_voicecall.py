@@ -35,7 +35,7 @@ def test_an_infinite_silence_gives_the_default(state):
 
 def test_defaults_are_local(state):
     s = voicecall.settings()
-    assert s["mode"] == "local" and s["provider"] is None and s["talker_model"] == "sonnet"
+    assert s["mode"] == "local" and s["provider"] is None and s["talker_model"] == "auto"
     assert s["silence_ms"] == 1800 and "turn_mode" not in s
 
 
@@ -103,7 +103,33 @@ def test_openai_token(state):
     voicecall.http_transport = httpx.MockTransport(handler)
     out = voicecall.cloud_token()
     assert out == {"provider": "openai", "token": "ek_123", "model": "gpt-realtime-2.1",
-                   "url": "https://api.openai.com/v1/realtime/calls"}
+                   "url": "https://api.openai.com/v1/realtime/calls", "grid": 0}
+
+
+def test_a_call_with_a_device_gets_act_and_its_coordinates(state):
+    """Live mode: the call sees a device; OpenAI points in pixels, Gemini on a 0-1000 grid."""
+    vault.put("OPENAI_API_KEY", "sk-x")
+    vault.put("GEMINI_API_KEY", "g-key")
+    seen = {}
+
+    def handler(req: httpx.Request):
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(200, json={"value": "ek_1", "name": "auth_tokens/1"})
+
+    voicecall.http_transport = httpx.MockTransport(handler)
+    dev = {"id": "d1", "name": "laptop", "os": "darwin"}
+    voicecall.update_settings(mode="cloud", provider="openai")
+    assert voicecall.cloud_token(device=dev)["grid"] == 0
+    sess = seen["body"]["session"]
+    assert [t["name"] for t in sess["tools"]][-1] == "act" and '"laptop" (macOS)' in sess["instructions"]
+    assert "pixels of the latest picture" in sess["instructions"]
+    voicecall.cloud_token()
+    assert "act" not in [t["name"] for t in seen["body"]["session"]["tools"]]
+    voicecall.update_settings(provider="gemini")
+    assert voicecall.cloud_token(device=dev)["grid"] == 1000
+    setup = seen["body"]["bidiGenerateContentSetup"]
+    assert setup["tools"][0]["functionDeclarations"][-1]["name"] == "act"
+    assert "0-1000 grid" in setup["systemInstruction"]["parts"][0]["text"]
 
 
 def test_provider_error_is_explained(state):
@@ -232,6 +258,25 @@ def call(state, monkeypatch):
 
 def _turn(call, **kw):
     return list(voicecall.local_turn(call.id, **kw))
+
+
+def test_a_call_with_a_device_does_instant_phrases_without_the_voice(call):
+    seen = []
+
+    def instant(sid, device, text):
+        seen.append((sid, device, text))
+        return {"matched": True, "ok": True, "label": "scrolled down 5", "said": "Done."} if text == "descends" \
+            else {"matched": False}
+
+    call.device = "d1"
+    out = _turn(call, text="descends", instant=instant)
+    assert out[1:] == [{"instant": {"ok": True, "label": "scrolled down 5", "said": "Done."}}, {"done": True}]
+    assert call.asked == [] and seen == [("s1", "d1", "descends")]
+    out = _turn(call, text="Tu peux regarder mon site ?", instant=instant)
+    assert call.asked and not any("instant" in o for o in out)           # not one: the voice answers as before
+    call.device = ""
+    _turn(call, text="descends", instant=instant)
+    assert len(seen) == 2                                                  # no device: never tried
 
 
 def test_a_real_request_is_handed_over_in_the_users_own_words(call):
@@ -366,3 +411,62 @@ def test_a_provider_error_that_echoes_the_key_never_shows_it(state, provider):
     with pytest.raises(voicecall.VoiceError) as e:
         voicecall.cloud_token()
     assert "sk-secret" not in e.value.message and "***" in e.value.message
+
+
+def test_conversation_uses_session_engine_and_scopes_pins(state, monkeypatch):
+    from maxxing.sessions import store
+
+    cfg = {"engine": "claude-code", "engines": {"codex": {"model": "default-gpt", "favorites": ["custom-gpt"]}}}
+    meta = {"engine_choice": "codex", "model": "session-gpt"}
+    monkeypatch.setattr(store, "read", lambda sid: meta)
+    assert voicecall.talker_options({}) == {}
+    resolve = voicecall.conversation_target
+    assert resolve("session", "auto", cfg) == ("codex", "session-gpt")
+    assert resolve("session", "fast", cfg) == ("codex", "session-gpt")
+    cfg["engines"]["codex"]["small_model"] = "small-gpt"
+    assert resolve("session", "fast", cfg) == ("codex", "small-gpt")
+    assert resolve("session", "codex:custom-gpt", cfg) == ("codex", "custom-gpt")
+    assert resolve("session", "codex:removed", cfg) == ("codex", "session-gpt")
+    meta.clear()
+    assert resolve("session", "codex:custom-gpt", cfg) == ("claude-code", "")
+    assert resolve("session", "fast", cfg) == ("claude-code", "haiku")
+
+
+def test_conversation_settings_migration_and_validation(state):
+    from maxxing import config
+
+    for old, new in [("sonnet", "auto"), ("haiku", "fast")]:
+        config.update_config(voice_call={"talker_model": old})
+        assert voicecall.settings()["talker_model"] == new
+    with pytest.raises(voicecall.VoiceError):
+        voicecall.update_settings(talker_model="codex:unknown")
+    config.update_config(engines={"codex": {"favorites": ["custom-gpt"]}})
+    assert voicecall.update_settings(talker_model="codex:custom-gpt")["talker_model"] == "codex:custom-gpt"
+
+
+def test_preview_uses_selected_voice_language_and_speed(client, monkeypatch):
+    from maxxing import tts
+
+    def preview(text, voice, speed, lang):
+        assert lang == "fr" and "Bonjour" in text
+        assert voice == "fr_FR-gilles-low" and speed == 1.3
+        return {"file": "say-123.wav"}
+
+    monkeypatch.setattr(tts, "installed_voices", lambda: ["fr_FR-gilles-low"])
+    monkeypatch.setattr(tts, "say_cached", preview)
+    voicecall.update_settings(local_voice="fr_FR-gilles-low", local_speed=1.3)
+    response = client.post("/api/voice/tts/preview", json={"language": "en"})
+    assert response.json() == {"url": "/api/voice/said/say-123.wav"}
+
+
+def test_call_opens_session_driver_with_session_model(state, monkeypatch):
+    from types import SimpleNamespace
+    from maxxing import engines
+    from maxxing.sessions import store
+
+    opened = []
+    monkeypatch.setattr(store, "read", lambda sid: {"engine_choice": "codex", "model": "session-gpt"})
+    monkeypatch.setattr(engines, "driver", lambda eng: SimpleNamespace(
+        converse=lambda system, model, cwd: opened.append((eng, model))))
+    voicecall.LocalCall("session", "auto", None)
+    assert opened == [("codex", "session-gpt")]

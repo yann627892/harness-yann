@@ -557,6 +557,36 @@ def j_sign_out(r: Run) -> None:
         raise Failure("the pages are still open after a sign-out")
 
 
+def j_usage_filters(r: Run) -> None:
+    """A long model stays readable on a phone. Clearing filters also clears the download URL."""
+    r.mock.scenario("ready")
+    pg = r.page(SMALL_PHONE)
+    model = "openrouter/deepseek/deepseek-v3.2-speciale"
+
+    def tokens(route):
+        response = route.fetch()
+        data = response.json()
+        data["facets"] = {"funding": ["api", "local"], "model": [model], "key": ["example"]}
+        route.fulfill(response=response, json=data)
+
+    pg.route("**/api/stats/tokens*", tokens)
+    r.go(pg, "/settings/usage")
+    toggle = pg.get_by_test_id("usage-toggle")
+    toggle.click()
+    filters = pg.get_by_test_id("usage-filters")
+    filters.get_by_role("combobox").nth(1).click()
+    pg.get_by_role("option", name=model, exact=True).click()
+    toggle.click()
+    pg.locator("li").filter(has_text=model).first.wait_for()
+    export = pg.get_by_test_id("usage-export-json")
+    if filters.count() or "model=" not in (export.get_attribute("href") or ""):
+        raise Failure("closing the filters must keep the active model in the export")
+    pg.get_by_test_id("usage-clear").click()
+    if "model=" in (export.get_attribute("href") or ""):
+        raise Failure("the download still filters by model after Clear all")
+    r.healthy(pg)
+
+
 def j_usage_agents(r: Run) -> None:
     """Settings -> Usage counts each agent, and the table can be downloaded as it is shown."""
     r.mock.scenario("ready")
@@ -883,7 +913,7 @@ def j_rename_refused(r: Run) -> None:
 
 
 def j_rename_long(r: Run) -> None:
-    """Rename in the list: with a long name the field stays readable and the folder name beside it stays in the row."""
+    """Rename in the list: with a long name the field takes the row (the folder name it becomes is its tooltip)."""
     r.mock.scenario("ready")
     pg = r.page()
     r.go(pg, "/sessions")
@@ -892,11 +922,10 @@ def j_rename_long(r: Run) -> None:
     pg.wait_for_timeout(200)
     box = pg.get_by_test_id("inline-rename").bounding_box()
     width = field.bounding_box()["width"]
-    slug = pg.get_by_test_id("inline-rename").locator("span.font-mono").bounding_box()
-    if width < 96:
-        raise Failure(f"the rename field is {width:.0f} px wide with a long name")
-    if slug["x"] + slug["width"] > box["x"] + box["width"] + 1:
-        raise Failure("the folder name beside the rename field goes past the row")
+    if width < 96 or width < 0.6 * box["width"]:
+        raise Failure(f"the rename field is {width:.0f} px wide in a {box['width']:.0f} px row with a long name")
+    if field.get_attribute("title") != "a-very-long-project-name-to-see-what-happens":
+        raise Failure("the folder name the text becomes is not the tooltip of the rename field")
     pg.keyboard.press("Escape")
     r.healthy(pg)
 
@@ -907,7 +936,7 @@ JOURNEYS = {
     "onboarding": j_onboarding, "session": j_session, "session-reload": j_session_reload,
     "new-session": j_new_session, "session-phone": j_session_phone, "agent-phone": j_agent_phone, "palette": j_palette, "theme": j_theme,
     "setting-saved": j_setting_saved, "settings-nav": j_settings_nav, "files": j_files, "team": j_team, "nav": j_nav,
-    "usage-agents": j_usage_agents, "memory-review": j_memory_review, "webhook-secret": j_webhook_secret, "logs-search": j_logs_search, "turn-details": j_turn_details, "community": j_community, "guide-tools": j_guide_tools,
+    "usage-filters": j_usage_filters, "usage-agents": j_usage_agents, "memory-review": j_memory_review, "webhook-secret": j_webhook_secret, "logs-search": j_logs_search, "turn-details": j_turn_details, "community": j_community, "guide-tools": j_guide_tools,
     "push-feed": j_push_feed, "share": j_share, "task-start": j_task_start, "verify": j_verify, "merge-gate": j_merge_gate, "rename-menu": j_rename_menu, "rename-refused": j_rename_refused, "rename-long": j_rename_long, "sign-out": j_sign_out,
 }
 

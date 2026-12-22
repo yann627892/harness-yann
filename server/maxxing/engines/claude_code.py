@@ -53,21 +53,20 @@ def account_capture() -> dict | None:
         return {"kind": "token", "token": str(s["claude_oauth_token"])}
     if s.get("anthropic_api_key"):
         return None
+    text = claude_auth.credentials_text()             # the macOS Keychain first, as Claude Code reads it
     try:
-        text = claude_auth.credentials_file().read_text()
-        data = _json.loads(text)
-    except (OSError, ValueError, RecursionError):
+        data = _json.loads(text) if text else None
+    except (ValueError, RecursionError):
         return None
     return {"kind": "file", "content": text} if isinstance(data, dict) and data.get("claudeAiOauth") else None
 
 
 def account_apply(cred: dict) -> None:
     from maxxing import claude_auth, config
-    from maxxing.engines import accounts
     if cred.get("kind") == "token" and cred.get("token"):
         config.set_secrets({"claude_oauth_token": cred["token"], "anthropic_api_key": None})
     elif cred.get("kind") == "file" and cred.get("content"):
-        accounts.write_private(claude_auth.credentials_file(), str(cred["content"]))
+        claude_auth.write_credentials(str(cred["content"]))      # where Claude Code reads it (Keychain on macOS)
         config.set_secrets({"claude_oauth_token": None, "anthropic_api_key": None})
     else:
         raise ValueError("unknown credential")
@@ -100,7 +99,7 @@ def account_clear() -> None:
     """The last account was removed: sign out (token, key and the `claude login` file)."""
     from maxxing import claude_auth, config
     config.set_secrets({"claude_oauth_token": None, "anthropic_api_key": None})
-    claude_auth.credentials_file().unlink(missing_ok=True)
+    claude_auth.clear_credentials()
     claude_auth.forget()
     claude_auth.limits_file().unlink(missing_ok=True)
 
@@ -119,7 +118,7 @@ from maxxing.engines import contract as C   # noqa: E402
 ID, LABEL = "claude-code", "Claude Code"
 SUBSCRIPTION = {"id": "claude", "label": "Claude subscription", "quota": "claude", "url": "https://claude.ai"}
 PROVIDERS = ("openrouter",)                  # key providers it accepts (providers.KEY_PROVIDERS)
-FALLBACK_MODELS = (("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"),
+FALLBACK_MODELS = (("claude-opus-5-6", "Opus 5.6"), ("claude-sonnet-5-6", "Sonnet 5.6"),
                    ("claude-haiku-5-5", "Haiku 5.5"))   # offered when its list of models cannot be read
 REVIEW_MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5"}   # memory review: an alias -> a pinned id
 DROPS_CREDENTIALS = ()                       # its CLI reads no other vendor's key: the session's environment is kept
@@ -352,7 +351,7 @@ def claude_env(extra: dict | None = None, permission_mode: str = "bypass", keys:
                path: str | None = "", provider: str | None = None) -> dict[str, str]:
     """The environment of a `claude` process. `path`: the topic of the turn, for the vault keys limited to some topics
     (spawn.vault_env). `provider`: the LLM gateway or Anthropic side of the turn (fork; None = the default)."""
-    from maxxing import config, gateway
+    from maxxing import config, gateway, workspace_time
     from maxxing.sessions import spawn
     env = spawn.base_env()
     config_env(env)
@@ -361,6 +360,7 @@ def claude_env(extra: dict | None = None, permission_mode: str = "bypass", keys:
     if cfg.get("claude_quiet_start", True):
         env.setdefault(QUIET_START_ENV, "1")
     env.update(spawn.vault_env(keys=keys, path=path))
+    env.update(workspace_time.env())           # the model's shell (`date`) reads the workspace's clock
     if provider is None:
         provider = gateway.default_provider()
     env.update(credentials_env(provider=provider))
@@ -455,6 +455,8 @@ def _tool_use(b: dict, sub: bool = False) -> dict:
     paths = [target] if kind in C.WRITE_KINDS and isinstance(target, str) and target else []
     if b.get("mx_clipped"):                              # an old journal: clipped when it was written
         lines = b.get("mx_lines")
+        if not isinstance(lines, dict):                  # only an edit of `edits` was cut: no line counts, but
+            lines = {}                                   # clipped all the same - C.tool_use must not cut it again
     else:
         inp, lines = clip.clipped_input(inp)
     return C.tool_use(b.get("id") or "", name, kind, inp, server=mcp_server(name), paths=paths, summary_text=text,
@@ -839,7 +841,11 @@ def text_reset(text: str, now: float) -> float | None:
 # ---- list prices ----------------------------------------------------------------------------------------------------
 # $ per million tokens: (input, output, cache read, cache write 5 min). First match on the model id wins; an
 # unknown model gets the last row (Opus list price: rather too much than a budget that never stops).
+# A version that has no row of its own (a model out after this release) takes its price from the public catalogue
+# (`listed_price`), and a row of its family only when the catalogue does not have it either.
 PRICES: tuple[tuple[str, tuple[float, float, float, float]], ...] = (
+    ("opus-5-6", (4.0, 20.0, 0.2, 5.0)),
+    ("sonnet-5-6", (2.0, 10.0, 0.1, 2.5)),
     ("opus-5-5", (4.0, 20.0, 0.2, 5.0)),
     ("sonnet-5-5", (2.0, 10.0, 0.1, 2.5)),
     ("sonnet-5", (2.0, 10.0, 0.2, 2.5)),
@@ -860,9 +866,25 @@ CHARS_PER_TOKEN = 4.0       # rough size of a token in characters (English text,
 HIDDEN_PER_MESSAGE = 300    # reasoning tokens of a message that the stream hides (measured median ~320, p10 107, p90 563)
 
 
+_VERSION = _re.compile(r"claude-([a-z]+-\d{1,3}(?:-\d{1,3})?)(?!\d)")      # claude-opus-5-6-20261221 -> opus-5-6
+
+
+def listed_price(version: str) -> tuple[float, float, float, float] | None:
+    """The price of `opus-5-6` in the public catalogue (pricelist.kept: the list on disk, never a request here), in $
+    per million tokens; None when it is not there or says free (a budget must be able to stop)."""
+    from maxxing.engines import pricelist
+    family, _, number = version.partition("-")
+    row = pricelist._prices(pricelist.kept().get(f"anthropic/claude-{family}-{number.replace('-', '.')}"))
+    if not row or not row["prompt"] or not row["completion"]:
+        return None
+    return tuple(round(row[k] * 1e6, 6) for k in ("prompt", "completion", "cache_read", "cache_write"))
+
+
 def price(model: str) -> tuple[float, float, float, float]:
     m = (model or "").lower()
-    return next(p for k, p in PRICES if k in m)
+    key, row = next((k, p) for k, p in PRICES if k in m)
+    v = _VERSION.search(m)
+    return (listed_price(v[1]) if v and v[1] != key else None) or row
 
 
 def cost_of(usage: dict, model: str) -> float:
@@ -971,13 +993,14 @@ class Talk(C.Conversation):
         import queue
         import subprocess
         import threading
+        from maxxing import providers
         self.engine = engine
         cmd = [claude_bin(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose", "--include-partial-messages", *(["--model", model] if model else []), "--tools", "",
+               "--verbose", "--include-partial-messages", *(["--model", providers.cli_model(engine.id, model)] if model else []), "--tools", "",
                "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
                "--system-prompt", system]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     text=True, bufsize=1, cwd=cwd or None, env=claude_env(None, "default"))
+                                     text=True, bufsize=1, cwd=cwd or None, env=engine._env(model, None))
         self.lines: "queue.Queue[str | None]" = queue.Queue()
         self.open_turn = False
         threading.Thread(target=self._read, daemon=True, name="conversation").start()
@@ -1049,6 +1072,7 @@ class Talk(C.Conversation):
 class Driver(C.Engine):
     id, label = ID, LABEL
     plain_prompt = True                              # `claude -p` reads a text prompt on stdin when it is not streamed
+    inject_keeps_tasks = True                        # background Bash / agents / Monitor live across turns
 
     def stream(self) -> C.Stream:
         return ClaudeStream()

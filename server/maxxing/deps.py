@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pickle
 import sys
 import platform
 import pwd
@@ -48,8 +49,24 @@ class DepError(Exception):
 
 
 # ---- manifest ------------------------------------------------------------------------------------------------
+_decoded: dict[str, Any] = {"key": None, "blob": b""}
+
+
+def _manifest() -> dict:
+    """deps.toml decoded, kept while the file stays the same (path, inode, size, mtime): a status or a doctor asks
+    for it some 50 times. Each caller gets its own copy."""
+    try:
+        st = MANIFEST.stat()
+        key: tuple | None = (str(MANIFEST), st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is None or _decoded["key"] != key:
+        _decoded.update(key=key, blob=pickle.dumps(tomllib.loads(MANIFEST.read_text())))
+    return pickle.loads(_decoded["blob"])
+
+
 def load() -> dict[str, dict]:
-    data = tomllib.loads(MANIFEST.read_text())
+    data = _manifest()
     comps = {k: v for k, v in data.items() if isinstance(v, dict)}
     if "garage" in comps:
         comps["garage"] = {**comps["garage"], **_garage_pins()}
@@ -487,6 +504,10 @@ def installed(name: str) -> dict:
         b = uv_bin()
         if b:
             out.update(version=_cli_version([b, "--version"]), where=b, managed=Path(b).parent == LINK_DIR)
+    elif name == "rcodesign":
+        b = expand(c["path"])
+        if b.is_file():
+            out.update(version=_cli_version([str(b), "--version"], 20), where=str(b))
     elif name == "python":
         py = _venv_python()
         if py.exists():
@@ -583,6 +604,8 @@ def claude_needed() -> bool:
 
 def wanted(name: str) -> bool:
     """Should this install have it? (the tools are part of every install; the rest only when used)"""
+    if name == "rcodesign":
+        return not machine().startswith("darwin_")      # a Mac signs with its own codesign
     if name in ("uv", "python", "node", "scrapling", "chromium", "remotion", "frame-maxxing"):
         return True
     if name == "claude":
@@ -756,7 +779,7 @@ def keyring_fingerprint(path: Path) -> str | None:
 
 # ---- update ----------------------------------------------------------------------------------------------------
 PYTHON_FLOOR = (3, 11)       # requires-python of server/pyproject.toml
-UPDATE_ORDER = ("uv", "python", "node", "claude", "scrapling", "chromium", "remotion", "frame-maxxing", "whisper", "garage")
+UPDATE_ORDER = ("uv", "rcodesign", "python", "node", "claude", "scrapling", "chromium", "remotion", "frame-maxxing", "whisper", "garage")
 
 
 class Busy(DepError):
@@ -827,6 +850,28 @@ def _up_uv(c: dict, explicit: bool = False) -> tuple[str, str]:
             _replace_file(w / f, LINK_DIR / f)
             files[str(LINK_DIR / f)] = file_sha(LINK_DIR / f)
     write_record("uv", {"version": c["version"], "files": files})
+    return ("updated" if inst["version"] else "installed"), f"{inst['version'] or '-'} -> {c['version']}"
+
+
+def _up_rcodesign(c: dict, explicit: bool = False) -> tuple[str, str]:
+    """The tool that ad hoc signs the Mac app the server serves: the pinned build, its sha256 checked, in the bin folder.
+    A copy of another version (put there by hand) is replaced by the pinned one."""
+    if machine().startswith("darwin_"):
+        return "skipped", "a Mac signs with its own codesign"
+    inst = installed("rcodesign")
+    if inst["version"] == c["version"]:
+        return "ok", c["version"]
+    with work_dir() as w:
+        tb = fetch_verified(url_of(c), sha_of(c), w / "rcodesign.tar.gz")
+        code, out = _run(["tar", "-xzf", str(tb), "-C", str(w), "--strip-components=1", "--no-same-owner"], timeout=120)
+        if code != 0:
+            raise DepError("cannot extract rcodesign: " + _clip(out, 200))
+        code, out = _run([str(w / "rcodesign"), "--version"], timeout=20)
+        if code != 0 or _version_from(out) != c["version"]:
+            raise DepError(f"the downloaded rcodesign does not run ({out.strip()[:100]})")
+        _replace_file(w / "rcodesign", expand(c["path"]))
+        files = {str(expand(c["path"])): file_sha(expand(c["path"]))}
+    write_record("rcodesign", {"version": c["version"], "files": files})
     return ("updated" if inst["version"] else "installed"), f"{inst['version'] or '-'} -> {c['version']}"
 
 
@@ -1279,7 +1324,7 @@ def _up_noop(c: dict, explicit: bool = False) -> tuple[str, str]:
     return "skipped", "system package (security updates: unattended-upgrades)"
 
 
-_UPDATERS = {"uv": _up_uv, "python": _up_python, "node": _up_node, "claude": _up_claude, "caddy": _up_noop,
+_UPDATERS = {"uv": _up_uv, "rcodesign": _up_rcodesign, "python": _up_python, "node": _up_node, "claude": _up_claude, "caddy": _up_noop,
              "scrapling": _up_scrapling, "chromium": _up_chromium, "remotion": _up_remotion, "whisper": _up_whisper,
              "frame-maxxing": _up_frame_maxxing,
              "garage": _up_garage, "signal-cli": _up_messaging, "whatsapp-web": _up_messaging}
@@ -1361,7 +1406,19 @@ def _in_use(roots: list[Path]) -> set[Path]:
         for link in ("cwd", "exe"):
             with contextlib.suppress(OSError):
                 seen.add(os.readlink(d / link))
-    return {r for r in roots if any(s == str(r) or s.startswith(str(r).rstrip("/") + "/") for s in seen)}
+    exact: dict[str, set[Path]] = {}
+    under: dict[str, set[Path]] = {}               # a root without its trailing "/" ("" for "/") -> its roots
+    for r in roots:
+        exact.setdefault(str(r), set()).add(r)
+        under.setdefault(str(r).rstrip("/"), set()).add(r)
+    found: set[Path] = set()
+    for s in seen:                                  # a path is in use under a root when it is that root, or one of
+        found |= exact.get(s, set())                # its "/"-delimited prefixes is
+        i = s.find("/")
+        while i >= 0:
+            found |= under.get(s[:i], set())
+            i = s.find("/", i + 1)
+    return found
 
 
 def clean(dry: bool = False, caches: bool = False, leftovers: bool = True) -> list[dict]:
@@ -1416,7 +1473,7 @@ def _clean(dry: bool, caches: bool, leftovers: bool) -> list[dict]:
         for d in browsers_dir().iterdir():
             if d.is_dir() and d.name.startswith(("chromium-", "chromium_headless_shell-")) and d.name.split("-", 1)[1] not in revs:
                 _drop(d, "browser no longer used", out, dry)
-            if d.is_dir() and d.name.startswith("chromium_headless_shell-"):
+            elif d.is_dir() and d.name.startswith("chromium_headless_shell-"):   # once (a dry run keeps the folder)
                 _drop(d, "headless shell (the full Chromium is used)", out, dry)
     if chromium_bin():
         _drop(expand(get("remotion")["path"]) / "node_modules" / ".remotion", "Remotion's own browser (renders use Chromium)", out, dry)

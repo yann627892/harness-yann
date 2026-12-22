@@ -585,6 +585,17 @@ def test_a_kept_process_never_answers_for_another_engine(client, topic, oc, cx, 
     assert len(_calls(oc)) == 2 and len(_calls(cx)) == 1
 
 
+def test_a_claude_model_is_kept_when_the_session_moves_to_claude_code(client, topic, mx):
+    """Harness on OpenCode, a session whose model is Claude's own `sonnet`: choosing Claude Code for it keeps it."""
+    from maxxing.sessions import service, store
+    s = client.post("/api/sessions", json={"path": topic, "model": "sonnet"}).json()
+    vault.put("MY_OR", "sk-or-test")
+    config.update_config(providers={"openrouter": {"key": "MY_OR"}}, engine="opencode")
+    assert engines.active(config.load_config()) == "opencode"
+    service.update_session(s["id"], engine="claude-code")
+    assert store.read(s["id"])["model"] == "sonnet"
+
+
 def test_a_codex_model_does_not_follow_the_session_back_to_claude_code(client, topic, cx, mx):
     _openai(engine="claude-code")
     s = client.post("/api/sessions", json={"path": topic, "engine": "codex", "model": "gpt-5"}).json()
@@ -1580,3 +1591,186 @@ def test_two_installs_of_one_engine_never_run_at_once(mx, monkeypatch):
     t.join(5)
     assert not ok and "already being installed" in msg and first == [(True, "1.0")]
     assert engines.install("antigravity") == (True, "1.0")                     # free again
+
+
+@pytest.mark.parametrize("fails", ["is_dir", "glob"])
+def test_an_engines_folder_that_cannot_be_read_hides_no_shipped_engine(monkeypatch, fails):
+    """A workspace whose `engines` folder cannot be read (a non-root process and the default /root/maxxing, Python
+    3.11 to 3.13): the registry keeps the shipped engines instead of raising and staying empty until a reload."""
+    def denied(path):
+        return PermissionError(13, "Permission denied", str(path))
+
+    class Unreadable(type(Path())):
+        def is_dir(self, *a, **k):
+            if fails == "is_dir":
+                raise denied(self)
+            return True
+
+        def glob(self, *a, **k):                       # lazy, like pathlib's: the error comes while it is read
+            raise denied(self)
+            yield
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(engines, "Path", Unreadable)
+            engines.reload()
+            assert engines.DEFAULT in engines.registry()
+            assert engines.legacy() is not None
+    finally:
+        engines.reload()                                                       # the next test sees the real folder
+
+
+def test_jarvis_night_on_a_subscription_uses_the_engine_default(client, cx):
+    from maxxing import agents, jarvis
+    from maxxing.engines import codex
+
+    config.update_config(engine="codex", engines_feature=True, jarvis_feature=True,
+                         engines={"codex": {"model": "gpt-6-luna"}}, jarvis={"dream_model": "sonnet"})
+    codex.codex_home().mkdir(parents=True, exist_ok=True)
+    (codex.codex_home() / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt"}))
+    jarvis.conversation()
+    sid = jarvis.dream(force=True)["id"]
+    assert wait_idle(client, sid)["state"] == "idle", _notes(client, sid)
+    assert "gpt-6-luna" in _calls(cx)[0]["argv"]
+    assert agents.load(jarvis.AGENT_PATH)["limits"]["usd_per_day"] == 3
+
+
+@pytest.mark.parametrize("engine", ["codex", "opencode"])
+def test_jarvis_delivers_a_brief_on_the_active_engine(client, cx, oc, engine):
+    from maxxing import jarvis
+    from maxxing.engines import codex
+
+    _key()
+    model = "gpt-6-luna" if engine == "codex" else "openrouter/openrouter/free"
+    config.update_config(engine=engine, engines_feature=True, jarvis_feature=True,
+                         engines={engine: {"model": model}})
+    codex.codex_home().mkdir(parents=True, exist_ok=True)
+    (codex.codex_home() / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt"}))
+    sid = jarvis.brief()["id"]
+    wait_for(lambda: client.get(f"/api/sessions/{sid}").json()["turns"] >= 1, timeout=15)
+    assert wait_idle(client, sid)["state"] == "idle", _notes(client, sid)
+    assert any(e.get("from", {}).get("path") == jarvis.AGENT_PATH for e in all_events(client, sid))
+    assert len(_calls(cx if engine == "codex" else oc)) == 2
+
+
+def test_a_plan_must_be_confirmed_for_the_actual_route(cx, monkeypatch):
+    from maxxing import providers
+    from maxxing.engines import codex
+
+    monkeypatch.setattr(codex, "subscription_signed_in", lambda: False)
+    assert not providers.confirmed_plan({}, "codex", "gpt-9-unpriced")
+    monkeypatch.setattr(codex, "subscription_signed_in", lambda: True)
+    assert providers.confirmed_plan({}, "codex", "")
+    assert not providers.confirmed_plan({}, "codex", "openrouter/openai/gpt-9-unpriced")
+    assert not providers.confirmed_plan({}, "kimi", "moonshotai/kimi")
+    assert not providers.confirmed_plan({}, "kimi", "kimi-code-plan-global/kimi")
+    monkeypatch.setattr(providers, "key_value", lambda cfg, pid: True)
+    assert providers.confirmed_plan({}, "kimi", "kimi-code-plan-global/kimi")
+
+
+def test_jarvis_keeps_custom_limits_and_external_runs_strict(client):
+    from maxxing import agents, jarvis
+
+    config.update_config(jarvis_feature=True)
+    jarvis.ensure()
+    path = jarvis.AGENT_PATH
+    assert agents.run_settings(path)["plan_allowance"]
+    assert not agents.run_settings(path, outside=True).get("plan_allowance")
+    assert not agents.run_settings(path, manager=True).get("plan_allowance")
+    agents.update(path, {"limits": {"usd_per_day": 1}})
+    jarvis.ensure()
+    run = agents.run_settings(path)
+    assert run["budget_usd"] == 1 and not run.get("plan_allowance")
+
+
+def test_jarvis_backstage_follows_each_engine_default(client):
+    from maxxing import agents, jarvis
+
+    config.update_config(jarvis_feature=True)
+    jarvis.ensure()
+    ref = agents.load(jarvis.AGENT_PATH)["model"]
+    assert not ref
+    cfg = {"default_model": "opus", "engines": {"codex": {"model": "gpt-6-luna"}}}
+    for engine in engines.registry():
+        expected = engines.settings_of(cfg, engine)["model"]
+        assert engines.resolve_model(engine, ref, cfg) == expected, engine
+        if engine != engines.DEFAULT:
+            assert engines.resolve_model(engine, "sonnet", cfg) == expected, engine
+
+
+def test_agent_models_follow_the_engine_and_reject_stale_forms(client, topic):
+    from maxxing import agents
+
+    a = agents.create(topic, "writer", {"model": "sonnet", "chat_model": "opus"})
+    path = a["path"]
+    config.update_config(engine="codex", agents_page=True)
+    assert agents.public(path)["model"] == ""
+    url = "/api/agents/acme/blog/writer"
+    saved = client.patch(url, json={"model_engine": "codex", "model": "gpt-6-luna", "chat_model": "gpt-6.2-sol"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["model"] == "gpt-6-luna"
+    config.update_config(engine="opencode")
+    agents.update(path, {"model": "openrouter/openrouter/free"})
+    assert client.patch(url, json={"model_engine": "codex", "model": ""}).status_code == 409
+    config.update_config(engine="claude-code")
+    assert agents.public(path)["model"] == "sonnet"
+    assert agents.public(path)["chat_model"] == "opus"
+    config.update_config(engine="codex")
+    assert agents.public(path)["chat_model"] == "gpt-6.2-sol"
+    agents.update(path, {"model": "", "chat_model": ""})
+    assert not agents.public(path)["model"]
+    config.update_config(engine="opencode")
+    assert agents.public(path)["model"] == "openrouter/openrouter/free"
+
+
+@pytest.mark.parametrize("legacy", ["", pytest.param("sonnet", marks=needs_bwrap)])
+def test_metered_agent_switches_to_a_plan_then_back_to_an_unknown_price(client, topic, cx, legacy):
+    from maxxing import agents
+    from maxxing.engines import codex
+
+    path = agents.create(topic, "writer", {"model": legacy, "sandbox": bool(legacy), "limits": {"usd_per_day": 5}})["path"]
+    config.update_config(engine="codex", engines_feature=True, engines={"codex": {"model": "gpt-6-luna"}})
+    codex.codex_home().mkdir(parents=True, exist_ok=True)
+    auth = codex.codex_home() / "auth.json"
+    auth.write_text(json.dumps({"auth_mode": "chatgpt"}))
+    sid = agents.fire(path, trigger="cron:scheduled", source="schedule", prompt="hello")["session"]["id"]
+    assert wait_idle(client, sid)["state"] == "idle", _notes(client, sid)
+    assert "gpt-6-luna" in _calls(cx)[0]["argv"]
+    assert agents.load(path)["limits"]["usd_per_day"] == 5
+    auth.unlink()
+    _openai()
+    agents.update(path, {"model": "gpt-9-unpriced"})
+    sid = agents.fire(path, trigger="cron:scheduled", source="schedule", prompt="hello")["session"]["id"]
+    assert wait_idle(client, sid)["state"] == "error"
+    assert "cannot put a price" in str(_notes(client, sid))
+    assert len(_calls(cx)) == 1
+
+
+def test_agent_readiness_and_switch_preview_use_target_provider(client, topic):
+    from maxxing import agent_check, agents
+    from maxxing.api import engines as api
+
+    config.update_config(agents_page=True, engine="opencode")
+    path = agents.create(topic, "writer", {"model": "openrouter/openrouter/free"})["path"]
+    assert "engine" in {x["code"] for x in agent_check.check(path)["items"]}
+    config.update_config(engine=engines.DEFAULT)
+    assert not agents.public(path)["model"]
+    assert api.impact("opencode")["agents_boxed"] == 1
+    _key()
+    assert api.impact("opencode")["agents_boxed"] == 0
+    agents.update(path, {"model": "openrouter/vendor/another"})
+    config.update_config(engine="opencode")
+    assert agents.public(path)["model"] == "openrouter/openrouter/free"
+    agents.update(path, {"model": ""})
+    assert not agents.public(path)["model"]
+
+
+def test_a_plan_estimate_stays_in_usage_but_does_not_spend_the_agent_api_budget(mx):
+    from maxxing import agents
+    from maxxing.sessions import store
+
+    meta, now = {}, time.time()
+    store.add_usage(meta, {}, 2.5, now, plan_allowance=True)
+    store.add_usage(meta, {}, 0.75, now)
+    assert meta["days"][store.day_of(now)]["cost"] == 3.25
+    assert agents.day_cost("unused", now, metas=[meta]) == 0.75

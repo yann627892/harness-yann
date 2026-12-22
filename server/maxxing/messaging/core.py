@@ -30,12 +30,13 @@ import os
 import re
 import secrets
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import bus, config
-from . import CHANNELS, adapter_class, store
+from . import CHANNELS, adapter_class, shared, store
 from . import format as mfmt
 from .base import Button, Channel, ChannelError, Incoming, Sent
 from .sync import Sync, places_on
@@ -60,6 +61,14 @@ _CMD = re.compile(r"^[/!]([a-zA-Z]{2,10})(?:@\S+)?(?:\s+(.*))?$", re.S)
 def _service():
     from ..sessions import service
     return service
+
+
+async def _remember(fn: Callable[..., Any], *args: Any) -> Any:
+    """A write of the app's memory (last session, bindings, places) that never stops a message: with a damaged
+    messaging/<id>.json (kept as it is, StateUnreadable) the message still reaches its session (None is returned)."""
+    with contextlib.suppress(store.StateUnreadable):
+        return await asyncio.to_thread(fn, *args)
+    return None
 
 
 def _lang() -> str:
@@ -90,8 +99,7 @@ def _topic_dir(path: str) -> Path:
 
 
 def _safe_name(name: str, default: str) -> str:
-    name = re.sub(r"[^\w.\- ]+", "_", os.path.basename(name or "")).strip(" ._")[:120]
-    return name or default
+    return shared.safe_name(name, default, strip=" ._")
 
 
 def _unique(p: Path) -> Path:
@@ -108,44 +116,19 @@ def _unique(p: Path) -> Path:
     raise FileExistsError(p)
 
 
-STATUS_STEPS = 3               # last steps shown while running (as on Telegram: telegram/gateway.render_status)
-STATUS_STEPS_FINAL = 12        # in the final summary
-STEP_CHARS = 42
-
-
-def _clock(secs: float) -> str:
-    s = int(secs)
-    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
-
-
-def render_status(steps: list[dict], todos: list[dict], elapsed: float, final: str | None = None,
+def render_status(steps: list[dict] | shared.Trail, todos: list[dict], elapsed: float, final: str | None = None,
                   lang: str = "en") -> str:
     """Markdown of the live status message, Telegram's (telegram/gateway.render_status) in each app's format: one header
     line, then a quote with the current task and the last steps. final: None | "ok" | "error"."""
     from ..telegram.texts import STATUS_WORDS
     words = STATUS_WORDS.get(lang) or STATUS_WORDS["en"]
     n = len(steps)
-
-    def short(text: str) -> str:
-        text = " ".join(str(text).replace("`", "'").split())
-        return text if len(text) <= STEP_CHARS else text[:STEP_CHARS - 1].rstrip() + "…"
-
     if final is None:
-        head = f"⏳ **{words['working']}** · {_clock(elapsed)}"
+        head = f"⏳ **{words['working']}** · {shared.clock(elapsed)}"
     else:
         head = f"{'✅' if final == 'ok' else '⚠️'} **{words['done'] if final == 'ok' else words['failed']}** · " \
-               f"{_clock(elapsed)}" + (f" · {n} {words['steps'] if n > 1 else words['step']}" if n else "")
-    lines: list[str] = []
-    if todos and final is None:
-        done = sum(1 for t in todos if t.get("status") == "completed")
-        cur = next((t for t in todos if t.get("status") == "in_progress"), None)
-        label = (cur.get("activeForm") or cur.get("content")) if cur else ""
-        lines.append(f"◐ {done}/{len(todos)}" + (f" {short(label)}" if label else ""))
-    shown = steps[-(STATUS_STEPS if final is None else STATUS_STEPS_FINAL):]
-    if n > len(shown) and final is not None:
-        lines.append(f"… +{n - len(shown)}")
-    for st in shown:
-        lines.append(f"{ {'ok': '✓', 'error': '✗'}.get(st.get('state'), '⋯') } {short(st.get('text', ''))}")
+               f"{shared.clock(elapsed)}" + (f" · {n} {words['steps'] if n > 1 else words['step']}" if n else "")
+    lines = shared.lines(steps, todos, final, lambda t: shared.cut(str(t).replace("`", "'")))
     return head + "".join(f"\n> {x}" for x in lines)
 
 
@@ -163,7 +146,7 @@ class Pending:
     shown: str = ""
     steps: int = 0
     last_step: str = ""
-    trail: list[dict] = field(default_factory=list)   # the turn's steps {id, state: run|ok|error, text}
+    trail: shared.Trail = field(default_factory=shared.Trail)   # the turn's steps {id, state: run|ok|error, text}
     todos: list[dict] = field(default_factory=list)   # its to-do list (TodoWrite)
     offset: int = 0
     edited: float = 0.0
@@ -179,7 +162,8 @@ class Core:
         self._spare: dict[str, Channel] = {}      # sends-only adapters of apps not running: one each, kept (their client)
         self.loop: asyncio.AbstractEventLoop | None = None
         self._pending: dict[str, Pending] = {}
-        self._lanes: dict[str, asyncio.Lock] = {}
+        # sid -> its lock while someone holds or waits on it (weak: the lock of a finished conversation goes away)
+        self._lanes: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # (app, chat) -> (when, options, ids of its messages, superseded: something else was said after it)
         self._choices: dict[tuple[str, str], tuple[float, list[tuple[str, str]], list[str], bool]] = {}
         self._chat_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
@@ -325,7 +309,7 @@ class Core:
                 out.append(s)
             k += 1
         if bind and out:
-            await asyncio.to_thread(store.bind, ch.id, chat, [s.msg_id for s in out], bind)
+            await _remember(store.bind, ch.id, chat, [s.msg_id for s in out], bind)
         if choice:
             self._choices[(ch.id, chat)] = (time.time(), choice, [s.msg_id for s in out], False)
         elif out and (got := self._choices.get((ch.id, chat))) and not got[3]:
@@ -399,7 +383,7 @@ class Core:
             sid = None
         if not sid and not (gone and sid_thread) and not (inc.thread and ch.caps.threads and places_on(ch)):
             # (a thread / channel of no session, places on: a new session there, not the last one written to)
-            last = await asyncio.to_thread(store.last, cid, inc.chat)
+            last = store.last(cid, inc.chat, state)    # nothing of ours was written since `state` was read
             if last.get("sid") and time.time() - float(last.get("at") or 0) < LAST_WAIT \
                     and await self._usable(last["sid"]):
                 sid = last["sid"]
@@ -411,7 +395,10 @@ class Core:
             from .. import jarvis
             s = await self._new_session(ch, inc, title="", path=jarvis.PATH if in_jarvis else None)
             sid = s["id"]
-        async with self._lanes.setdefault(sid, asyncio.Lock()):
+        lane = self._lanes.get(sid)
+        if lane is None:
+            lane = self._lanes[sid] = asyncio.Lock()
+        async with lane:                               # `lane` keeps it alive while this one holds or waits
             await self._converse(ch, inc, sid, text)
 
     async def _jarvis_current(self, sid: str) -> str:
@@ -442,26 +429,37 @@ class Core:
 
     async def _try_link(self, ch: Channel, inc: Incoming, text: str) -> bool:
         found = re.search(r"HM-\d{6}", text, re.I)          # no state read for every stranger's message
-        link = await asyncio.to_thread(store.pending_link, ch.id) if found else None
-        if not link:
+        if not found or not await asyncio.to_thread(store.pending_link, ch.id):
             return False
-        if not hmac.compare_digest(found.group(0).upper().encode(), str(link["code"]).encode()):
-            # guessing (one code per message, as many messages as wanted): a few wrong codes burn the real one
-            def miss(d: dict) -> None:
-                lk = d.get("link") or {}
+        guess = found.group(0).upper().encode()
+
+        def judge(d: dict) -> bool:
+            # check, compare and count in one locked write: messages of other chats, handled at the same time, never
+            # compare more than LINK_MISSES wrong codes; a match burns the code (one owner per code)
+            lk = d.get("link") or {}
+            if not lk.get("code") or time.time() >= float(lk.get("expires") or 0) \
+                    or int(lk.get("misses") or 0) >= LINK_MISSES:
+                return False
+            if not hmac.compare_digest(guess, str(lk["code"]).encode()):
+                # guessing (one code per message, as many messages as wanted): a few wrong codes burn the real one
                 lk["misses"] = int(lk.get("misses") or 0) + 1
                 if lk["misses"] >= LINK_MISSES:
                     d.pop("link", None)
-            await asyncio.to_thread(store.change, ch.id, miss)
+                return False
+            d.pop("link", None)
+            return True
+        try:
+            matched = await asyncio.to_thread(store.change, ch.id, judge)
+        except store.StateUnreadable:                  # damaged meanwhile: kept, never written over
+            return False
+        if not matched:
             return False
         if not inc.private:                            # seen by others: the code is burnt, a new one is needed
-            await asyncio.to_thread(store.change, ch.id, lambda d: d.pop("link", None))
             bus.invalidate("messaging")
             await self.say(ch, inc.chat, w("link_private", inc.lang or _lang()), incoming=inc)
             return True
         await asyncio.to_thread(store.update, ch.id, owners=[inc.user], home=inc.chat,
                                 home_name=inc.user_name or inc.user, enabled=True)
-        await asyncio.to_thread(store.change, ch.id, lambda d: d.pop("link", None))
         bus.invalidate("messaging")
         lang = inc.lang if inc.lang in config.LANGUAGES else _lang()
         await self.say(ch, inc.chat, w("linked", lang, help=w("help", lang)), incoming=inc)
@@ -478,7 +476,7 @@ class Core:
         path = default_path() if path is None else path
         s = await asyncio.to_thread(svc.create_session, path, source=ch.id, title=title or None,
                                     auto_title=not title)
-        await asyncio.to_thread(store.set_last, ch.id, inc.chat, s["id"])
+        await _remember(store.set_last, ch.id, inc.chat, s["id"])
         if take and inc.thread and ch.caps.threads:
             # written in a thread / channel: it becomes the session's (simple mode: a thread = a session; places on:
             # a channel the user made becomes the session's place). The places of the reports stay theirs; /new in
@@ -486,8 +484,8 @@ class Core:
             # going back to simple mode never closes a thread the user made.
             got = await asyncio.to_thread(store.place_of, ch.id, inc.thread)
             if got is None or got[0] == "session":
-                await asyncio.to_thread(store.set_thread, ch.id, s["id"], inc.chat, inc.thread, s.get("title") or "",
-                                        None, ch.place_kind or "")
+                await _remember(store.set_thread, ch.id, s["id"], inc.chat, inc.thread, s.get("title") or "",
+                                None, ch.place_kind or "")
         return s
 
     async def _converse(self, ch: Channel, inc: Incoming, sid: str, text: str) -> None:
@@ -523,7 +521,7 @@ class Core:
         if inc.quote and not inc.thread:
             q = inc.quote.strip()
             text = f"> {q[:500]}{'…' if len(q) > 500 else ''}\n\n{text}"
-        t = await asyncio.to_thread(store.wrote, ch.id, inc.chat, inc.msg_id, sid)
+        t = await _remember(store.wrote, ch.id, inc.chat, inc.msg_id, sid)
         ref = secrets.token_hex(6)
         chat, thread = inc.chat, inc.thread
         places = ch.caps.threads and places_on(ch)
@@ -567,7 +565,8 @@ class Core:
     async def _download(self, ch: Channel, f: Any, path: str, inc: Incoming) -> Path:
         sub = "voice" if f.voice else ch.id
         top = _topic_dir(path) / "attachments"
-        folder = top / sub / time.strftime("%Y-%m")
+        from .. import workspace_time
+        folder = top / sub / workspace_time.month_key()
         for x in (top, top / sub, folder):           # never through a link a session of the topic made there
             if x.is_symlink():
                 raise ValueError(f"{x.name} is a symbolic link")
@@ -625,11 +624,12 @@ class Core:
                 typed = now
                 with contextlib.suppress(Exception):
                     await ch.typing(p.chat, p.thread)
-            try:
-                events, p.offset = await asyncio.to_thread(svc.read_events, sid, p.offset)
-            except Exception:  # noqa: BLE001
-                events = []
-            self._note_events(p, events or [])
+            if ch.caps.edit:                           # only an app that edits shows the steps
+                try:
+                    events, p.offset = await asyncio.to_thread(svc.read_events, sid, p.offset)
+                except Exception:  # noqa: BLE001
+                    events = []
+                self._note_events(p, events or [])
             elapsed = now - p.started
             if ch.caps.edit and (p.trail or p.todos) and elapsed >= STATUS_DELAY:
                 text = render_status(p.trail, p.todos, elapsed, None, _lang())
@@ -653,21 +653,13 @@ class Core:
     @staticmethod
     def _note_events(p: Pending, events: list[dict]) -> None:
         """Steps and to-do list of the turn from its new events (as Telegram's _progress)."""
-        for ev in events:
-            if ev.get("type") == "tool_use":
-                inp = ev.get("input") if isinstance(ev.get("input"), dict) else {}
-                if ev.get("kind") == "todo":
-                    if isinstance(inp.get("todos"), list):
-                        p.todos = [t for t in inp["todos"] if isinstance(t, dict)]
-                    continue
-                p.steps += 1
-                p.last_step = str(ev.get("summary") or ev.get("name") or "")[:80]
-                p.trail.append({"id": ev.get("id"), "state": "run", "text": p.last_step or "tool"})
-            elif ev.get("type") == "tool_result":
-                for st in reversed(p.trail):
-                    if st.get("id") and st["id"] == ev.get("tool_use_id"):
-                        st["state"] = "error" if ev.get("is_error") else "ok"
-                        break
+        before = len(p.trail)
+        todos = shared.note(p.trail, events, text_max=80)
+        if todos is not None:
+            p.todos = todos
+        if len(p.trail) != before:
+            p.steps += len(p.trail) - before
+            p.last_step = next(reversed(p.trail))["text"]
 
     def _on_turn_end(self, session: dict, result: dict | None = None) -> None:
         """sessions.service callback (on the loop): answer the turns started from an app."""
@@ -702,26 +694,24 @@ class Core:
         info = [p.by_ref.pop(r) for r in done if r in p.by_ref]
         if info:                                       # the answer replies to its own message (the last of the turn)
             p.incoming, p.reply_to, p.heard = info[-1]
-        status, trail, todos, started = p.status, list(p.trail), list(p.todos), p.started
+        status, todos, started = p.status, list(p.todos), p.started
         if status is not None:                         # the last events of the turn (read before the summary)
             with contextlib.suppress(Exception):
                 events, p.offset = await asyncio.to_thread(_service().read_events, sid, p.offset)
                 self._note_events(p, events or [])
-                trail = list(p.trail)
+        trail = p.trail                                # this turn's: the next one gets a new trail below
         if not p.refs:
             self._pending.pop(sid, None)
             if p.task is not None and not p.task.done() and p.task is not asyncio.current_task():
                 p.task.cancel()
         else:                                          # the next turn gets a status of its own
             p.status, p.steps, p.shown, p.last_step, p.started = None, 0, "", "", time.monotonic()
-            p.trail, p.todos = [], []
+            p.trail, p.todos = shared.Trail(), []
         ch = self.channels.get(p.cid)
         if ch is None:
             return
         if status is not None and ch.caps.edit:
-            for st in trail:
-                if st["state"] == "run":
-                    st["state"] = "error" if failed else "ok"
+            trail.finish(failed)
             md = render_status(trail, todos, time.monotonic() - started, "error" if failed else "ok", _lang())
             with contextlib.suppress(Exception):
                 await ch.edit(status, mfmt.render(md, ch.caps.markdown, ch.caps.max_chars)[0])
@@ -735,14 +725,18 @@ class Core:
 
     async def send_answer(self, ch: Channel, chat: str, thread: str | None, session: dict, result: dict | None, *,
                           reply_to: str | None = None, incoming: Incoming | None = None, silent: bool = False,
-                          head: str = "") -> tuple[str, str]:
-        """The answer of the turn that just ended (its error, or "done" without text) -> (text, error)."""
+                          head: str = "", memo: dict | None = None) -> tuple[str, str]:
+        """The answer of the turn that just ended (its error, or "done" without text) -> (text, error).
+        memo: the text already read for another app (Sync.after_turn), kept there for the next ones."""
         sid = session.get("id", "")
-        text = ""
+        text = (memo or {}).get("text", "")
         at = (session.get("last_turn") or {}).get("at")    # the turn that ended: its own text, never the turn
-        with contextlib.suppress(Exception):               # before nor the next one (already started from the queue)
-            text = await asyncio.to_thread(_service().ended_turn_text, sid, float(at) if isinstance(
-                at, (int, float)) else None, bool(session.get("turn_died"))) or ""
+        if memo is None or "text" not in memo:             # before nor the next one (already started from the queue)
+            with contextlib.suppress(Exception):
+                text = await asyncio.to_thread(_service().ended_turn_text, sid, float(at) if isinstance(
+                    at, (int, float)) else None, bool(session.get("turn_died"))) or ""
+                if memo is not None:
+                    memo["text"] = text
         err = session.get("error") if session.get("state") == "error" else None
         if not err and isinstance(result, dict) and result.get("ok") is False:
             err = result.get("error") or "the turn failed"
@@ -833,8 +827,10 @@ class Core:
                 return
             await self._open(ch, inc.chat, sid, inc)
             return
-        sid = sid_thread or await asyncio.to_thread(store.bound, ch.id, inc.chat, inc.reply_to) \
-            or (await asyncio.to_thread(store.last, ch.id, inc.chat)).get("sid")
+        sid = sid_thread
+        if not sid:                                    # one read for the replied-to message and the last session
+            st = await asyncio.to_thread(store.load, ch.id)
+            sid = store.bound(ch.id, inc.chat, inc.reply_to, st) or store.last(ch.id, inc.chat, st).get("sid")
         s = await asyncio.to_thread(svc.get_session, sid) if sid else None
         if not s:
             await say(w("no_session", lang))
@@ -865,7 +861,7 @@ class Core:
         s = await asyncio.to_thread(_service().get_session, sid)
         if not s:
             return
-        await asyncio.to_thread(store.set_last, ch.id, chat, sid)
+        await _remember(store.set_last, ch.id, chat, sid)
         md = w("opened", _lang(), title=s.get("title") or "…")
         got = await self.sync.ensure_place(ch.id, sid) if ch.caps.threads and places_on(ch) else None
         if got:                                        # places on: the session goes on in its own place
@@ -982,8 +978,8 @@ class Core:
                                   silent=not (asks or rule == "loud"))
             if sent and ch.caps.edit:
                 last = sent[-1]
-                await asyncio.to_thread(store.note_alert, ch.id, ev.get("id"),
-                                        {"chat": last.chat, "msg_id": last.msg_id, "thread": last.thread})
+                await _remember(store.note_alert, ch.id, ev.get("id"),       # a damaged app never stops the next
+                                {"chat": last.chat, "msg_id": last.msg_id, "thread": last.thread})
 
     async def alert_update(self, cid: str | None, ev: dict) -> None:
         """An event changed (answered here or anywhere): its messages are edited (apps that edit)."""
@@ -998,7 +994,7 @@ class Core:
             with contextlib.suppress(Exception):
                 await ch.edit(sent, md, self._alert_buttons(ev, ch))
             if ev.get("resolved"):
-                await asyncio.to_thread(store.note_alert, ch.id, ev.get("id"), None)
+                await _remember(store.note_alert, ch.id, ev.get("id"), None)
 
 
 _core: Core | None = None

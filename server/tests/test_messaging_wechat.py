@@ -54,7 +54,8 @@ class Ilink:
         if name == "getupdates":
             self.cursor = body.get("get_updates_buf")
             if self.updates:
-                return httpx.Response(200, json=self.updates.pop(0))
+                u = self.updates.pop(0)
+                return httpx.Response(200, content=u) if isinstance(u, bytes) else httpx.Response(200, json=u)
             await asyncio.sleep(0.01)
             return httpx.Response(200, json={"ret": 0, "msgs": [], "get_updates_buf": self.cursor})
         if name == "sendmessage":
@@ -372,3 +373,58 @@ def test_setup_route_starts_the_qr_login(ilink, client):
             break
         time.sleep(0.02)
     assert app["linked"] and app["health"]["state"] == "connected" and "BOT-SECRET" not in json.dumps(app)
+
+
+async def test_damaged_state_file_never_stops_receiving(ilink):
+    """wechat.json unreadable (kept as it is): the message reaches the core, the long poll goes on with the cursor
+    in memory, and the reply still carries the conversation token."""
+    connected()
+    p = store._path("wechat")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"cursor": "C0", "ctx": {"u@im.wechat": "CT')               # truncated
+    one = {"message_id": 201, "from_user_id": "u@im.wechat", "message_type": 1, "context_token": "CTX9",
+           "item_list": [{"type": 1, "text_item": {"text": "hello"}}]}
+    two = {"message_id": 202, "from_user_id": "u@im.wechat", "message_type": 1,
+           "item_list": [{"type": 1, "text_item": {"text": "again"}}]}
+    ilink.updates = [{"ret": 0, "msgs": [one], "get_updates_buf": "C1"},
+                     {"ret": 0, "msgs": [two], "get_updates_buf": "C2"}]
+    core = StubCore()
+    ch = wechat.WeChatChannel(core)
+    await ch.start()
+    await until(lambda: len(core.received) == 2)
+    assert [i.text for i in core.received] == ["hello", "again"]
+    assert ilink.of("getupdates")[1]["get_updates_buf"] == "C1"
+    assert ch.health()["state"] != "failed"
+    await ch.send("u@im.wechat", "Hi")
+    assert ilink.of("sendmessage")[-1]["msg"]["context_token"] == "CTX9"
+    await ch.stop()
+    assert p.read_text().startswith('{"cursor": "C0"')                        # never written over
+
+
+async def test_msgs_that_is_not_a_list_never_stops_receiving(ilink):
+    """A getupdates answer whose msgs is not a list is skipped: the long poll goes on to the next batch."""
+    connected()
+    nxt = {"message_id": 301, "from_user_id": "u@im.wechat", "message_type": 1,
+           "item_list": [{"type": 1, "text_item": {"text": "next poll"}}]}
+    ilink.updates = [{"ret": 0, "msgs": 5, "get_updates_buf": "C1"},
+                     {"ret": 0, "msgs": [nxt], "get_updates_buf": "C2"}]
+    core = StubCore()
+    ch = wechat.WeChatChannel(core)
+    await ch.start()
+    await until(lambda: [i.text for i in core.received] == ["next poll"])
+    assert ch.health()["state"] != "failed"
+    await ch.stop()
+
+
+async def test_deeply_nested_answer_never_stops_receiving(ilink):
+    """A getupdates body nested too deep for the JSON decoder (RecursionError) is a bad answer: retried, not fatal."""
+    connected()
+    nxt = {"message_id": 302, "from_user_id": "u@im.wechat", "message_type": 1,
+           "item_list": [{"type": 1, "text_item": {"text": "after"}}]}
+    ilink.updates = [b"[" * 200000 + b"]" * 200000, {"ret": 0, "msgs": [nxt], "get_updates_buf": "C2"}]
+    core = StubCore()
+    ch = wechat.WeChatChannel(core)
+    await ch.start()
+    await until(lambda: [i.text for i in core.received] == ["after"])
+    assert ch.health()["state"] != "failed"
+    await ch.stop()

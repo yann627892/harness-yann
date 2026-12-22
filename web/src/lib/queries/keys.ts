@@ -68,10 +68,11 @@ export const qk = {
     changelog: ['system', 'changelog'] as const,
     preflight: ['system', 'preflight'] as const,
     cleanup: ['system', 'cleanup'] as const,
+    attachments: ['system', 'attachments'] as const,
   },
   memory: ['memory'] as const,
   memoryReview: ['memory', 'review'] as const,
-  stats: { tokens: ['stats', 'tokens'] as const, budget: ['stats', 'budget'] as const },
+  stats: { tokens: ['stats', 'tokens'] as const, budget: ['stats', 'budget'] as const, plans: ['stats', 'plans'] as const },
   docs: {
     list: ['docs', 'list'] as const,
     full: ['docs', 'full'] as const,
@@ -134,7 +135,7 @@ export const BUS_KEYS: Record<BusTopic, readonly (readonly unknown[])[]> = {
   // a webhook or an event was added, changed, removed, or one of them was called (Settings -> Webhooks / Events)
   webhooks: [['webhooks']],
   // the default engine, OpenCode's model or install changed (Settings -> Engine)
-  engines: [['engines']],
+  engines: [['engines'], ['stats', 'plans']],
 }
 
 /** Query keys of one bus topic: `agents:<path>` = that agent's thread or unread changed (a message, a feed event
@@ -160,10 +161,10 @@ export const isLiveKey = (key: readonly unknown[]) => LIVE_KEYS.some((p) => p.ev
 
 /** Extra keys when one batch carries both `sessions` and `workspace`: the server pairs them when a session starts
  *  or ends a turn (state/unread change), appears or goes away. A turn may reveal an expired Claude sign-in and
- *  moves the token stats; plain `sessions` events (metadata while a turn streams, queue edits) do not. An agent's
+ *  moves the token stats, the budget and the other plans' usage; plain `sessions` events (metadata while a turn streams, queue edits) do not. An agent's
  *  turns (a run started by a schedule or `maxxing agents run` too) come with `agents:<path>` from the server's
  *  session watcher: only that agent's page refetches, not every open agent page on every session's turn. */
-export const BUS_TURN_KEYS: readonly (readonly unknown[])[] = [qk.claude, qk.stats.tokens]
+export const BUS_TURN_KEYS: readonly (readonly unknown[])[] = [qk.claude, qk.stats.tokens, qk.stats.budget, qk.stats.plans]
 
 /** What the open streams keep fresh by themselves: `bus` = /api/stream is connected (useGlobalBus), `sessions` =
  *  ids whose own stream is connected (useSessionStream: its `state` frames carry the Session at every change). */

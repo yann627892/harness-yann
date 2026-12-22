@@ -295,6 +295,25 @@ def test_clean_drops_old_versions_orphans_caches_and_big_logs(st, monkeypatch):
     assert (st / "logs/server.log").stat().st_size == deps.LOG_KEEP
 
 
+def test_dry_clean_counts_an_old_headless_shell_once(st, monkeypatch):
+    br = st / "tools/browsers"
+    (br / "chromium_headless_shell-1200").mkdir(parents=True)
+    monkeypatch.setattr(deps, "playwright_revisions", lambda py=None: {"playwright": "1243"})
+    dry = [x for x in deps.clean(dry=True) if x["path"].endswith("chromium_headless_shell-1200")]
+    assert len(dry) == 1 and dry[0]["why"] == "browser no longer used"
+
+
+def test_in_use_matches_a_root_or_what_is_under_it(monkeypatch, tmp_path):
+    from maxxing import mac
+    monkeypatch.setattr(deps.sys, "platform", "darwin")
+    monkeypatch.setattr(deps, "Path", lambda p: tmp_path / "noproc" if p == "/proc" else Path(p))
+    roots = [Path("/r/a"), Path("/r/ab"), Path("/r/b/c"), Path("/r/d")]
+    monkeypatch.setattr(mac, "process_paths", lambda: {"/r/a//x", "/r/abc", "/r/b/c", "/r/dd/e", "rel"})
+    assert deps._in_use(roots) == {Path("/r/a"), Path("/r/b/c")}
+    monkeypatch.setattr(mac, "process_paths", lambda: {"/anything"})
+    assert deps._in_use([Path("/")]) == {Path("/")}
+
+
 # ---- check (OSV) -----------------------------------------------------------------------------------------------
 def test_check_notifies_once_per_advisory_set(mx, monkeypatch):
     from maxxing import depcheck, feed
@@ -439,6 +458,33 @@ def test_session_path_keeps_the_node_the_server_has(st, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(sysbin))
     assert str(st / "tools/nodejs/current/bin") not in spawn.base_env()["PATH"].split(":")
 
+
+
+def _fake_node(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "node").write_text("#!/bin/sh\n")
+    (folder / "node").chmod(0o755)
+    return folder / "node"
+
+
+def test_pdf_node_prefers_the_managed_node_over_an_older_system_one(st, monkeypatch, tmp_path):
+    """print_pdf.mjs needs Node.js 22 (global WebSocket): a server with an older system Node.js (Debian 12 ships 18)
+    and the managed one installed prints with the managed one, not with the first `node` of the PATH."""
+    from maxxing import cmd_video
+    managed = _fake_node(st / "tools/nodejs/current/bin")
+    monkeypatch.setenv("PATH", str(_fake_node(tmp_path / "sysbin").parent))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cmd_video._node() == str(managed)
+
+
+def test_pdf_node_falls_back_to_the_system_node(st, monkeypatch, tmp_path):
+    from maxxing import cmd_video
+    if shutil.which("node", path="/usr/local/bin"):
+        pytest.skip("this box has a Node.js in /usr/local/bin")
+    system = _fake_node(tmp_path / "sysbin")
+    monkeypatch.setenv("PATH", str(system.parent))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cmd_video._node() == str(system)
 
 # ---- uninstall -------------------------------------------------------------------------------------------------
 def test_uninstall_purge_removes_what_the_manifest_lists(st, tmp_path, monkeypatch):
@@ -776,3 +822,52 @@ def test_claude_code_is_optional_with_another_engine(monkeypatch):
     monkeypatch.setattr(deps, "fetch_verified", refused)
     with pytest.raises(deps.DepError):                      # asked for by name: it is really tried
         deps._up_claude(deps.get("claude"), explicit=True)
+
+
+def test_rcodesign_is_pinned_and_installed_by_update(st, monkeypatch):
+    """rcodesign signs the Mac app the server serves: pinned for both machines, installed by `maxxing update`
+    (deps update) when missing, checked before it is put in the bin folder."""
+    c = deps.get("rcodesign")
+    assert c["version"] == "0.29.0" and c["update"] == "auto" and c["path"] == "/usr/local/bin/rcodesign"
+    for m in ("x86_64", "aarch64"):
+        assert re.fullmatch(r"[0-9a-f]{64}", deps.sha_of(c, m))
+        assert deps.url_of(c, m).endswith(f"apple-codesign-0.29.0-{m}-unknown-linux-musl.tar.gz")
+    assert deps.installed("rcodesign")["version"] is None
+    monkeypatch.setattr(deps, "machine", lambda: "x86_64")
+
+    def fake_fetch(url, sha, dest, timeout=600):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            data = f"#!/bin/sh\necho 'rcodesign {c['version']}'\n".encode()
+            ti = tarfile.TarInfo("apple-codesign-x/rcodesign"); ti.size, ti.mode = len(data), 0o755
+            t.addfile(ti, io.BytesIO(data))
+        dest.write_bytes(buf.getvalue())
+        return dest
+    monkeypatch.setattr(deps, "fetch_verified", fake_fetch)
+    assert deps.update(["rcodesign"], log=lambda s: None)[0]["result"] == "installed"
+    assert deps.installed("rcodesign")["version"] == c["version"]
+    assert (deps.LINK_DIR / "rcodesign").stat().st_mode & 0o111
+    assert [r["level"] for r in deps.verify(["rcodesign"])] == ["ok"]
+    assert deps.update(["rcodesign"], log=lambda s: None)[0]["result"] == "ok"
+
+
+def test_install_sh_installs_rcodesign_from_deps_toml(tmp_path):
+    """install_rcodesign puts the archive's binary in BIN_DIR, says so, and a failed download only warns."""
+    text = INSTALL.read_text()
+    assert "dep_fetch rcodesign" in text and "install_toolchain" in text.split("run_step \"Python toolchain")[1][:40]
+    data = b"#!/bin/sh\necho 'apple-codesign 0.29.0'\n"
+    tar = tmp_path / "src.tar.gz"
+    with tarfile.open(tar, "w:gz") as t:
+        ti = tarfile.TarInfo("apple-codesign-0.29.0-x/rcodesign"); ti.size, ti.mode = len(data), 0o755
+        t.addfile(ti, io.BytesIO(data))
+    bin_dir, work = tmp_path / "bin", tmp_path / "work"
+    work.mkdir()
+    base = f'INSTALL_DIR="{ROOT}"; BIN_DIR="{bin_dir}"; WORK="{work}"; '
+    r = sh(base + f'dep_fetch() {{ cp "{tar}" "$2"; }}; install_rcodesign; echo rc=$?', PATH="/usr/bin:/bin")
+    assert "rc=0" in r.stdout and "sha256 checked" in r.stdout, r.stdout + r.stderr
+    assert (bin_dir / "rcodesign").stat().st_mode & 0o111
+    again = sh(base + 'dep_fetch() { return 1; }; install_rcodesign; echo rc=$?', PATH=f"{bin_dir}:/usr/bin:/bin")
+    assert "rc=0" in again.stdout and "rcodesign 0.29.0" in again.stdout          # already there: no download
+    (bin_dir / "rcodesign").unlink()
+    failed = sh(base + 'dep_fetch() { return 1; }; install_rcodesign; echo rc=$?')
+    assert "rc=0" in failed.stdout and "maxxing deps update rcodesign" in failed.stdout     # not fatal, says the fix

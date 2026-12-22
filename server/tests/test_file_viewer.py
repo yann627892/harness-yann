@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import subprocess
 import tarfile
@@ -8,6 +9,7 @@ import zipfile
 
 import pytest
 
+from maxxing import config
 from maxxing.api import filesite
 
 from test_files import tree  # noqa: F401  (fixture)
@@ -197,6 +199,51 @@ def test_site_path_with_a_too_long_name_is_a_404(client, tree):  # noqa: F811
     for rel in ("a" * 300, "a" * 300 + ".css", "a" * 300 + "/x.css"):
         assert client.get(f"{base}/{rel}").status_code == 404, rel
     assert client.get(base + "/a.css").status_code == 200
+
+
+def test_site_path_through_a_symlink_loop_is_a_404(client, tree):  # noqa: F811
+    from fastapi.testclient import TestClient
+    site = tree / "loopsite"
+    site.mkdir()
+    (site / "index.html").write_text("hi")
+    (site / "a.css").write_text("b")
+    os.symlink("loop.js", site / "loop.js")
+    os.symlink("d", site / "d")
+    url = client.get("/api/files/site-url", params={"path": str(site / "index.html")}).json()["url"]
+    base = url.rsplit("/", 1)[0]
+    c = TestClient(client.app, raise_server_exceptions=False, cookies=dict(client.cookies))
+    for rel in ("loop.js", "d/x.js"):
+        assert c.get(f"{base}/{rel}").status_code == 404, rel
+    assert c.get(base + "/a.css").status_code == 200
+
+
+def test_single_page_turned_into_a_symlink_loop_is_a_404(client, mx):
+    from fastapi.testclient import TestClient
+    ws = config.workspace().resolve()
+    config.save_config({**config.load_config(), "files_root": str(ws.parent)})
+    ws.mkdir(parents=True, exist_ok=True)
+    page = ws / "page.html"
+    page.write_text("hi")
+    url = client.get("/api/files/site-url", params={"path": str(page)}).json()["url"]
+    page.unlink()
+    os.symlink("page.html", page)                  # the page became a loop after its link was given
+    c = TestClient(client.app, raise_server_exceptions=False, cookies=dict(client.cookies))
+    assert c.get(url).status_code == 404
+
+
+def test_preview_folder_turned_into_a_symlink_loop_is_a_404(client, tree):  # noqa: F811
+    """The page's folder itself replaced by a link to itself (site -> site): 404, not a 500 (folder and file= links)."""
+    from fastapi.testclient import TestClient
+    site = tree / "loopdir"
+    site.mkdir()
+    (site / "index.html").write_text("hi")
+    url = client.get("/api/files/site-url", params={"path": str(site / "index.html")}).json()["url"]
+    one = filesite.make_token(site, file="index.html")
+    shutil.rmtree(site)
+    os.symlink("loopdir", site)                    # the folder became a loop after its link was given
+    c = TestClient(client.app, raise_server_exceptions=False, cookies=dict(client.cookies))
+    assert c.get(url).status_code == 404
+    assert c.get(f"/api/files/site/{one}/index.html").status_code == 404
 
 
 def test_a_site_link_ends_with_the_browser_that_asked_for_it(client, tree):  # noqa: F811

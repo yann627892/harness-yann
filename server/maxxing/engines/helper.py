@@ -33,9 +33,12 @@ Stdlib only (the runner imports the drivers; the helpers run without the server'
 """
 from __future__ import annotations
 
+import collections
+import errno
 import ctypes
 import fcntl
 import json
+import math
 import os
 import platform
 import re
@@ -46,6 +49,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 from maxxing.engines import contract, mcp_bridge, sandbox
 
@@ -64,10 +68,11 @@ class HelperEngine(contract.Engine):
         """The helper's process: `engines.command(id)`, the start command as its first line, the environment of the
         turn - the server's, the vault keys the turn may see, the session's own variables and the one key selected
         for the provider of its model (providers.engine_env; "" removes: never Claude Code's own sign-in)."""
-        from maxxing import config, engines, providers
+        from maxxing import config, engines, providers, workspace_time
         from maxxing.sessions import spawn
         env = spawn.base_env()
         env.update(spawn.vault_env(keys=spec.keys, path=spec.path))
+        env.update(workspace_time.env())       # the model's shell (`date`) reads the workspace's clock
         env.update({str(k): str(v) for k, v in spec.env.items() if spawn.ENV_NAME_RE.match(str(k))})
         for k, v in providers.engine_env(config.load_config(), self.id, spec.model, agent=spec.agent).items():
             if v:
@@ -179,9 +184,13 @@ def imported_files(cwd: str, policy: "contract.Policy | None" = None) -> list[st
     when the turn itself could read the file: a regular file inside the workspace or the turn's folder (links
     resolved), that the turn's `policy` neither hides nor forbids to read (`sandbox.unreadable`). The others are
     left out and named on stderr."""
-    out: list[str] = []
     md = Path(cwd) / "CLAUDE.md"
-    text = own_text(str(md), cwd, policy)
+    return _imports_of(own_text(str(md), cwd, policy), md, cwd, policy)
+
+
+def _imports_of(text: str | None, md: Path, cwd: str, policy: "contract.Policy | None") -> list[str]:
+    """imported_files() of a CLAUDE.md text already read (instructions(): one read of it, not two)."""
+    out: list[str] = []
     if text is None:
         return out
     roots = _roots(cwd)
@@ -198,6 +207,8 @@ def imported_files(cwd: str, policy: "contract.Policy | None" = None) -> list[st
         if not ok:
             if os.path.lexists(p):
                 sys.stderr.write(f"harness: import not followed (outside the workspace, hidden or too large): {rel}\n")
+            else:                                  # renamed or deleted: named too, as the docstring promises
+                sys.stderr.write(f"harness: import not found: {rel}\n")
             continue
         if p not in out:
             out.append(p)
@@ -276,10 +287,11 @@ def instructions(run: Run) -> str:
     spec, cwd = run.spec, run.cwd
     parts: list[str] = []
     if not spec.ephemeral:
-        own = own_text(str(Path(cwd) / "CLAUDE.md"), cwd, spec.policy)     # (not a file the turn may not read)
+        md = Path(cwd) / "CLAUDE.md"
+        own = own_text(str(md), cwd, spec.policy)                # (not a file the turn may not read)
         if own is not None:
             parts.append(own)
-        for f in imported_files(cwd, spec.policy):
+        for f in _imports_of(own, md, cwd, spec.policy):
             text = read_import(f)                                # never through a link put there since the check
             if text is not None:
                 parts.append(f"<!-- {f} -->\n" + text)
@@ -412,7 +424,7 @@ def engine_pids(proc: subprocess.Popen, binary: str) -> list[int]:
 ERROR_LINE = re.compile(r"\b(error|fatal|panicked|denied|refused|unauthorized|forbidden)\b", re.I)
 
 
-def stderr_error(lines: list[str]) -> str:
+def stderr_error(lines: Iterable[str]) -> str:
     """What the engine said before failing: its error lines (`Error: ...`, `ERROR codex_core: ...`), else its last
     lines without the warnings."""
     lines = [ln.strip() for ln in lines if ln.strip() and not ln.strip().upper().startswith("WARN")]
@@ -436,7 +448,7 @@ class Turn:
         self.cost = 0.0                       # this turn's
         self.usage = contract.usage()         # this turn's tokens
         self.errors: list[str] = []
-        self.stderr: list[str] = []
+        self.stderr: collections.deque[str] = collections.deque(maxlen=STDERR_KEEP)   # its last lines (N29)
         self.proc: subprocess.Popen | None = None
         self.binary = ""
         self.interrupted = False
@@ -477,9 +489,11 @@ class Turn:
                              engine=self.eng.ID))
 
     def spend(self, cost: float) -> None:
-        """This turn's cost so far: past the agent's budget, the turn stops."""
-        self.cost = cost
-        if self.budget is not None and cost >= self.budget and not self.over_budget:
+        """This turn's cost so far: past the agent's budget, the turn stops. A cost that is not a finite number (a
+        price row gone wrong) is no cost, and under a budget it stops the turn: NaN never reaches the budget."""
+        bad = not isinstance(cost, (int, float)) or not math.isfinite(cost)
+        self.cost = 0.0 if bad else cost
+        if self.budget is not None and (bad or cost >= self.budget) and not self.over_budget:
             self.over_budget = True
             self.interrupt()
 
@@ -510,16 +524,21 @@ class Turn:
         mine = self.eng.home() / "homes" / safe_name(self.run.tid)
         if mine.is_dir() and not mine.is_symlink():
             own.append(str(mine))
-        try:
-            self.proc = sandbox.popen(self.argv(binary), self.run.box, own, self.eng.API_DOMAINS,
-                                      cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                      preexec_fn=_child)
-        except OSError as e:                  # binary removed or not executable: the turn ends WITH a result
-            self.errors.append(f"{self.eng.LABEL} could not start: {e}"[:300])
-            return
+        for wait in (0.5, 1, 2, 4, 0):        # ETXTBSY: an install of an older Harness still writing the binary
+            try:
+                self.proc = sandbox.popen(self.argv(binary), self.run.box, own, self.eng.API_DOMAINS,
+                                          cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                          preexec_fn=_child)
+                break
+            except OSError as e:              # binary removed or not executable: the turn ends WITH a result
+                if e.errno == errno.ETXTBSY and wait:
+                    time.sleep(wait)
+                    continue
+                self.errors.append(f"{self.eng.LABEL} could not start: {e}"[:300])
+                return
         if self.interrupted:                  # the interrupt came while it was starting
-            self.interrupt()
+            self.interrupt(hard=not getattr(self, "soft", False))
         try:
             self.feed()
         except (OSError, ValueError):
@@ -529,7 +548,6 @@ class Turn:
             try:
                 for ln in self.proc.stderr:
                     self.stderr.append(ln)
-                    del self.stderr[:-STDERR_KEEP]
             except (OSError, ValueError):
                 pass
         t = threading.Thread(target=errs, daemon=True)
@@ -580,13 +598,15 @@ class Turn:
         """A message written while this turn runs, added to it (CAPS inject); False: it runs as the next turn."""
         return False
 
-    def interrupt(self) -> None:
+    def interrupt(self, hard: bool = True) -> None:
         """Cut the turn short: the stop signal to the engine itself (it ends its turn and keeps its thread), its whole
-        group killed if it is still there after GRACE_S."""
+        group killed if it is still there after GRACE_S - only for a Stop or a budget (`hard`): a steer (`interrupt`
+        command, hard=False) never escalates to a kill, the next message waits for the engine to end its turn."""
         p = self.proc
         if p is not None and p.poll() is not None:
             return                            # it ended by itself first: the turn is whole, not cut short
         self.interrupted = True
+        self.soft = not hard and getattr(self, "soft", True)
         if p is None:
             return
         pids = engine_pids(p, self.binary) if sys.platform.startswith("linux") else [p.pid]
@@ -598,15 +618,17 @@ class Turn:
                 os.killpg(p.pid, signal.SIGTERM)
         except OSError:
             pass
+        if not hard:
+            return
 
-        def hard() -> None:
+        def hard_kill() -> None:
             time.sleep(GRACE_S)
             if p.poll() is None:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
                 except OSError:
                     pass
-        threading.Thread(target=hard, daemon=True).start()
+        threading.Thread(target=hard_kill, daemon=True).start()
 
 
 # -- main ------------------------------------------------------------------------------------------------------
@@ -699,7 +721,7 @@ def main(argv: list[str], eng) -> int:
             if cmd.get("cmd") == "interrupt":
                 with cond:
                     if current:
-                        current[-1].interrupt()
+                        current[-1].interrupt(hard=False)      # a steer: never a kill
                     elif setup["on"] or messages:      # a message waits or its turn is being made: it starts
                         setup["early"] = True          # already interrupted (else nothing runs: nothing to stop)
             elif cmd.get("cmd") == "answer":
@@ -751,7 +773,7 @@ def main(argv: list[str], eng) -> int:
                 current[:] = [turn]
                 setup["on"], early, setup["early"] = False, setup["early"], False
             if early:
-                turn.interrupt()
+                turn.interrupt(hard=False)
             created = sandbox.Created(run.box.walls)
             turn.run_cli(b, env)
             with cond:
@@ -811,25 +833,87 @@ def node(install: bool = True) -> str | None:
     return str(ours) if ours else None
 
 
+def _exchange(a: Path, b: Path) -> bool:
+    """Swap two folders in one step (Linux renameat2 RENAME_EXCHANGE): a turn that starts meanwhile sees the old
+    one or the new one, never a half-written binary. False where the system cannot (then two renames)."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        f = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    f.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    at = -100                                       # AT_FDCWD
+    return f(at, os.fsencode(str(a)), at, os.fsencode(str(b)), 2) == 0     # 2 = RENAME_EXCHANGE
+
+
+def _swap_in(new: Path, d: Path) -> Path | None:
+    """Put the freshly installed `new` folder in place of `d`. Returns where the old `d` now is (None: there was
+    none), for the caller to remove once the new one is checked, or to put back (`_put_back`)."""
+    if d.is_dir() and not d.is_symlink():
+        if _exchange(new, d):
+            return new
+        old = d.with_name(f"{d.name}.old-{os.getpid()}")
+        os.rename(d, old)
+        os.rename(new, d)
+        return old
+    os.rename(new, d)
+    return None
+
+
+def _put_back(old: Path, d: Path) -> None:
+    """The folder `_swap_in` took out goes back in place of `d`; the one swapped in is removed."""
+    import shutil
+    if _exchange(old, d):
+        shutil.rmtree(old, ignore_errors=True)
+    else:
+        shutil.rmtree(d, ignore_errors=True)
+        os.rename(old, d)
+
+
 def npm_install(eng, pkg: str, version: str) -> tuple[bool, str]:
-    """Install one npm package (the engine's binary for this platform) under <home>/npm, no install scripts."""
+    """Install one npm package (the engine's binary for this platform) under <home>/npm, no install scripts.
+    Installed in a folder beside it, then swapped in at once: an install (Settings -> Engine -> Install, also of
+    the same version) never rewrites the binary a session is starting (\"Text file busy\")."""
     import shutil
     n = node()
     npm = shutil.which("npm", path=f"{Path(n).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}") if n else None
     if not npm:
         return False, f"npm not found (Node.js is needed to download {eng.LABEL})"
     d = eng.home() / "npm"
-    d.mkdir(parents=True, exist_ok=True)
+    if d.is_symlink() and d.is_dir():       # moved to another disk and linked back: installed into the target
+        d = d.resolve()
+    d.parent.mkdir(parents=True, exist_ok=True)
+    for left in (*d.parent.glob(f"{d.name}.new-*"), *d.parent.glob(f"{d.name}.old-*")):
+        # an install stopped half-way (restart, out of memory); installs never overlap (engines.install's lock)
+        if left.is_dir() and not left.is_symlink():
+            shutil.rmtree(left, ignore_errors=True)
+        else:
+            left.unlink(missing_ok=True)
+    tmp = d.with_name(f"{d.name}.new-{os.getpid()}")
+    tmp.mkdir()
     env = {**os.environ, "PATH": f"{Path(n).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"}    # npm runs `node`
     try:
-        p = subprocess.run([npm, "install", "--prefix", str(d), "--no-save", "--ignore-scripts", "--no-audit",
-                            "--no-fund", pkg], capture_output=True, text=True, timeout=900, env=env)
-    except subprocess.TimeoutExpired:
-        return False, "npm install did not finish in 15 min"
-    except OSError as e:
-        return False, f"npm install could not run: {e}"[:800]
-    if p.returncode or not eng.binary():
-        return False, (p.stderr or p.stdout or "npm install failed").strip()[-800:]
+        try:
+            p = subprocess.run([npm, "install", "--prefix", str(tmp), "--no-save", "--ignore-scripts", "--no-audit",
+                                "--no-fund", pkg], capture_output=True, text=True, timeout=900, env=env)
+        except subprocess.TimeoutExpired:
+            return False, "npm install did not finish in 15 min"
+        except OSError as e:
+            return False, f"npm install could not run: {e}"[:800]
+        if p.returncode:
+            return False, (p.stderr or p.stdout or "npm install failed").strip()[-800:]
+        try:
+            old = _swap_in(tmp, d)
+        except OSError as e:
+            return False, f"could not put the new {eng.LABEL} in place: {e}"[:800]
+        if not eng.binary():                # npm exited 0 without the binary: the engine that worked stays
+            if old:
+                _put_back(old, d)
+            return False, (p.stderr or p.stdout or f"npm install did not bring the {eng.LABEL} program").strip()[-800:]
+        if old:
+            shutil.rmtree(old, ignore_errors=True)    # a running binary keeps its file until it exits
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return True, version
 
 
@@ -891,7 +975,8 @@ def fill(ns: dict) -> None:
     """The functions most engine modules write the same way, given to a module that did not write them
     (`helper.fill(globals())` at its end): `home`, `binary` (BIN_ENV, else BIN_PATH under its home), `version`,
     `model_setting`, `model_of`, `models` (vendor_models: its VENDOR_MODELS, then its vendor's own API),
-    `info` and `main`. A module keeps its own version of any of them by defining it first."""
+    `info`, `main` and, for an npm package (PACKAGE, NODE_MIN), `install`. A module keeps its own version of any of
+    them by defining it first."""
     eid, mod = ns["ID"], sys.modules[ns["__name__"]]
 
     def home() -> Path:
@@ -936,8 +1021,20 @@ def fill(ns: dict) -> None:
     def main_(argv: list[str]) -> int:
         return main(argv, mod)
 
-    for name, fn in (("home", home), ("binary", binary), ("version", version), ("model_setting", model_setting),
-                     ("model_of", model_of), ("models", models), ("info", info), ("main", main_)):
+    def install(version: str | None = None) -> tuple[bool, str]:
+        """Install the pinned PACKAGE (npm, no install scripts); a Node.js program: Node NODE_MIN at least."""
+        version = version or ns["PIN"]
+        have = node_version(node())
+        if have < ns["NODE_MIN"]:
+            need = ".".join(map(str, ns["NODE_MIN"]))
+            return False, f"{ns['LABEL']} needs Node.js {need} or newer (found: {'.'.join(map(str, have)) or 'none'})"
+        return npm_install(mod, f"{ns['PACKAGE']}@{version}", version)
+
+    std = [("home", home), ("binary", binary), ("version", version), ("model_setting", model_setting),
+           ("model_of", model_of), ("models", models), ("info", info), ("main", main_)]
+    if "PACKAGE" in ns and "NODE_MIN" in ns:          # an npm package run by Node.js: the standard install
+        std.append(("install", install))
+    for name, fn in std:
         if name not in ns:
             fn.__name__ = name
             ns[name] = fn
