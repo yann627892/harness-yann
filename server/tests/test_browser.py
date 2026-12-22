@@ -85,6 +85,16 @@ def test_devtools_commands_that_are_refused():
     assert rules.check_command("x" * (2 << 20))[0] == "command too large"
 
 
+def test_a_too_large_command_is_still_answered_with_its_id():
+    from maxxing.browser import relay
+    big = json.dumps({"id": 42, "method": "Runtime.evaluate", "params": {"expression": "1" * (2 << 20)},
+                      "sessionId": "S"})
+    for raw in (big, big.encode()):
+        fwd, err = relay.filter_command(raw, None)
+        assert fwd is None and err is not None, "a refused command without an answer leaves the client waiting"
+        assert json.loads(err) == {"id": 42, "error": {"code": -32000, "message": "command too large"}}
+
+
 def test_the_policy_blocks_local_pages_and_downloads():
     from maxxing.browser import rules
     p = rules.policy(downloads=False)
@@ -1747,6 +1757,25 @@ def test_claude_gives_a_page_only_files_of_its_folder(tmp_path, monkeypatch):
             pool_mod.claude_file(B(), "projects/acme/topics/blog", bad)
 
 
+def test_a_link_loop_or_a_nul_byte_in_a_given_path_is_a_tool_error(tmp_path, monkeypatch):
+    """upload_file: a link that points to itself or a NUL byte in a path is a clear refusal (BrowserError, a tool
+    error), never an exception that fails the whole call."""
+    from maxxing import browser, config
+    from maxxing.browser import pool as pool_mod
+    monkeypatch.setenv("MAXXING_BROWSER_LAUNCH", "direct")
+    ws = tmp_path / "ws"
+    topic = ws / "projects" / "acme" / "topics" / "blog"
+    topic.mkdir(parents=True)
+    (topic / "loop").symlink_to(topic / "loop")
+    monkeypatch.setattr(config, "workspace", lambda: ws)
+
+    class B:
+        run = tmp_path / "run" / "main"
+    for bad in ("loop", "a\x00b.pdf"):
+        with pytest.raises(browser.BrowserError):
+            pool_mod.claude_file(B(), "projects/acme/topics/blog", bad)
+
+
 def test_a_folder_swapped_for_a_link_never_carries_an_outside_file_to_a_page(tmp_path, monkeypatch):
     import io
     import threading
@@ -1899,6 +1928,43 @@ def test_new_tabs_are_made_one_at_a_time_in_their_navigator(mx):
         assert b.tabs.claims == []
     asyncio.run(run())
     assert pool_mod.Turn("s9", "agent:projects/acme/topics/blog/agents/w").nav == "agent:projects/acme/topics/blog/agents/w"
+
+
+def test_a_tab_woken_up_twice_keeps_one_page(mx):
+    """A double click on a sleeping tab: the second wake reuses the page of the first (pool.create rechecks under its
+    lock), and a page claimed for a tab that already has one stays a tab of its own - closing the first page never
+    takes the tab of the second."""
+    from maxxing.browser.tabs import Tabs
+    by = {"kind": "you"}
+    sleeping = {"key": "k1", "url": "https://a.example/", "title": "", "by": by, "nav": "me", "at": 1.0, "used": 1.0}
+    t = Tabs("main")
+    t.put([dict(sleeping)])
+    for tid in ("T1", "T2"):                                  # what two pool.create(key=k1) in a row did
+        c = t.claim(by, "me", "k1")
+        t.resolve({"targetId": tid, "type": "page", "url": "https://a.example/"})
+        t.unclaim(c)
+        t.assign(tid, by, "me", "k1")
+    assert t.of_target("T1")["key"] == "k1" and t.of_target("T2")["key"] != "k1"
+    t.gone("T1")
+    assert t.of_target("T2") is not None
+
+    p, b = _browser()
+    b.tabs.put([dict(sleeping)])
+
+    class FakeWatcher:
+        n = 0
+
+        async def open_tab(self, url, nav):
+            FakeWatcher.n += 1
+            await asyncio.sleep(0.01)
+            return f"new{FakeWatcher.n}"
+    b.watcher = FakeWatcher()
+
+    async def run():
+        return await asyncio.gather(p.create(b, by, "https://a.example/", "me", key="k1"),
+                                    p.create(b, by, "https://a.example/", "me", key="k1"))
+    a, c = asyncio.run(run())
+    assert a == c == "new1" and FakeWatcher.n == 1 and b.tabs.items["k1"]["target"] == "new1"
 
 
 def test_a_navigator_id_names_an_agent_folder_or_nothing():
@@ -3555,6 +3621,59 @@ def test_the_window_of_the_navigator_watched_is_on_the_screen_the_others_beside_
     asyncio.run(run())
 
 
+def test_a_window_opened_while_the_windows_are_being_arranged_is_placed_too():
+    """soon() did nothing while a placing was running, and that placing worked on the windows open when it started:
+    a window opened meanwhile stayed where Chromium put it (often on the tile someone watches)."""
+    from maxxing.browser import unit, vnc
+    slow = asyncio.Event()
+
+    class Cdp:
+        def __init__(self):
+            self.bounds = {}
+            self.asked = asyncio.Event()
+
+        async def call(self, method, params=None, timeout=0, **kw):
+            if method == "Browser.getWindowForTarget":
+                if params["targetId"] == "t-a":                   # the first new window: the placing waits here
+                    self.asked.set()
+                    await slow.wait()
+                return {"windowId": {"t-me": 1, "t-a": 2, "t-b": 3}[params["targetId"]]}
+            if method == "Browser.setWindowBounds":
+                self.bounds[params["windowId"]] = params["bounds"]["left"]
+            return {}
+
+    class Watcher:
+        cdp = Cdp()
+        pages = {"t-me": {}}
+        navs = {"t-me": "me", "t-a": "session:one111", "t-b": "session:two222"}
+
+        def nav_of(self, tid):
+            return self.navs[tid]
+
+        def front(self, nav):
+            return next((t for t, n in self.navs.items() if n == nav and t in self.pages), None)
+
+    async def run():
+        w = Watcher()
+        lay = vnc.Layout(w)
+        await lay.join(1, "me")
+        assert w.cdp.bounds == {1: 0}
+        w.pages["t-a"] = {}
+        lay.soon()
+        await asyncio.wait_for(w.cdp.asked.wait(), 5)             # placing t-a
+        w.pages["t-b"] = {}                                       # a window opens meanwhile
+        lay.soon()
+        slow.set()
+        away = unit.VNC_SCREEN[0] * unit.VNC_TILES
+        for _ in range(100):
+            if 3 in w.cdp.bounds:
+                break
+            await asyncio.sleep(0.02)
+        assert w.cdp.bounds == {1: 0, 2: away, 3: away}
+
+    asyncio.run(run())
+
+
 def test_more_navigators_watched_than_tiles_the_oldest_gives_its_place(monkeypatch):
     from maxxing.browser import unit, vnc
     monkeypatch.setattr(unit, "VNC_TILES", 2)
@@ -3713,6 +3832,56 @@ def test_the_human_like_driving_is_asked_by_the_call_never_a_setting(mx, monkeyp
     asyncio.run(p.call("sess01", "click", {"uid": "1_2"}))
     asyncio.run(p.call("sess01", "click", {"uid": "1_2", "human": False}))
     assert handed == ["click"] and sent == [{"name": "click", "arguments": {"uid": "1_2"}}] * 2   # never "human"
+
+
+def test_type_text_fast_with_a_uid_clicks_the_field_before_typing(mx, monkeypatch):
+    """type_text mode "fast" goes to the tools child, whose type_text has no uid: the field of the uid is clicked
+    first, so the text never lands in whatever field has the focus; a failed click types nothing."""
+    from types import SimpleNamespace
+
+    from maxxing import browser
+    from maxxing.browser import pool as pool_mod, replays
+    sent: list[dict] = []
+    fail = {"click": False}
+
+    class _Child:
+        alive = True
+
+        async def call(self, method, params):
+            sent.append(params)
+            if params["name"] == "click" and fail["click"]:
+                return {"isError": True, "content": [{"type": "text", "text": "no such uid"}]}
+            return {"content": [{"type": "text", "text": "done"}]}
+
+    p = pool_mod.Pool()
+    b = SimpleNamespace(trail={}, tabs=None, watcher=None, last_use=0, pid="main")
+    t = pool_mod.Turn("sess01", f"topic:{T}")
+    t.child = _Child()
+
+    async def turn(*a):
+        return t
+
+    async def ensure(pid):
+        return b
+
+    async def nothing(*a, **k):
+        return None
+    monkeypatch.setattr(pool_mod, "read_turn", lambda sid: {"owner": f"topic:{T}", "profile": "main"})
+    monkeypatch.setattr(browser, "active_for", lambda *a, **k: True)
+    monkeypatch.setattr(browser, "profile", lambda *a, **k: {"id": "main"})
+    monkeypatch.setattr(replays, "log_action", lambda *a, **k: None)
+    for attr, fn in (("exit_ready", nothing), ("ensure", ensure), ("_turn", turn), ("_level", nothing)):
+        monkeypatch.setattr(p, attr, fn)
+    asyncio.run(p.call("sess01", "type_text", {"text": "hunter2", "uid": "1_5", "mode": "fast"}))
+    assert sent == [{"name": "click", "arguments": {"uid": "1_5"}},
+                    {"name": "type_text", "arguments": {"text": "hunter2"}}]
+    sent.clear()
+    fail["click"] = True
+    res = asyncio.run(p.call("sess01", "type_text", {"text": "hunter2", "uid": "1_9", "mode": "fast"}))
+    assert res["isError"] and sent == [{"name": "click", "arguments": {"uid": "1_9"}}]
+    sent.clear()
+    asyncio.run(p.call("sess01", "type_text", {"text": "hi", "mode": "fast"}))          # no uid: no click
+    assert sent == [{"name": "type_text", "arguments": {"text": "hi"}}]
 
 
 def test_the_human_like_hand_travels_presses_and_carries():
@@ -3943,9 +4112,13 @@ def test_the_vnc_stream_needs_a_one_use_token_the_cookie_and_the_same_origin(cli
     origin = {"origin": "http://testserver"}
 
     def code(url, headers):
+        opened = []
         with pytest.raises(WebSocketDisconnect) as e:
             with client.websocket_connect(url, headers=headers) as ws:
+                opened.append(True)
                 ws.receive_bytes()
+        # always accepted then closed: a refused handshake reaches the page as 1006, which noVNC retries forever
+        assert opened, e.value.code
         return e.value.code
     url = "/api/browser/vnc/main/ws?nav=me"
     assert code(url, origin) == 4403                                         # no token
@@ -3959,6 +4132,8 @@ def test_the_vnc_stream_needs_a_one_use_token_the_cookie_and_the_same_origin(cli
     client.cookies.delete(security.COOKIE)
     assert code(f"{url}&t={tok}", origin) == 4403                            # a token without the signed-in cookie
     client.cookies.set(security.COOKIE, security.make_cookie())
+    tok = client.post("/api/browser/live-token").json()["token"]
+    assert code(f"/api/browser/vnc/nosuch/ws?nav=me&t={tok}", origin) == 4404   # an unknown profile: final
     tok = client.post("/api/browser/live-token").json()["token"]
     later = time.time() + api_browser.LIVE_TOKEN_S + 1
     monkeypatch.setattr(api_browser.time, "time", lambda: later)
@@ -4127,3 +4302,75 @@ def test_a_screen_that_could_not_be_installed_says_why_in_settings(client, mx, m
     api_browser._run_setup(False)
     st = client.get("/api/browser").json()["setup"]
     assert st["error"] is None and st["screen_error"] == "download failed" and st["running"] is False
+
+
+def test_the_server_stopping_while_a_profile_starts_still_kills_every_browser(monkeypatch):
+    """Server shutdown while another profile is starting (the start lock is held up to READY_TIMEOUT, longer than the
+    shutdown deadline): stop_all cut short while waiting for the lock still kills every profile, its tools child,
+    and closes its proxy."""
+    from types import SimpleNamespace
+
+    from maxxing.browser import pool as pool_mod, unit
+
+    killed: list[str] = []
+    monkeypatch.setattr(unit, "kill_now", lambda slug, proc: killed.append(slug))
+
+    class _Proxy:
+        def __init__(self):
+            self.listening = True
+
+        def close(self):
+            self.listening = False
+
+        async def stop(self):
+            self.close()
+
+    class _Proc:
+        returncode = None
+
+        def kill(self):
+            self.returncode = -9
+
+    async def go():
+        p = pool_mod.Pool()
+        bs = []
+        for pid in ("a", "b"):
+            t = SimpleNamespace(child=SimpleNamespace(proc=_Proc()))
+            b = SimpleNamespace(pid=pid, state="running", released=asyncio.Event(), turns={"s": t}, watcher=None,
+                                proc=None, run=None, proxy=_Proxy())
+            p.browsers[pid] = b
+            bs.append(b)
+        release = asyncio.Event()
+
+        async def starting():                                # another profile's start, waiting for its browser
+            async with p._start_lock:
+                await release.wait()
+        holder = asyncio.create_task(starting())
+        await asyncio.sleep(0.01)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(p.stop_all(), 0.3)
+        release.set()
+        await holder
+        return bs, p
+    bs, p = asyncio.run(go())
+    assert not p.browsers and sorted(killed) == ["a", "b"]
+    assert all(not b.proxy.listening and b.turns["s"].child.proc.returncode == -9 for b in bs)
+
+
+def test_a_refused_upload_leaves_no_folder_in_uploads(monkeypatch, tmp_path):
+    """A copy refused for its size (413) leaves nothing behind: neither the file nor the folder made for it, that
+    unstage() never sees."""
+    import io
+    from types import SimpleNamespace
+
+    from maxxing import browser
+    from maxxing.browser import pool as pool_mod
+
+    monkeypatch.setenv("MAXXING_BROWSER_LAUNCH", "direct")
+    b = SimpleNamespace(run=tmp_path / "run" / "main")
+    ok = pool_mod.stage(b, "a.txt", data=b"hello")
+    with pytest.raises(browser.BrowserError) as e:
+        pool_mod.stage(b, "big.bin", src=io.BytesIO(b"x" * 100), limit=10)
+    assert e.value.status == 413
+    pool_mod.unstage(b, [ok])
+    assert list((b.run / "uploads").iterdir()) == []

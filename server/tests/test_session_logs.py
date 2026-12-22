@@ -184,6 +184,26 @@ def test_compact_log_moves_the_marks_of_what_each_engine_has_seen(client, topic)
     assert new[:na].endswith(b"\n") and json.loads(new[na:].split(b"\n", 1)[0])["type"] == json.loads(after_a)["type"]
 
 
+def test_compact_log_moves_catch_up_at_too(client, topic):
+    """catch_up_at (where the catch-up of an engine switched to that has not answered yet starts) is a byte mark of
+    the journal too: after the journal shrinks, it is still the start of the same line, not past the end."""
+    init = {"type": "system", "subtype": "init", "cwd": "/w", "session_id": "c1", "model": "claude-x",
+            "tools": ["Bash"] * 50, "skills": ["s" * 40] * 200, "slash_commands": ["/x"] * 300, "mx_at": 1.0}
+    head = _line(init) + _turn_lines(0)
+    mid = _line(init) + _turn_lines(1)
+    sid = _session_with_log(topic, head + mid + _turn_lines(2))
+    path = store.log_path(sid)
+    raw = path.read_bytes()
+    b = len((head + mid).encode())
+    with store.edit(sid) as m:
+        m["thread_log_at"] = m["catch_up_at"] = b
+    after_b = raw[b:].split(b"\n", 1)[0]
+    assert service.compact_log(sid)["status"] == "compacted"
+    m, new = store.read(sid), path.read_bytes()
+    for at in (m["thread_log_at"], m["catch_up_at"]):
+        assert at < b and new[at:].split(b"\n", 1)[0] == after_b, (at, len(new))
+
+
 def test_compact_log_keeps_what_the_server_appends_meanwhile(client, topic, monkeypatch):
     """A line the server appends while the log is being rewritten (a hidden message, a note) is not lost."""
     from maxxing.sessions import clip
@@ -349,6 +369,65 @@ def test_log_lines_with_huge_numbers_or_deep_nesting_are_skipped():
     assert all(e["duration_ms"] == 0 and e["usage"]["input"] == 0 for e in out if e["type"] == "result")
 
 
+def test_a_line_translate_gives_back_without_a_type_is_skipped():
+    """#309: the loop after `legacy.translate` did `e["type"]` outside the try that wraps it: a dict without
+    a `type` raised KeyError inside the generator, and `list_sessions` - whose `except Exception` caught it -
+    dropped the session from the list. One odd line hid the whole session; now it skips itself."""
+    from maxxing import engines
+    from maxxing.sessions import journal
+
+    class _Odd:
+        def translate(self, ev, seen):
+            return [{}, {"type": "note", "text": "still here"}]
+
+    real = engines.legacy
+    engines.legacy = lambda: _Odd()
+    try:
+        out = list(journal.events(['{"type": "system", "subtype": "x"}']))     # an old line, no `v`
+    finally:
+        engines.legacy = real
+    assert [e.get("text") for e in out] == ["still here"]
+
+
+def test_the_runner_appends_through_the_logs_lock(mx, monkeypatch):
+    """#309: the runner's events went through a plain `open(path, "a")` while every server append takes the
+    flock (`append_log`): a line over 8 KB is written in several `write()` calls, and a note landing between
+    two of them tore it - the reader skipped the corrupted line and an event of the turn was lost."""
+    from maxxing.sessions import runner as runner_mod
+    meta = store.new_meta("", "t")
+    store.create(meta)
+    seen = []
+    real = store.append_log_line
+
+    def spy(sid, line):
+        seen.append(line)
+        return real(sid, line)
+
+    monkeypatch.setattr(store, "append_log_line", spy)
+    runner_mod.Runner(meta["id"])._write_line('{"v": 2, "type": "mx_note", "text": "x"}')
+    assert seen and "mx_note" in seen[0]                                   # it went through the lock's path
+    assert store.log_path(meta["id"]).read_text(encoding="utf-8").strip().endswith('"x"}')
+
+
+def test_the_meta_reaches_the_disk_before_the_rename(mx, monkeypatch):
+    """#309: `store._write` renamed the temp file with no fsync, while `config.write_json` does it and says
+    why - "a power cut never leaves it empty". After a cut the meta read as None: the session vanished from
+    the list with its log still on disk, and nothing repairs that."""
+    meta = store.new_meta("", "t")
+    store.create(meta)
+    calls = []
+    real = os.fsync
+
+    def spy(fd):
+        calls.append(fd)
+        return real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    store.update(meta["id"], title="x")
+    assert calls                                                            # on disk before os.replace
+    assert store.read(meta["id"])["title"] == "x"
+
+
 def test_non_finite_times_and_costs_render_as_json():
     """NaN / Infinity in at or cost (valid for Python's json.loads) used to break the events response (500)."""
     from maxxing.sessions.normalize import normalize_lines
@@ -456,6 +535,22 @@ def test_a_page_without_the_task_start_still_knows_the_agent(client, topic):
     body = "".join(_turn_lines(i) for i in range(400))
     tail = _line({"type": "system", "subtype": "task_progress", "task_id": "a2", "tool_use_id": t,
                   "description": "Reading", "mx_at": 500.0})
+    sid = _session_with_log(topic, head + body + tail + _turn_lines(400))
+    r = client.get(f"/api/sessions/{sid}/events", params={"tail": 20}).json()
+    assert r["more_before"] is True
+    tasks = [e for e in r["events"] if e["type"] == "task"]
+    assert len(tasks) == 1 and tasks[0]["activity"] == "Reading"
+    assert (tasks[0]["kind"], tasks[0]["background"], tasks[0]["description"], tasks[0]["agent_type"]) == \
+        ("agent", True, "Audit", "Explore")
+
+
+def test_a_page_without_the_task_start_still_knows_the_agent_in_a_v2_journal(client, topic):
+    """B2.14: since the journal holds Harness's own v2 events, a task's start is a `task` event with its kind - found
+    too when the page holds its progress only."""
+    head = _line({"v": 2, "type": "task", "id": "a3", "state": "running", "kind": "agent", "background": True,
+                  "description": "Audit", "agent_type": "Explore", "at": 1.0})
+    body = "".join(_turn_lines(i) for i in range(400))
+    tail = _line({"v": 2, "type": "task", "id": "a3", "state": "running", "activity": "Reading", "at": 500.0})
     sid = _session_with_log(topic, head + body + tail + _turn_lines(400))
     r = client.get(f"/api/sessions/{sid}/events", params={"tail": 20}).json()
     assert r["more_before"] is True
@@ -593,3 +688,82 @@ def test_a_stopped_turn_marks_its_note_stopped():
              {"type": "mx_note", "text": "Compacted.", "level": "warn"}]
     flags = [n.get("stopped") for n in normalize_lines([json.dumps(e) for e in lines])]
     assert flags == [True, True, True, None, None]
+
+def test_context_windows_are_recorded_under_a_lock(mx, monkeypatch):
+    """record_windows read and wrote the shared file with no lock: two turns ending at once on two models
+    read the same content and one of the two windows was lost. The whole read-modify-write now runs under
+    a lock of its own."""
+    from maxxing.sessions import store
+    real = store.fcntl.flock
+    seen = []
+    monkeypatch.setattr(store.fcntl, "flock",
+                        lambda fd, op: (seen.append(op), real(fd, op))[1])
+    store.record_windows({"a-model": 200_000})
+    assert seen                                          # the cycle runs under a lock
+    assert store.known_windows()["a-model"] == 200_000
+
+
+def test_a_contract_tool_use_is_clipped_by_the_compaction():
+    """clip_event only understood Claude's raw shape (`message.content` blocks): a `{"v": 2, "type":
+    "tool_use", "input": {...}}` line was never shrunk, so the nightly compaction answered "unchanged" on
+    a journal full of whole files written by another engine."""
+    from maxxing.sessions import clip
+    ev = {"v": 2, "type": "tool_use", "id": "t", "name": "Write", "kind": "write",
+          "input": {"content": "y\n" * 50_000, "file_path": "/a"}}     # 100 000 characters, 50 000 lines
+    line = json.dumps(ev).encode()
+    assert clip.worth_clipping(line)                                 # the compaction considers it
+    out = json.loads(clip.clip_line(line))
+    assert len(out["input"]["content"]) <= 20_100 and out["mx_clipped"] is True
+    assert out["input_lines"]["content"] > 1 and out["input"]["file_path"] == "/a"
+    assert clip.clip_line(json.dumps(out).encode()) == json.dumps(out).encode()   # once is enough
+
+
+def test_a_tool_use_clipped_as_it_was_written_is_not_clipped_again():
+    """contract.tool_use already clips the input of a driver and records the real counts in input_lines:
+    the compaction clipped it a second time, its marker then gave the length of the first marker instead of
+    the size of the file."""
+    from maxxing.engines import contract
+    from maxxing.sessions import clip
+    ev = contract.tool_use("t", "Write", "write", {"content": "y\n" * 50_000, "file_path": "/a"})
+    assert ev["input_lines"]["content"] == 50_001
+    line = json.dumps(ev).encode()
+    assert clip.clip_line(line) == line
+
+
+def test_a_line_after_a_torn_tail_is_kept(client, topic):
+    """A runner killed (OOM) in the middle of a long line leaves it without its end: the repair note appended
+    next is not glued to it (the merged line would be invalid JSON, dropped) - it stays in the thread."""
+    s = client.post("/api/sessions", json={"path": topic}).json()
+    with open(store.log_path(s["id"]), "a") as f:
+        f.write('{"type": "assistant", "message": {"content": [{"type": "text", "text": "' + "x" * 9000)
+    store.update(s["id"], state="running", spawned_at=time.time() - 3600, pid=None)
+    client.get(f"/api/sessions/{s['id']}")                  # the read repairs the dead turn: a note
+    evs, _ = service.read_events(s["id"], 0)
+    assert [e for e in evs if e.get("type") == "note" and "unexpectedly" in (e.get("text") or "")]
+    store.append_log(s["id"], {"type": "mx_note", "text": "next"})   # a log ending well: no blank line added
+    assert not store.log_path(s["id"]).read_text().endswith("\n\n")
+    assert '\n\n' not in store.log_path(s["id"]).read_text().split("x" * 9000, 1)[1]
+
+
+def test_a_multiedit_clipped_once_keeps_its_real_size():
+    """A MultiEdit whose only long field is an edit of `edits` (no line counts) is clipped once: neither the reading
+    of a raw Claude journal nor the log compaction of a contract event cuts it again (the marker would give the
+    size of the first cut, not the real one)."""
+    from maxxing.engines import claude_code
+    big = "x" * 25_000 + "\n" * 4
+
+    def total(s: str) -> str:
+        return s.rsplit("characters in total", 1)[0].rsplit(":", 1)[1].strip()
+    raw = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "MultiEdit",
+         "input": {"file_path": "/a", "edits": [{"old_string": "a", "new_string": big}]}}]}}
+    assert clip.clip_event(raw)                                      # as the runner writes it
+    b = raw["message"]["content"][0]
+    assert total(b["input"]["edits"][0]["new_string"]) == "25,004"
+    ev = claude_code._tool_use(json.loads(json.dumps(b)))            # read back from the journal
+    assert total(ev["input"]["edits"][0]["new_string"]) == "25,004"
+    ev = C.tool_use("t1", "edit", "edit", {"path": "/a", "edits": [{"old_string": "a", "new_string": big}]})
+    assert total(ev["input"]["edits"][0]["new_string"]) == "25,004" and C.check(ev) == ""
+    ev = json.loads(json.dumps(ev))
+    clip.clip_event(ev)                                              # maxxing sessions compact-logs
+    assert total(ev["input"]["edits"][0]["new_string"]) == "25,004"

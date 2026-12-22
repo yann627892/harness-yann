@@ -32,6 +32,9 @@ Click **New job** and fill in:
 | Timeout | maximum duration (default 1 hour) |
 | Retries after a failure | shell: try a failed command again, up to 5 times (none by default) |
 
+If you set the budget per run through the API, use `0` for no cap or a value from `0.001` to `10000` dollars.
+The server checks the amount before rounding it to four decimal places. If it rejects an edit, the old cap stays in place.
+
 **Run now** starts a job immediately. The history shows the last runs with their output tail; for
 Claude jobs, a link opens the session.
 
@@ -93,9 +96,12 @@ Five fields: `minute hour day-of-month month day-of-week`.
 The cron daemon fires jobs in the **server's system time zone**, while the UI (schedule preview,
 next runs, history) uses the time zone of Settings -> General. Both must be the same, otherwise a
 job shown "at 07:00" runs at another hour. On a fresh server, the zone you pick in the onboarding
-(or Settings -> General) also becomes the system zone; `maxxing doctor` warns if they differ. If the system
-zone cannot be switched (a container without `timedatectl`, for example), Harness Maxxing keeps the server clock
-(see below) so jobs still run at the times shown.
+(or Settings -> General, `maxxing init --timezone`, a restored backup) also becomes the system zone; `maxxing doctor`
+warns if they differ or if the crontab lines were written for another zone. If the system zone cannot be switched
+(a container without `timedatectl`, for example), Harness Maxxing keeps the server clock (see below) so jobs still
+run at the times shown.
+
+Scripts, checks and sessions run with `TZ` set to your zone: `date` there gives your time, not the server's.
 
 On a server already in use (other scheduled jobs, other services), the installer **keeps the server
 clock** (`system_clock = keep` in the configuration): Harness Maxxing then writes each job's crontab
@@ -107,12 +113,8 @@ On daylight saving days, a job at a fixed time (`30 2 * * *`) runs once when the
 that runs every hour or every few minutes also runs in the repeated hour, and a time skipped in spring
 runs just after the change. The schedule preview and Today's schedule show the same runs.
 
-To change the system zone by hand (mode `follow`):
-
-```bash
-timedatectl set-timezone Europe/Paris && systemctl restart cron
-maxxing init --timezone Europe/Paris && systemctl restart claude-maxxing
-```
+To change the zone from the command line: `maxxing init --timezone Europe/Paris` (it switches the system zone
+in mode `follow`, else keeps the clock, and rewrites the crontab), then `systemctl restart claude-maxxing`.
 
 ## Built-in jobs
 
@@ -154,7 +156,7 @@ lines after it are kept.
 A one-time job's line names its date (`30 9 8 11 *`); it is removed once the job ran.
 From a terminal: `maxxing cron list`, `maxxing cron run <id>` (runs it in your terminal and waits),
 `maxxing cron sync` (rewrites the block), `maxxing cron tick` (starts the missed runs and the retries that are due,
-what the server does every 5 minutes), `maxxing cron deleted` (the removed jobs kept) and
+what the server does every 5 minutes), `maxxing cron deleted` (the last 200 removals, most recent first) and
 `maxxing cron restore <id>` (puts one back), `maxxing cron show|edit|delete <id>` (change only the fields given:
 Claude uses it instead of rewriting jobs.json, where two sessions at once would lose a change). Two runs of the same job never overlap.
 

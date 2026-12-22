@@ -55,7 +55,9 @@ LEGACY_ZONES = {
     "Europe/Kiev": "Europe/Kyiv", "Europe/Uzhgorod": "Europe/Kyiv", "Europe/Zaporozhye": "Europe/Kyiv",
     "Pacific/Enderbury": "Pacific/Kanton", "Pacific/Ponape": "Pacific/Pohnpei", "Pacific/Truk": "Pacific/Chuuk",
 }
-PUBLIC_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?(/[^\s]*)?$")   # shared by PUT /api/settings and init
+# shared by PUT /api/settings and init; a port is 1-65535
+PUBLIC_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+"
+                           r"(:(?:6553[0-5]|655[0-2]\d|65[0-4]\d\d|6[0-4]\d{3}|[1-5]\d{4}|[1-9]\d{0,3}))?(/[^\s]*)?$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "workspace": "/root/maxxing",
@@ -181,6 +183,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Settings -> Trash: archived sessions untouched for this many days go to the trash on the nightly pass
     # (sessions/maintenance.py; favorites, running ones and separate copies stay); 0 = never.
     "archive_keep_days": 90,
+    # Settings -> Attachments (maxxing/attachments.py): off by default. On: voice recordings deleted this many hours
+    # after their transcription (0 = once their turn ended), pictures re-encoded lighter at the same path after this
+    # many hours, videos / archives / files over attachments_big_mb MB deleted after this many days, an archived
+    # session's attachments to the trash. The first pass moves what it removes to the trash.
+    "attachments_cleanup": False,
+    "attachments_voice_hours": 0,
+    "attachments_image_hours": 24,
+    "attachments_big_days": 7,
+    "attachments_big_mb": 20,
     # true = programs a scheduled job leaves running in the background outlive it (KillMode=process), as before
     # 2.0.0a70; `maxxing init` writes true on installs that existed before (no silent change), new ones end them.
     "cron_keep_background": False,
@@ -413,7 +424,8 @@ def _keep_damaged(path: Path, valid: Callable[[Any], bool] | None = None) -> Non
         return
     except (OSError, ValueError, RecursionError):
         pass
-    stamp = time.strftime('%Y%m%d-%H%M%S')
+    # UTC: config.json itself may be the damaged file, the workspace zone cannot be read here
+    stamp = time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())
     dest = path.with_name(f"{path.name}.damaged-{stamp}")
     n = 1
     while dest.exists():                    # two damaged versions in the same second: both kept

@@ -138,7 +138,7 @@ function buildState(scenario) {
     loginFails: [], // timestamps
     lockUntil: 0,
     onboarding_completed: ready,
-    settings: { timezone: 'Europe/Paris', language: 'en', public_url: 'https://ui.example.com', files_root: ROOT, presentation_default: false, daily_budget_usd: 0, usage_widget: false, maxxing_mode: false, memory_max_lines: 200, archive_keep_days: 90, donation_hidden: false, screenshot_button: false,
+    settings: { devices_feature: ready, timezone: 'Europe/Paris', language: 'en', public_url: 'https://ui.example.com', files_root: ROOT, presentation_default: false, attachments_cleanup: true, attachments_voice_hours: 0, attachments_image_hours: 24, attachments_big_days: 7, attachments_big_mb: 20, daily_budget_usd: 0, usage_widget: false, maxxing_mode: false, memory_max_lines: 200, archive_keep_days: 90, donation_hidden: false, screenshot_button: false,
       ...Object.fromEntries(PAGE_FLAGS.map((k) => [k, MOCK_ALL])), sidebar_order: [], nav_badges_hidden: [] },
     claude: {
       installed: true, version: '2.4.1',
@@ -323,6 +323,12 @@ function conversation(s, d) {
   const isOps = s.path.startsWith('projects/ops')
   const isSite = s.path.includes('/website')
 
+  if (isSite) {
+    // an older exchange whose files the attachment rules already removed (Settings -> Attachments)
+    ev.push({ type: 'user', text: 'Photos from the shoot, and the raw files', attachments: [`${cwd}/attachments/2026-10/shoot-01.jpg`, `${cwd}/attachments/2026-10/shoot-raw.zip`], voice: [`${cwd}/attachments/2026-10/voice/rec-0912.webm`], at: at(), source: 'web' })
+    ev.push({ type: 'voice_text', text: 'Use the best photo of the shoot for the hero of the home page, and keep the raw files for later.', error: null, at: at() })
+    ev.push({ type: 'assistant', text: 'Noted: the second photo works best for the hero. I keep the raw files where they are.', at: at() })
+  }
   // turn 1
   ev.push({ type: 'user', text: firstPrompt(s), attachments: s.path.endsWith('/website') ? [`${cwd}/attachments/2026-10/hero-mobile.png`] : [], at: at(), source: s.source })
   ev.push({ type: 'init', model, cwd, at: at() })
@@ -882,7 +888,10 @@ function cardShop() {
 /* =================================================================== system */
 function healthObj() {
   const issues = []
-  if (S.scenario === 'ready' || S.scenario === 'login') issues.push({ level: 'warn', code: 'disk_high', text: 'Disk usage is above 80 % (82 %)' })
+  // MOCK_HEALTH=ok: no disk warning (a green dot); =error: Telegram's poller stopped (a red one)
+  const diskWarn = (S.scenario === 'ready' || S.scenario === 'login') && process.env.MOCK_HEALTH !== 'ok'
+  if (diskWarn) issues.push({ level: 'warn', code: 'disk_full', text: 'Disk 91 % full (7.2 GB free)', id: 'mock-disk' })
+  if (process.env.MOCK_HEALTH === 'error') issues.push({ level: 'error', code: 'telegram_down', text: 'Telegram is not reading messages', id: 'mock-tg' })
   if (!S.claude.auth.ok) issues.push({ level: 'warn', code: 'claude_auth', text: 'Claude is not connected' })
   for (const s of S.services) if (s.enabled && !s.active) issues.push({ level: 'error', code: 'service_down', text: `Service ${s.name} is not running` })
   const last = S.backup.history.at(-1)
@@ -890,11 +899,23 @@ function healthObj() {
   if (fails >= 8) issues.push({ level: 'warn', code: 'failed_logins', text: `${fails} failed logins in the last hour` })
   const jitter = Math.sin(Date.now() / 20000)
   const m = meters()
-  const disk = { total: 80e9, free: Math.round(80e9 * 0.18), pct: 82 }
-  if (!(S.scenario === 'ready' || S.scenario === 'login')) { disk.free = 52e9; disk.pct = 35 }
-  return { ok: !issues.some((i) => i.level === 'error'), issues, cpu_pct: +m.cpu.toFixed(1), load: [+(0.42 + jitter * 0.1).toFixed(2), 0.38, 0.31],
-    mem: { total: 8e9, avail: Math.round(m.memAvail) }, disk, uptime_s: Math.round(now() - S.bootAt),
-    claude_auth: S.claude.auth.ok, backup_age_h: last ? +((now() - last.at) / HOUR).toFixed(1) : null, failed_logins_1h: fails, at: now() }
+  const disk = { total: 80e9, free: Math.round(80e9 * 0.09), pct: 91 }
+  if (!diskWarn) { disk.free = 52e9; disk.pct = 35 }
+  // per-check status (health.py `checks`): the worst enabled one is `status`
+  const at = now()
+  const chk = (status, reason = '', enabled = true) => ({ status, checked_at: enabled ? at : null, reason, enabled })
+  const down = S.services.filter((s) => s.enabled && !s.active)
+  const checks = {
+    disk: chk(diskWarn ? 'warn' : 'ok'), memory: chk(m.memAvail < 5e8 ? 'warn' : 'ok'), cpu: chk('ok'),
+    services: chk(down.length ? 'error' : 'ok', down.map((s) => s.name).join(', ')),
+    engine: chk(S.claude.auth.ok ? 'ok' : 'error'), telegram: process.env.MOCK_HEALTH === 'error' ? chk('error', 'the poller is stopped') : chk('unknown', 'not configured', false),
+    backup: chk(last ? 'ok' : 'unknown', '', !!last), crons: chk('ok'), logins: chk(fails >= 8 ? 'warn' : 'ok'),
+  }
+  const rank = { ok: 0, unknown: 1, warn: 2, error: 3 }
+  const status = Object.values(checks).filter((c) => c.enabled).reduce((w, c) => (rank[c.status] > rank[w] ? c.status : w), 'ok')
+  return { ok: !issues.length, status, checks, issues: issues.map((i) => ({ seen: false, ...i })), cpu_pct: +m.cpu.toFixed(1), load: [+(0.42 + jitter * 0.1).toFixed(2), 0.38, 0.31],
+    mem: { total: 8e9, avail: Math.round(m.memAvail) }, disk, uptime_s: Math.round(now() - S.bootAt), engine_id: 'claude-code', engine_label: 'Claude Code',
+    claude_auth: S.claude.auth.ok, claude_checked_at: S.claude.auth.ok ? at - 600 : null, backup_age_h: last ? +((now() - last.at) / HOUR).toFixed(1) : null, failed_logins_1h: fails, at }
 }
 
 function journal(unit, n) {
@@ -1233,6 +1254,14 @@ const MOCK_BROWSERS = { legacy: true, list: [
   { id: 'b2', label: 'Safari · iPhone', ip: '198.51.100.24', current: false, age: 5400 },
   { id: 'b3', label: 'Firefox · Linux', ip: '2001:db8::42', current: false, age: 3 * 86400 },
 ] }
+// Settings -> Devices: the status (a server that can hand out the Mac app) and the one-time code of "Add a device"
+R('GET', '/api/devices', () => ({ feature: true, available: ['windows-amd64', 'darwin-arm64', 'darwin-amd64', 'linux-amd64', 'android'], latest: '0.4.0', mac_app: true, devices: [], invites: [], asks: [], actions: [] }))
+R('POST', '/api/devices/invites', ({ body }) => {
+  const code = 'K7QF-M3XP', server = 'https://ui.example.com'
+  return { code, os: body.os || '', expires_at: Math.floor(Date.now() / 1000) + 900, expires_in: 900, server,
+    commands: { sh: `curl -fsSL ${server}/api/devices/install/sh?code=${code} | sh`, ps1: `irm ${server}/api/devices/install/ps1?code=${code} | iex` },
+    link: `${server}/link/${code}`, deeplink: `harnesslink://pair?code=${code}`, downloads: {} }
+})
 R('GET', '/api/auth/devices', () => ({
   devices: MOCK_BROWSERS.list.map(({ age, ...d }) => ({ ...d, created: Math.floor(Date.now() / 1000) - age - 3600, seen: Math.floor(Date.now() / 1000) - age })),
   legacy: MOCK_BROWSERS.legacy, legacy_current: false,
@@ -1634,6 +1663,37 @@ R('POST', '/api/uploads', ({ q, req, rawBody }) => {
     return { path: p, name: path.basename(p), size: f.data.length, mime: f.mime }
   })
   return { files: out }
+})
+
+/* ---- attachments (Settings -> Attachments, the Disk space card) */
+R('GET', '/api/attachments', () => {
+  const owners = [
+    { path: 'projects/acme/topics/website', bytes: 412_000_000, files: 184 },
+    { path: 'projects/general/topics/inbox', bytes: 96_500_000, files: 61 },
+    { path: 'projects/acme', bytes: 41_200_000, files: 12 },
+    { path: 'agents/support', bytes: 8_400_000, files: 23 },
+    { path: '', bytes: 2_100_000, files: 4 },
+  ]
+  const st = S.settings
+  return {
+    attachments_cleanup: st.attachments_cleanup, attachments_voice_hours: st.attachments_voice_hours, attachments_image_hours: st.attachments_image_hours,
+    attachments_big_days: st.attachments_big_days, attachments_big_mb: st.attachments_big_mb,
+    usage: { total: owners.reduce((a, o) => a + o.bytes, 0), files: owners.reduce((a, o) => a + o.files, 0), owners },
+    last: { at: Math.floor(now()) - 7 * 60, unsent: 2, voice: 14, pictures: 37, big: 5, archived: 0, freed: 318_000_000 },
+    first_done: true,
+  }
+})
+R('POST', '/api/attachments/held', () => ({ ok: true }))
+R('POST', '/api/attachments/discard', () => ({ ok: true, removed: [] }))
+R('POST', '/api/files/stat', ({ body }) => {
+  const mtimes = {}
+  const gone = []
+  for (const p of body?.paths || []) {
+    const n = S.fs.get(p)
+    mtimes[p] = n ? n.mtime || now() : null
+    if (!n && p.includes('/attachments/')) gone.push(p)
+  }
+  return { mtimes, gone }
 })
 
 /* ---- global bus */
@@ -2354,10 +2414,22 @@ function mockTokenStats() {
     billing: [
       { id: 'claude', label: 'Claude subscription', kind: 'subscription', key: '', total: 10_200_000, cost_usd: 182.4, sessions: 41 },
       { id: 'chatgpt', label: 'ChatGPT subscription', kind: 'subscription', key: '', total: 1_100_000, cost_usd: 9.75, sessions: 4 },
+      { id: 'openai', label: 'OpenAI API', kind: 'key', key: 'OPENAI_TEAM', total: 1_250_000, cost_usd: 7.48, sessions: 3 },
       { id: 'openrouter', label: 'OpenRouter', kind: 'key', key: 'OPENROUTER_MAIN', total: 900_000, cost_usd: 6.31, sessions: 3 },
       { id: 'anthropic', label: 'Anthropic API', kind: 'key', key: 'ANTHROPIC_WORK', total: 300_000, cost_usd: 4.02, sessions: 2 }],
+    // GPT (Codex) beside Claude: on the ChatGPT plan and on an OpenAI key
+    engines: [{ engine: 'claude-code', label: 'Claude Code', total: 10_500_000, cost_usd: 186.42, sessions: 43 },
+      { engine: 'codex', label: 'Codex', total: 2_350_000, cost_usd: 17.23, sessions: 7 }],
     days, at: now() }
 }
+// Codex signed in to a ChatGPT Pro plan: the windows its last turn printed (MOCK_CHATGPT=none: no reading yet, off: no block)
+R('GET', '/api/stats/plans', () => {
+  const m = process.env.MOCK_CHATGPT || 'pro'
+  if (m === 'off') return { plans: [] }
+  const t = now()
+  const windows = m === 'none' ? [] : [{ minutes: 300, pct: 36, resets_at: t + 2 * 3600 + 840 }, { minutes: 10080, pct: 64, resets_at: t + 3 * 86400 + 5 * 3600 }]
+  return { plans: [{ id: 'chatgpt', label: 'ChatGPT subscription', engine: 'codex', engine_label: 'Codex', plan: m === 'none' ? '' : 'pro', windows, seen_at: m === 'none' ? null : t - 420 }] }
+})
 // a period (from / to): every count scaled to the share of the days in it, as the server does per session
 R('GET', '/api/stats/tokens', ({ q }) => {
   const st = mockTokenStats(), from = q.get('from'), to = q.get('to')
@@ -2375,14 +2447,15 @@ R('GET', '/api/stats/tokens', ({ q }) => {
 const EXPORT_COUNTS = ['total', 'input', 'output', 'cache_read', 'cache_write', 'cost_usd', 'turns']
 const EXPORT_COLUMNS = { days: ['date', 'tokens', 'cost_usd'], projects: ['project', ...EXPORT_COUNTS, 'sessions'],
   topics: ['path', 'label', 'agent', ...EXPORT_COUNTS, 'sessions'], agents: ['path', 'agent', 'label', ...EXPORT_COUNTS, 'sessions'],
-  sessions: ['id', 'title', 'path', 'archived', 'updated', ...EXPORT_COUNTS] }
+  sessions: ['id', 'title', 'path', 'archived', 'updated', ...EXPORT_COUNTS],
+  engines: ['engine', 'label', 'total', 'cost_usd', 'sessions'], payers: ['id', 'label', 'kind', 'plan', 'total', 'cost_usd', 'sessions'] }
 R('GET', '/api/stats/export', ({ q, res }) => {
   const group = q.get('group') || 'days', format = q.get('format') || 'csv'
   if (!EXPORT_COLUMNS[group]) fail(400, 'bad_group', 'group is one of ' + Object.keys(EXPORT_COLUMNS).join(', '))
   if (!['csv', 'json'].includes(format)) fail(400, 'bad_format', 'format is csv or json')
   const cols = EXPORT_COLUMNS[group]
-  const rows = (mockTokenStats()[group] || []).map((r) => {
-    const x = group === 'sessions' ? r : { ...r, project: r.name || '', agent: r.agent || r.name || '' }
+  const rows = (mockTokenStats()[group === 'payers' ? 'billing' : group] || []).map((r) => {
+    const x = ['sessions', 'engines', 'payers'].includes(group) ? r : { ...r, project: r.name || '', agent: r.agent || r.name || '' }
     return Object.fromEntries(cols.map((c) => [c, x[c] ?? '']))
   })
   const cell = (v) => { const t = String(v); return typeof v === 'string' && /^[=+\-@\t\r]/.test(t) ? `'${t}` : t }

@@ -191,7 +191,7 @@ Python modules call each other only through these functions. Keep signatures sta
 
 ## maxxing.claude_models
 
-- Once a day (first pass 60 s after the start, `MAXXING_CLAUDE_MODELS_DELAY`), `refresh()` reads
+- Every hour (first pass 60 s after the start, `MAXXING_CLAUDE_MODELS_DELAY`), `refresh()` reads
   `GET https://api.anthropic.com/v1/models` with the server's Claude credentials (secrets `claude_oauth_token` /
   `anthropic_api_key`, else the `claude login` access token while valid; OAuth needs `anthropic-beta: oauth-2025-04-20`)
   and keeps the newest id of each family (opus, sonnet, haiku, fable; dates are not versions). State
@@ -297,7 +297,7 @@ events"; CLI `cmd_webhooks.py`; public endpoint `api/hooks.py`; management + loo
   RLock + `flock` on `webhooks/.lock` (the CLI writes too).
 - **Incoming** `receive(token, method, headers, query, body, fields, files)`: token lookup (`feedhooks._same`,
   constant time), enabled (503), method (405), `max_mb` (413; `bodylimit` already caps the stream with
-  `cap_for_token`), rate `RATE` = 120/min per hook (429; counted after the auth when the hook has a secret), auth
+  `cap_for_token`), rate `RATE` = 120/min per hook (429; counted before the auth, so wrong keys and signatures count too), auth
   (`_check_auth`: signed sources need a secret, `feedhooks.verify` for Stripe / Shopify / GitHub / generic
   `X-Signature`, phone = Bearer / `X-Harness-Key` / `?key=`), replay guard (`feed.claim_delivery("wh:<id>", ...)` with
   `feedhooks._replay_key`), `parse_payload`, `event_name` + `filter` (fnmatch; no match = record `ignored`, 200), queue
@@ -862,8 +862,9 @@ ONE active engine for the whole of Harness (docs/dev/ENGINES.md); a session may 
   guide, memory review, feedback), `state(id, ...)`. Claude Code has its row and goes through the same functions.
 - Session meta: `csid_engine` (thread key of `csid`), `engine_threads` `{key: {csid, fresh, thread_cost, log_at,
   seed?}}` (`Runner._switch_thread`), `thread_log_at` (log offset the current thread has seen: catch-up from
-  `runner.history_text`), `engine_usage` `{engine: {tokens, cost}}` (`store.add_usage(..., engine)`, read by
-  `stats._by_engine`, `health.engine_usage`).
+  `runner.history_text`), `catch_up_at` (same, for an engine switched to that has not answered yet; these byte marks
+  follow their lines when the log is rewritten: `service._move_log_marks`), `engine_usage`
+  `{engine: {tokens, cost}}` (`store.add_usage(..., engine)`, read by `stats._by_engine`, `health.engine_usage`).
 - `engines.module(id)`: the engine's module (`maxxing.engines.<id>`); every module has `info(cfg, keys)` (`installed`,
   `pinned`, `needs`), `SETTINGS`, `FORWARDED_ENV` and a `class Driver`; installed engines add `PIN`, `install()`,
   `version()`, `models()` (docs/dev/ENGINES.md 5.3). Outside `engines/`, nothing knows an engine's format.
@@ -1093,6 +1094,9 @@ Startup (`api.browser.startup`): stop units of a previous run, clear turn files,
 - Customizations = local commits on top of `origin/<branch>` in `config.CODE` (subject `custom: <title>`, trailers
   `Custom-Id`, `Why`, `Saved`). Git is the source of truth; `export()` rewrites `<workspace>/CUSTOMIZATIONS.md` +
   `customizations/NNNN-*.patch` (format-patch, in the backup ALWAYS list).
+- `upstream()` on a detached HEAD: the branch being rebased (`rebase-merge|rebase-apply/head-name`), else the branch
+  of `<state>/update/in-progress.json` or `pre-update-branch.json`; none -> `CustomError` (never `origin/main` by
+  guess): `list_customs()` = `[]` (raises when `strict`), `export()` keeps the registry and returns `{error}`.
 - `list_customs()`, `save(title, why, files)` (refuses `web/`), `drop(id)`, `restore(dir)` (`git am -3`, idempotent by
   Custom-Id), `dirty_files()`, `summary()`, `ensure_identity()` (local git user for commits/rebases).
 - Pending update state: `<state>/update/pending.json` `{at, reason: conflict|health|dependencies, from, target,

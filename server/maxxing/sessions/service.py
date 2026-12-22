@@ -31,6 +31,9 @@ BACK_CHUNK = 256 * 1024               # backward reading step
 BACK_SCAN_MAX = 64 * 1024 * 1024      # max bytes scanned by one read_back call (then more_before)
 TASK_START_SCAN_MAX = 32 * 1024 * 1024  # how far back read_back looks for the task_started of a task in its page
 STOP_WAIT_S = 10.0
+# Turns started by the repair of a dead runner for the queue it left behind (`_queue_respawn`): a spawn that
+# keeps failing is never retried for ever - the error state is the truth after that.
+RESPAWN_MAX = 3
 _MODEL_RE = re.compile(rb'"model"\s*:\s*"(claude-[a-z0-9.-]+)"')
 # a model id given by a client: passed to `claude --model`, so no option, no NUL, no control character
 _MODEL_ID = re.compile(r"(?!.*/-)[A-Za-z0-9._:@/\[\]][A-Za-z0-9._:@/\[\]-]{0,99}")   # nor a part after a "/"
@@ -90,11 +93,33 @@ class SessionError(Exception):
 
 
 # ---- public representation -----------------------------------------------------------------
+def _queue_respawn(m: dict) -> bool:
+    """A queue left behind by a dead turn: its `held` messages become plain ones again (the summary that
+    held them died with it) and the queue gets another runner - at most RESPAWN_MAX times, the count
+    dropped by runner._take when a turn really starts. -> a runner should be started."""
+    q = [x for x in m.get("queue") or [] if isinstance(x, dict)]
+    if not q:
+        return False
+    for x in q:
+        x.pop("held", None)
+    n = int(_num(m.get("respawn_attempts")))
+    if n >= RESPAWN_MAX:
+        return False                        # already tried that many times: the error state is the truth now
+    m["respawn_attempts"] = n + 1
+    return True
+
+
 def _effective(meta: dict) -> dict:
     """Repairs a session whose runner died while 'running' (crash, reboot, killed unit)."""
     sid = meta["id"]
-    if meta.get("state") != "running" or store.runner_alive(sid, meta):
+    state = meta.get("state")
+    if state not in ("running", "error") or store.runner_alive(sid, meta):
         return meta
+    if state == "error" and (not meta.get("queue") or int(_num(meta.get("respawn_attempts"))) >= RESPAWN_MAX):
+        return meta                      # nothing waiting, or the repair had its tries: no write, no spawn
+    # journalctl of the dead unit, up to 5 s: never called under the meta lock - every write of this session
+    # (its end, an appended note, a Stop) would wait behind it. The unit is read from the same meta.
+    oom = state == "running" and spawn.unit_end_reason(meta.get("unit")) == "oom"
     respawn = False
     try:
         with store.edit(sid) as m:
@@ -106,7 +131,7 @@ def _effective(meta: dict) -> dict:
                 m.update(spawned_at=time.time(), updated=time.time(), error=None)
                 respawn = True
             elif m.get("state") == "running" and not store.runner_alive(sid, m):
-                if spawn.unit_end_reason(m.get("unit")) == "oom":
+                if oom:
                     error = "The turn was stopped: the server ran out of memory."
                     text = ("The turn was stopped: the server ran out of memory (a command used too much RAM; "
                             "`journalctl -k | grep -i oom` shows which). Ask for a lighter way: a lower resolution, "
@@ -116,6 +141,13 @@ def _effective(meta: dict) -> dict:
                     text = "The turn process ended unexpectedly (server reboot or crash)."
                 m.update(state="error", pid=None, spawned_at=None, updated=time.time(), error=error)
                 store.append_log(sid, {"type": "mx_note", "level": "error", "at": time.time(), "text": text})
+                respawn = _queue_respawn(m)   # its queue runs after all, instead of waiting for a new message
+            elif m.get("state") == "error" and m.get("queue") and not store.runner_alive(sid, m):
+                respawn = _queue_respawn(m)   # the spawn of the repair failed: another try, bounded
+            if respawn:
+                # the spawn grace (runner_alive): the reads of the session while the new runner starts (UI,
+                # list, another tab) do not spawn it again; _spawn clears it if the start fails
+                m["spawned_at"] = time.time()
             out = dict(m)
     except KeyError:
         return meta
@@ -354,6 +386,24 @@ def get_session(sid: str) -> dict | None:
 
 
 # ---- turns ---------------------------------------------------------------------------------
+MESSAGE_MAX = 4_000_000     # characters of one message (the 8 MB body cap of a message lets a 3 MB paste through)
+QUEUE_MAX = 4_000_000       # characters of all the messages waiting behind a turn
+# (the queue lives in the session's meta, read and written again by every change of the session)
+
+
+def _check_size(text: str, m: dict | None = None) -> None:
+    """413 `too_long` for a message over MESSAGE_MAX, or one that would put the waiting messages of `m` over
+    QUEUE_MAX: never cut (the end would be lost without a word)."""
+    if len(text) > MESSAGE_MAX:
+        raise SessionError(413, "too_long", f"Message too long ({len(text)} characters, at most {MESSAGE_MAX}): "
+                                            "send it as a file.")
+    queue = (m or {}).get("queue")
+    waiting = sum(len(str(i.get("text") or "")) for i in queue if isinstance(i, dict)) if isinstance(queue, list) else 0
+    if text and waiting + len(text) > QUEUE_MAX:
+        raise SessionError(413, "too_long", f"Too many characters waiting behind the turn ({waiting + len(text)}, "
+                                            f"at most {QUEUE_MAX}): wait for it to end, or send the text as a file.")
+
+
 def _item(text: str, attachments: list[str] | None, source: str, kind: str = "user", **extra: Any) -> dict:
     return {"text": text, "attachments": list(attachments or []), "source": source, "kind": kind,
             "at": time.time(), **extra}
@@ -399,28 +449,57 @@ def _handoff_held(m: dict) -> bool:
     return bool(pending) and time.time() - pending < HANDOFF_HOLD_S
 
 
-def _enqueue(sid: str, item: dict, *, reset_cron: bool = False) -> bool:
+def _enqueue(sid: str, item: dict, *, reset_cron: bool = False, owner: bool = False, audio: str | None = None,
+             publish: bool = True) -> bool:
     """Append to the queue and start a runner if none is alive. Returns True when queued behind
-    a running turn (or behind a hand-off summary that is coming)."""
+    a running turn (or behind a hand-off summary that is coming). One write of the meta for it all: `owner` records
+    that the owner wrote here (owner_at), `audio` registers the transcription job of a voice message (submitted once
+    the queue is saved)."""
+    job, dropped = None, False
     with store.edit(sid) as m:
-        if not limitretry.cancel(m, item):    # the owner wrote before the usage limit reset: no automatic restart
-            return True                       # (the retry itself, cancelled while it was being sent: not queued)
-        m.setdefault("queue", []).append(item)
-        m["updated"] = time.time()
-        if reset_cron:                    # a cron session you talk to becomes a normal one
-            m["cron"], m["archived"] = False, False
-            m.pop("jarvis_archived", None)    # archived by Jarvis once its work was done: followed up
-        busy = m.get("state") == "running" and store.runner_alive(sid, m)
-        held = not busy and _handoff_held(m)     # runner._handoff puts the seed first and starts it
-        # a runner keeping its Claude after the last turn (runner._wait_warm) takes the message from the queue
-        warm = not busy and not held and (_num(m.get("warm_until")) or 0) > time.time() and store.runner_alive(sid, m)
-        if not busy and not held:                # pid=None: a dead runner's pid is never signalled (it may be reused)
-            m.update(state="running", spawned_at=time.time(), error=None, pid=None)
-        busy = busy or held
+        # again under the lock: two messages sent at once both passed the caller's check on the same queue
+        _check_size(str(item.get("text") or ""), m)
+        if owner:
+            m["owner_at"] = time.time()       # the owner wrote here (Jarvis: reuse and archiving rules)
+        if audio:
+            job = voicejobs.new_job(m, audio)
+            item["voice"] = [job]
+        # the owner wrote before the usage limit reset: no automatic restart (the retry itself, cancelled while it
+        # was being sent: not queued)
+        dropped = not limitretry.cancel(m, item)
+        if not dropped:
+            busy, warm = _queue_item(sid, m, item, reset_cron)
+    if job is not None:                       # the queue is saved: its transcription starts
+        voicejobs.submit(sid, job["id"], str(audio))
+    if dropped:
+        return True
+    if reset_cron:                            # an archived session written to again: its attachments back first
+        from .. import attachments
+        try:
+            attachments.back_if_archived(sid)
+        except Exception:                     # noqa: BLE001 - never worth a lost message
+            log.exception("attachments of %s", sid)
     if not busy and not warm:
         _spawn(sid)
-    bus.invalidate("sessions", "workspace")
+    if publish:
+        bus.invalidate("sessions", "workspace")
     return busy
+
+
+def _queue_item(sid: str, m: dict, item: dict, reset_cron: bool) -> tuple[bool, bool]:
+    """_enqueue under the session lock: the item queued, the state a new runner will find. -> (busy, warm)."""
+    m.setdefault("queue", []).append(item)
+    m["updated"] = time.time()
+    if reset_cron:                        # a cron session you talk to becomes a normal one
+        m["cron"], m["archived"] = False, False
+        m.pop("jarvis_archived", None)    # archived by Jarvis once its work was done: followed up
+    busy = m.get("state") == "running" and store.runner_alive(sid, m)
+    held = not busy and _handoff_held(m)     # runner._handoff puts the seed first and starts it
+    # a runner keeping its Claude after the last turn (runner._wait_warm) takes the message from the queue
+    warm = not busy and not held and (_num(m.get("warm_until")) or 0) > time.time() and store.runner_alive(sid, m)
+    if not busy and not held:                # pid=None: a dead runner's pid is never signalled (it may be reused)
+        m.update(state="running", spawned_at=time.time(), error=None, pid=None)
+    return busy or held, warm
 
 
 def _spawn(sid: str) -> None:
@@ -484,6 +563,7 @@ def create_session(path: str, message: str | None = None, title: str | None = No
     if mcp_loaded:
         meta["mcp_loaded"] = [str(n) for n in mcp_loaded][:50]
     automatic, has_text = auto_title or not given, bool((message or "").strip())
+    _check_size((message or "").strip())
     if effort:
         meta["effort"] = effort
     if worktree:
@@ -509,10 +589,8 @@ def create_session(path: str, message: str | None = None, title: str | None = No
         raise
     first = _item((message or "").strip(), files, source, **_extras(client_id, silent_ok, ref, call),
                   **_sent_by(sender, shown))
-    if audio:
-        _enqueue_voice(meta["id"], first, audio)
-    elif (message or "").strip() or files:
-        _enqueue(meta["id"], first)
+    if audio or (message or "").strip() or files:      # (published once, below)
+        _enqueue(meta["id"], first, audio=audio, publish=False)
     if automatic and has_text:
         titles.schedule(meta["id"], meta["title"], message or "")   # short title in the background
     bus.invalidate("sessions", "workspace")
@@ -556,16 +634,6 @@ def _check_voice(path: str | None) -> str | None:
     return str(pp)
 
 
-def _enqueue_voice(sid: str, item: dict, audio: str, *, reset_cron: bool = False) -> bool:
-    """Queue a voice message and start its transcription (the runner waits for it before the turn)."""
-    with store.edit(sid) as m:
-        job = voicejobs.new_job(m, audio)
-    item["voice"] = [job]
-    queued = _enqueue(sid, item, reset_cron=reset_cron)
-    voicejobs.submit(sid, job["id"], audio)
-    return queued
-
-
 def send_message(sid: str, text: str, attachments: list[str] | None = None, source: str = "web",
                  voice_path: str | None = None, ref: str | None = None,
                  client_id: str | None = None, silent_ok: bool = False, mentions: list[dict] | None = None,
@@ -579,8 +647,9 @@ def send_message(sid: str, text: str, attachments: list[str] | None = None, sour
     `sender`: who sent it when it is neither the owner nor a session's turn (relay) - {kind, title?, path?, session?},
     kind = cron | agent | feed | mail | group | manual | cli | github | system (shown as a card, runner._sender).
     `shown`: the part of the text for the owner, when the rest is instructions for Claude (the card shows it)."""
-    _require(sid)
+    m = _require(sid)
     _owner_budget(source)
+    _check_size((text or "").strip(), m)
     files = _check_attachments(attachments)
     audio = _check_voice(voice_path)
     if not (text or "").strip() and not files and not audio:
@@ -596,10 +665,9 @@ def send_message(sid: str, text: str, attachments: list[str] | None = None, sour
     if text.strip():
         titles.first_message(sid, text.strip())
     item = _item(text.strip(), files, source, **extra)
-    if source in OWNER_SOURCES and not relay and "sender" not in extra:
-        store.update(sid, owner_at=time.time())         # the owner wrote here (Jarvis: reuse and archiving rules)
+    owner = source in OWNER_SOURCES and not relay and "sender" not in extra   # (saved with the message: one write)
     reset = source not in ("cron", "agent")         # an agent's next message keeps its session an agent's
-    queued = _enqueue_voice(sid, item, audio, reset_cron=reset) if audio else _enqueue(sid, item, reset_cron=reset)
+    queued = _enqueue(sid, item, reset_cron=reset, owner=owner, audio=audio)
     return {"queued": queued, "session": get_session(sid)}
 
 
@@ -733,13 +801,17 @@ def hide_message(sid: str, at: float, hidden: bool = True) -> None:
 
 def stop(sid: str) -> None:
     """Clear the queue and abort the running turn (blocks up to ~10 s for the runner to settle). A message held
-    behind an idle-compaction summary (`held`) stays queued: only the summary is cancelled."""
+    behind an idle-compaction summary (`held`) stays queued: only the summary is cancelled - and once no runner
+    is left to take it back, it is a plain queued message again (visible in `queue`, not invisible forever)."""
     _require(sid)
     with store.edit(sid) as m:
         q = [x for x in m.get("queue") or [] if isinstance(x, dict)] if isinstance(m.get("queue"), list) else []
         dropped = [x for x in q if not x.get("held")]
         m["queue"] = [x for x in q if x.get("held")]
         turns0, running = int(_num(m.get("turns"))), m.get("state") == "running"
+        if not running:                        # no runner: no summary will take them back, plain messages again
+            for x in m["queue"]:
+                x.pop("held", None)
     _drop_voice_jobs(sid, *dropped)
     if not running:
         bus.invalidate("sessions")
@@ -768,6 +840,9 @@ def stop(sid: str) -> None:
     with store.edit(sid) as m:
         if m.get("state") == "running" and not store.runner_alive(sid, {}):
             m.update(state="idle", pid=None, spawned_at=None, updated=time.time())
+            for x in m.get("queue") or []:     # the summary that held them died with the runner: plain again
+                if isinstance(x, dict):
+                    x.pop("held", None)
             store.append_log(sid, {"type": "mx_note", "text": "Stopped.", "level": "warn", "stopped": True,
                                         "at": time.time()})
     bus.invalidate("sessions", "workspace")
@@ -780,6 +855,12 @@ def _user_items(m: dict) -> tuple[list[int], list[dict]]:
     return [i for i, x in enumerate(q) if i >= head and (x.get("kind") or "user") == "user"], q
 
 
+def _rest(q: list, idx: list[int]) -> list:
+    """The queue without the items at `idx` (the set built once: the session lock is held)."""
+    out = set(idx)
+    return [x for i, x in enumerate(q) if i not in out]
+
+
 def take_queue(sid: str) -> dict:
     """Edit: removes the user messages waiting in the queue and returns them, so the composer can show
     them for editing (resent as a normal message afterwards). -> {messages:[{text, attachments}], session}
@@ -788,7 +869,7 @@ def take_queue(sid: str) -> dict:
     with store.edit(sid) as m:
         idx, q = _user_items(m)
         mine = [q[i] for i in idx]
-        m["queue"] = [x for i, x in enumerate(q) if i not in set(idx)]
+        m["queue"] = _rest(q, idx)
         m["updated"] = time.time()
         jobs = m.get("voice_jobs") if isinstance(m.get("voice_jobs"), dict) else {}
         out = []
@@ -850,25 +931,13 @@ def inject(sid: str) -> dict:
     feature), summary (a compact / hand-off summary, or the seed turn of a continuation, runs), voice / plan (voice
     messages and plan approvals run as their own turn: steer or wait). -> {injected: bool, reason, session}"""
     _require(sid)
-    with store.edit(sid) as m:
-        idx, q = _user_items(m)
-        mine = [q[i] for i in idx]
-        turn = m.get("turn_id")
-        if m.get("state") != "running" or not m.get("pid") or not idx:
-            reason = "idle"
-        elif "inject" not in (m.get("runner_caps") or []) or not turn:
-            reason = "unsupported"
-        elif m.get("turn_kind") in ("compact", "handoff", "seed"):
-            reason = "summary"
-        elif any(x.get("voice") for x in mine):
-            reason = "voice"
-        elif any(x.get("plan_approved") for x in mine):
-            reason = "plan"
-        else:
-            reason = ""
-            m["queue"] = [_merged(mine, inject=turn)] + [x for i, x in enumerate(q) if i not in set(idx)]
-            m["updated"] = time.time()
-        pid = int(_num(m.get("pid")))
+    try:
+        with store.edit(sid) as m:
+            reason, pid = _inject_queue(m)
+            if reason:
+                raise _NoChange                    # refused: nothing changed, nothing written (no fsync)
+    except _NoChange:
+        pass
     if reason:
         return {"injected": False, "reason": reason, "session": get_session(sid)}
     # {}: the run lock only, not the spawn grace (the pid of a runner that died may belong to another process)
@@ -878,34 +947,75 @@ def inject(sid: str) -> dict:
     return {"injected": True, "reason": None, "session": get_session(sid)}
 
 
+class _NoChange(Exception):
+    """Leaves a `store.edit` without writing the meta back (nothing changed)."""
+
+
+def _inject_queue(m: dict) -> tuple[str, int]:
+    """inject() under the session lock: the waiting messages merged into one `inject` item. -> (reason, pid)."""
+    idx, q = _user_items(m)
+    mine = [q[i] for i in idx]
+    turn = m.get("turn_id")
+    if m.get("state") != "running" or not m.get("pid") or not idx:
+        reason = "idle"
+    elif "inject" not in (m.get("runner_caps") or []) or not turn:
+        reason = "unsupported"
+    elif m.get("turn_kind") in ("compact", "handoff", "seed"):
+        reason = "summary"
+    elif any(x.get("voice") for x in mine):
+        reason = "voice"
+    elif any(x.get("plan_approved") for x in mine):
+        reason = "plan"
+    else:
+        reason = ""
+        m["queue"] = [_merged(mine, inject=turn)] + _rest(q, idx)
+        m["updated"] = time.time()
+    return reason, int(_num(m.get("pid")))
+
+
 def steer(sid: str) -> dict:
     """Steer: the messages waiting in the queue become ONE message that runs right now. The running turn
     is cut short (SIGUSR1: the runner ends it and continues with the head of the queue in the same Claude
     thread, so nothing is lost); the prompt tells Claude it was interrupted and should go on with it.
     The turn targeted is recorded (steer_turn = turn_id) so a late signal never hits another turn; a
-    compact / handoff / seed turn is not interrupted (the message just runs right after it).
-    -> {steered: bool, interrupted: bool, session}"""
+    compact / handoff / seed turn is not interrupted (the message just runs right after it). Background work is never
+    cut: while it runs the runner adds the message to the turn or keeps it waiting instead of interrupting.
+    -> {steered: bool, interrupted: bool (a steer signal was sent), deferred: bool (none: it runs after the turn),
+    session}"""
     _require(sid)
-    with store.edit(sid) as m:
-        idx, q = _user_items(m)
-        # Only while a turn is really in progress (the runner popped its item and set its pid).
-        idle = m.get("state") != "running" or not m.get("pid") or not idx
-        if not idle:
-            merged = _merged([q[i] for i in idx], steer=True)
-            m["queue"] = [merged] + [x for i, x in enumerate(q) if i not in set(idx)]
-            m["updated"] = time.time()
-            pid, caps, turn = int(_num(m.get("pid"))), m.get("runner_caps") or [], m.get("turn_id")
-            interrupt = m.get("turn_kind") not in ("compact", "handoff", "seed")
-            if interrupt and turn:
-                m["steer_turn"] = turn
+    try:
+        with store.edit(sid) as m:
+            idle, pid, caps, turn, interrupt = _steer_queue(m)
+            if idle:
+                raise _NoChange                    # nothing to steer: nothing written
+    except _NoChange:
+        pass
     if idle:    # get_session outside the edit: it may repair a dead runner under the same (non reentrant) flock
-        return {"steered": False, "interrupted": False, "session": get_session(sid)}
-    if interrupt and pid and store.runner_alive(sid, {}):   # the lock only, as in inject
-        # A runner from before this feature does not handle SIGUSR1 (its default action would kill it):
-        # SIGTERM also ends only the current turn and the queue goes on.
-        _signal(pid, signal.SIGUSR1 if "steer" in caps and turn else signal.SIGTERM)
+        return {"steered": False, "interrupted": False, "deferred": False, "session": get_session(sid)}
+    # The runner decides (sessions/runner.py, _steer_step): an interrupt only when no protected work runs. A runner
+    # or an engine that cannot be steered gets no signal at all - never a SIGTERM in its place: the message simply
+    # runs after the turn (`deferred`), the turn's background work is never stopped by a message.
+    deferred = not interrupt or "steer" not in caps or not turn
+    if not deferred and pid and store.runner_alive(sid, {}):   # the lock only, as in inject
+        _signal(pid, signal.SIGUSR1)
     bus.invalidate("sessions")
-    return {"steered": True, "interrupted": interrupt, "session": get_session(sid)}
+    return {"steered": True, "interrupted": not deferred, "deferred": deferred, "session": get_session(sid)}
+
+
+def _steer_queue(m: dict) -> tuple[bool, int, list, str | None, bool]:
+    """steer() under the session lock: the waiting messages merged into one `steer` item at the head, the turn it
+    targets recorded. Only while a turn is really in progress (the runner popped its item and set its pid).
+    -> (idle, pid, runner caps, turn id, interrupt)"""
+    idx, q = _user_items(m)
+    if m.get("state") != "running" or not m.get("pid") or not idx:
+        return True, 0, [], None, False
+    m["queue"] = [_merged([q[i] for i in idx], steer=True)] + _rest(q, idx)
+    m["updated"] = time.time()
+    pid, caps, turn = int(_num(m.get("pid"))), m.get("runner_caps") or [], m.get("turn_id")
+    interrupt = m.get("turn_kind") not in ("compact", "handoff", "seed")
+    if interrupt and turn and "steer" in caps:
+        m["steer_turn"] = turn
+    return False, pid, caps, turn, interrupt
 
 
 def live_refs(sid: str) -> set[str]:
@@ -951,6 +1061,8 @@ def update_session(sid: str, title: str | None = None, model: str | None = None,
             m["title"] = title.strip()[:120]
         if model is not None:
             m["model"] = model
+            if (m.get("env") or {}).get("MAXXING_AGENT_MODEL_ENGINE"):
+                m["env"].pop("MAXXING_AGENT_MODEL_ENGINE")
         if prov is not None:
             if prov:
                 m["provider"] = prov
@@ -964,8 +1076,11 @@ def update_session(sid: str, title: str | None = None, model: str | None = None,
             else:
                 m.pop("engine_choice", None)
             now, mdl = engines.of_session(m, cfg), _text(m.get("model"))
-            # a bare id is a model of the old engine's own provider (Codex's gpt-5 is no Claude model): dropped too
-            if model is None and (not engines.model_fits(now, mdl) or (now != was and mdl and not engines.provider_of(mdl))):
+            # a bare id is a model of the old engine's own provider (Codex's gpt-5 is no Claude model): dropped too,
+            # unless it is a Claude id going to Claude Code (`sonnet` picked while Harness ran on OpenCode)
+            bare_other = now != was and mdl and not engines.provider_of(mdl) and \
+                not (now == engines.DEFAULT and engines._claude_id(mdl))
+            if model is None and (not engines.model_fits(now, mdl) or bare_other):
                 m["model"] = ""
         if effort is not None:
             m["effort"] = effort
@@ -988,6 +1103,15 @@ def update_session(sid: str, title: str | None = None, model: str | None = None,
     if renamed and cur.get("worktree"):
         from .. import worktrees
         worktrees.rename_for_title(sid, title.strip()[:120])
+    if archived is not None and bool(archived) != bool(cur.get("archived")):
+        from .. import attachments                   # Settings -> Attachments: an archived session's files to the trash
+        try:
+            if archived:
+                attachments.kick()
+            else:
+                attachments.restore_for(sid)         # ... and back with it
+        except Exception:                            # noqa: BLE001 - never worth a failed (un)archive
+            log.exception("attachments of %s", sid)
     bus.invalidate("sessions", "workspace")
     return get_session(sid) or {}
 
@@ -1014,8 +1138,12 @@ def delete_session(sid: str, only_if=None) -> None:
     if m.get("worktree"):
         from .. import worktrees
         worktrees.on_delete(m)
-    from .. import trash
-    trash.trash_session(sid, only_if)
+    from .. import attachments, trash
+    item = trash.trash_session(sid, only_if)
+    try:                                             # Settings -> Attachments: its files go to the trash with it
+        attachments.session_trashed(sid, item, m)
+    except Exception:                                # noqa: BLE001 - the session is in the trash whatever happens here
+        log.exception("attachments of %s", sid)
     _models_seen.pop(sid, None)
     opened.forget(sid)
     bus.invalidate("sessions", "workspace")
@@ -1152,17 +1280,9 @@ def end_offset(sid: str) -> int:
     """Offset just after the last complete line of the log: where the events of the next turn start."""
     try:
         with open(store.log_path(sid), "rb") as f:
-            pos = os.fstat(f.fileno()).st_size
-            while pos > 0:
-                step = min(BACK_CHUNK, pos)
-                pos -= step
-                f.seek(pos)
-                cut = f.read(step).rfind(b"\n")
-                if cut >= 0:
-                    return pos + cut + 1
+            return _line_end(f, os.fstat(f.fileno()).st_size)
     except (OSError, KeyError):
-        pass
-    return 0
+        return 0
 
 
 def offset_valid(sid: str, offset: int) -> bool:
@@ -1199,6 +1319,11 @@ def meta_ident(sid: str) -> tuple[int, int, int] | None:
 
 def _line_end(f: Any, size: int) -> int:
     """Offset just after the last complete line (a line still being written is left out)."""
+    if size <= 0:
+        return 0
+    f.seek(size - 1)
+    if f.read(1) == b"\n":                            # the usual case: one byte read, not a whole block (N10)
+        return size
     pos = size
     while pos > 0:
         n = min(BACK_CHUNK, pos)
@@ -1282,7 +1407,8 @@ _task_starts_lock = threading.Lock()
 def _add_task_starts(f, before: int, events: list[dict]) -> None:
     """A task whose task_started line is before the page (a long agent: its progress lines only) would show
     without its kind (the UI hides tasks of unknown kind): copy kind / background / description / agent_type
-    of that line onto the task's first event of the page. Only lines holding `task_started` are parsed."""
+    of that line onto the task's first event of the page. Only lines that can be a start are parsed (`task_started`,
+    or a Harness `task` event with its kind)."""
     first: dict[str, dict] = {}
     for e in events:
         if e["type"] == "task":
@@ -1316,7 +1442,9 @@ def _add_task_starts(f, before: int, events: list[dict]) -> None:
         if pos > 0 and i < 0:
             carry, body = buf, b""
         for ln in reversed(body.split(b"\n")):
-            if b"task_started" not in ln:
+            # the start of a task: Claude's own `task_started` line (an old log) or Harness's `task` event with its
+            # kind (the journal since its v2 events)
+            if b"task_started" not in ln and not (b'"type": "task"' in ln and b'"kind"' in ln):
                 continue
             for ev in normalize.normalize_lines([ln.decode("utf-8", "replace")]):
                 tgt = want.pop(ev["id"], None) if ev["type"] == "task" and "kind" in ev else None
@@ -1371,12 +1499,14 @@ def compact_log(sid: str, dry_run: bool = False) -> dict:
     tmp = path.with_name(f"{path.name}.compact.tmp")
     marker = store.compacting_path(sid)
     try:
+        # The lock is held, so a runner arriving now waits on this marker instead of giving up in silence
+        # (runner.run: no marker = another runner owns the session). Touch it first, in `dry_run` too - the
+        # lock is taken there as well, and until now the marker only appeared after the whole log was read.
+        marker.touch()
         if not dry_run and not _log_shrinks(path, before):   # most logs (clipped when written): no copy at all
             return {"id": sid, "status": "unchanged", "before": before, "after": before}
         if not dry_run and shutil.disk_usage(path.parent).free < before + COMPACT_FREE_MARGIN:
             return {"id": sid, "status": "no_space", "before": before, "after": before}
-        if not dry_run:
-            marker.touch()
         after = 0
         consumed = 0                                   # bytes of the log read so far
         marks = _log_marks(meta)                       # offsets kept in the session's meta: where they land after
@@ -1431,8 +1561,9 @@ def compact_log(sid: str, dry_run: bool = False) -> dict:
 
 def _log_marks(meta: dict) -> list[int]:
     """The byte offsets of the journal a session's meta keeps (what each engine's thread has seen: the catch-up of an
-    engine that takes the session back starts there)."""
-    out = [int(meta.get("thread_log_at") or 0)]
+    engine that takes the session back starts there; catch_up_at: that of an engine switched to that has not answered
+    yet)."""
+    out = [int(meta.get(k) or 0) for k in ("thread_log_at", "catch_up_at")]
     out += [int((t or {}).get("log_at") or 0) for t in (meta.get("engine_threads") or {}).values()
             if isinstance(t, dict)]
     return sorted({m for m in out if m > 0})
@@ -1443,8 +1574,9 @@ def _move_log_marks(sid: str, moved: dict[int, int]) -> None:
     if not any(k != v for k, v in moved.items()):
         return
     with store.edit(sid) as m:
-        if int(m.get("thread_log_at") or 0) in moved:
-            m["thread_log_at"] = moved[int(m["thread_log_at"])]
+        for k in ("thread_log_at", "catch_up_at"):
+            if m.get(k) is not None and int(m.get(k) or 0) in moved:
+                m[k] = moved[int(m[k])]
         for t in (m.get("engine_threads") or {}).values():
             if isinstance(t, dict) and int(t.get("log_at") or 0) in moved:
                 t["log_at"] = moved[int(t["log_at"])]
@@ -1755,22 +1887,26 @@ def remap_paths(old: str, new: str, sessions: list[dict]) -> None:
 
 
 def trash_sessions(ids: list[str], dest: Path) -> None:
-    """Move session files (meta + log) of a deleted topic into the trash."""
+    """Move session files (meta + log) of a deleted topic into the trash. Under each session's meta lock:
+    an edit already under way finishes before the move, and one waiting for the lock then finds no meta
+    (KeyError) instead of writing it back next to the trashed copy - the rule trash.trash_session follows,
+    and without which a session deleted during an end of turn resurrected in the list."""
     if not ids:
         return
     dest.mkdir(parents=True, exist_ok=True)
     for sid in ids:
-        moved = True
-        for ext in (".json", ".log"):
-            try:
-                shutil.move(str(store._path(sid, ext)), str(dest / f"{sid}{ext}"))
-            except (FileNotFoundError, KeyError):
-                pass
-            except OSError:
-                moved = False                           # disk full...: its history stays where it is
-                log.exception("moving session %s%s to the trash failed: kept", sid, ext)
-        if moved:
-            store.remove(sid)
+        with store._flock(sid):                     # noqa: SLF001
+            moved = True
+            for ext in (".json", ".log"):
+                try:
+                    shutil.move(str(store._path(sid, ext)), str(dest / f"{sid}{ext}"))
+                except (FileNotFoundError, KeyError):
+                    pass
+                except OSError:
+                    moved = False                   # disk full...: its history stays where it is
+                    log.exception("moving session %s%s to the trash failed: kept", sid, ext)
+            if moved:
+                store.remove(sid)
     bus.invalidate("sessions")
 
 
@@ -2055,8 +2191,9 @@ def uploads_dir(path: str) -> Path:
 
 
 def month_dir(top: Path) -> Path:
-    """<top>/YYYY-MM/ (created), refused when <top> or the month folder is a symbolic link."""
-    d = top / time.strftime("%Y-%m")
+    """<top>/YYYY-MM/ (created; the workspace's month), refused when <top> or the month folder is a symbolic link."""
+    from .. import workspace_time
+    d = top / workspace_time.month_key()
     for x in (top, d):
         if x.is_symlink():
             raise SessionError(400, "bad_path", f"{x.name} is a symbolic link")

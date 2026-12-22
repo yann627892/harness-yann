@@ -11,7 +11,7 @@ import pytest
 from maxxing import config, feed, memory_review as mr
 from maxxing.sessions import store
 
-NEW = f"- New fact. ({time.strftime('%Y-%m-%d')})\n"       # a bullet the review wrote says when
+NEW = f"- New fact. ({time.strftime('%Y-%m-%d', time.gmtime())})\n"   # says when, in the workspace zone (UTC)
 T = "projects/acme/topics/blog"
 A = T + "/agents/writer"
 
@@ -383,7 +383,7 @@ def test_a_written_bullet_says_when_and_settings_shows_where_it_comes_from(clien
     model.answers = [{"proposals": [{"level": "agent", "action": "add", "text": "Run report.sh with --cached", "why": "failed without"}]}]
     assert len(mr.after_run(s)) == 1
     mem = config.workspace() / A / "memory.md"
-    assert f"- Run report.sh with --cached ({time.strftime('%Y-%m-%d')})\n" in mem.read_text()
+    assert f"- Run report.sh with --cached ({time.strftime('%Y-%m-%d', time.gmtime())})\n" in mem.read_text()
     r = client.get("/api/memory/review").json()
     it = r["items"][0]
     assert r["mode"] == "auto" and it["file"] == A + "/memory.md" and it["session"]["id"] == s["id"]
@@ -649,3 +649,118 @@ def test_cli_failures_exit_with_an_error(client, topic, monkeypatch, capsys):
         assert cli.main(["memory-review", verb, "nope"]) == 1, verb
     pid = _stored()
     assert cli.main(["memory-review", "reject", pid]) == 0
+
+
+@pytest.fixture
+def utc_server():
+    """The server's own clock in UTC, so a workspace zone that differs from it shows."""
+    import os
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    yield
+    if previous is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = previous
+    time.tzset()
+
+
+def test_a_bullet_and_a_session_are_dated_in_the_workspace_time_zone(client, topic, model, utc_server):
+    """20:00 UTC on 2026-11-28 is already 2026-11-29 in Tokyo: the memory says the owner's day, not the server's."""
+    import calendar
+    config.update_config(timezone="Asia/Tokyo")
+    at = calendar.timegm((2026, 11, 28, 20, 0, 0))
+    assert mr.dated("- A fact.", at) == "- A fact. (2026-11-29)"
+    for _ in range(3):
+        _session(T)
+    for sid in store.list_ids():
+        m = store.read(sid)
+        m["created"] = at
+        config.write_json(store.meta_path(sid), m)
+    model.answers = [{"skills": [], "rules": []}]
+    mr.learn(T)
+    sent = json.dumps(model.asked[-1])
+    assert "=== SESSION 1 (2026-11-29) ===" in sent and "2026-11-28" not in sent
+
+
+def test_daily_reads_the_metas_once_for_every_topic(client, topic, model, monkeypatch):
+    """The topics part of the daily look shares one read of the sessions (learn() no longer reads them all again)."""
+    for _ in range(3):
+        _session(T)
+    other = "projects/acme/topics/news"
+    for _ in range(3):
+        _session(other)
+    reads = []
+    real = store.read
+    monkeypatch.setattr(store, "read", lambda sid: (reads.append(sid), real(sid))[1])
+    model.answers = [{"skills": [], "rules": []}]
+    config.save_config({**config.load_config(), "memory_review": True})
+    monkeypatch.setattr(mr, "_sessions_review", lambda: [])
+    monkeypatch.setattr(mr, "_skills_review", lambda: [])
+    mr.daily(force=True)
+    assert len(model.asked) == 2                         # both topics read...
+    assert len(reads) == 6                               # ...from one read of the 6 metas
+    assert mr._metas() and getattr(mr._run, "metas", None) is None   # nothing kept after the look
+
+
+def test_used_skills_reads_a_log_again_only_when_it_changed(client, topic, monkeypatch):
+    m = _session(T)
+    log = store.log_path(m["id"])
+    use = '{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "%s"}}]}}\n'
+    log.write_text(use % "one")
+    calls = []
+    real = mr._skills_in
+    monkeypatch.setattr(mr, "_skills_in", lambda f: (calls.append(f), real(f))[1])
+    assert "one" in mr._used_skills(0) and "one" in mr._used_skills(0)
+    assert len(calls) == 1                               # unchanged: not read again
+    with log.open("a") as f:
+        f.write(use % "two")
+    assert {"one", "two"} <= mr._used_skills(0) and len(calls) == 2
+    store.remove(m["id"])
+    assert mr._used_skills(0) == set() and m["id"] not in mr._skills_seen
+
+
+def test_transcript_reads_the_log_line_by_line_and_still_redacts(client, topic):
+    import json
+    m = _session(T)
+    key = "sk-ant-api03-" + "A" * 90
+    evs = [{"type": "mx_user", "text": "Hello\u2028there"}, {"type": "mx_user", "text": f"my key is {key}"}]
+    raw = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in evs) + "not json\n" + '{"type": "mx_user", "text": "cut'
+    store.log_path(m["id"]).write_text(raw, "utf-8")
+    out = mr.transcript(m["id"])
+    assert "[OWNER] Hello\u2028there" in out and "my key is" in out and key not in out and "cut" not in out
+
+
+def _far_zone() -> tuple[str, str]:
+    """A workspace zone whose day differs from the UTC day right now -> (zone, its day)."""
+    import datetime as dt
+    now = dt.datetime.now(dt.timezone.utc)
+    zone, hours = ("Etc/GMT-14", 14) if now.hour >= 10 else ("Etc/GMT+12", -12)
+    return zone, (now + dt.timedelta(hours=hours)).strftime("%Y-%m-%d")
+
+
+def test_the_review_is_told_the_owners_day_not_the_servers(client, topic, model, utc_server):
+    zone, day = _far_zone()
+    config.update_config(timezone=zone)
+    model.answers = [{"proposals": []}]
+    mr.review(_session(T)["id"])
+    assert model.asked[-1].startswith(f"TODAY: {day}\n")
+
+
+def test_a_written_skill_is_dated_in_the_workspace_time_zone(mx, utc_server):
+    zone, day = _far_zone()
+    config.update_config(timezone=zone)
+    text = mr.write_skill(T, {"name": "x", "steps": ["a"]}).read_text()
+    assert f"on {day}.)" in text
+
+
+def test_only_a_date_at_the_start_or_the_end_says_when_a_bullet_was_written(mx, utc_server):
+    import calendar
+    config.update_config(timezone="Asia/Tokyo")
+    at = calendar.timegm((2026, 11, 28, 20, 0, 0))
+    assert mr.dated("- Deliver before 2027-03-01.", at) == "- Deliver before 2027-03-01. (2026-11-29)"
+    assert mr.dated("- 2026-11-02: the export takes 30 s", at) == "- 2026-11-02: the export takes 30 s"
+    assert mr.dated("- The export takes 30 s (2026-11-02)", at) == "- The export takes 30 s (2026-11-02)"
+    # a session date that cannot be one (never set, milliseconds) is not a 1970 day nor an error
+    assert mr._day(0) == mr._day(1_800_000_000_000) == "unknown date"

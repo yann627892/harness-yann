@@ -61,6 +61,7 @@ from starlette.websockets import WebSocketDisconnect
 from .. import agents, browser, bus, config
 from ..browser import asks, domains, exits, navs, pool as pool_mod, replays, unit, vnc
 from ..security import COOKIE, cookie_valid, hold_socket, is_authenticated, loopback as _loopback, require_auth
+from . import stop_task
 
 log = logging.getLogger("maxxing.api.browser")
 router = APIRouter(prefix="/api/browser", tags=["browser"])
@@ -1023,15 +1024,15 @@ async def vnc_ws(ws: WebSocket, pid: str):
     screen. A key or a click gives the person the hand on its tab, like in the live view."""
     # the same three keys as the live view and the terminal: the cookie, the page's own origin, and a one-use token
     # (POST /live-token, 30 s) - this stream drives a signed-in browser with the keyboard and the mouse
-    if not _live.take(ws.query_params.get("t", "")) or not cookie_valid(ws.cookies.get(COOKIE)) or not _same_origin(ws):
-        await ws.close(code=4403)
-        return
+    ok = _live.take(ws.query_params.get("t", "")) and cookie_valid(ws.cookies.get(COOKIE)) and _same_origin(ws)
     nav = ws.query_params.get("nav") or navs.ME
-    prof = browser.profile(pid)
-    if prof is None or not navs.valid(nav):
-        await ws.close(code=4404)
-        return
+    prof = browser.profile(pid) if ok else None
+    # accepted first, then closed: a refused handshake reaches the page as 1006, which noVNC retries forever
     await ws.accept(subprotocol="binary" if "binary" in (ws.scope.get("subprotocols") or []) else None)
+    if not ok:
+        return await ws.close(code=4403)
+    if prof is None or not navs.valid(nav):
+        return await ws.close(code=4404)
     p = pool_mod.pool()
     vid = id(ws)
     b = None
@@ -1117,10 +1118,7 @@ async def startup() -> None:
 
 async def shutdown() -> None:
     global _task
-    if _task is not None:
-        _task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await _task
-        _task = None
+    await stop_task(_task)
+    _task = None
     with contextlib.suppress(Exception):
         await asyncio.wait_for(pool_mod.pool().stop_all(), 10)

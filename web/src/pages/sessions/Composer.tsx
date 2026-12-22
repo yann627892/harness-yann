@@ -1,34 +1,37 @@
 // Message composer: autosize textarea, drafts, attachments (button / drop / paste), queue stack, quotes,
 // send / stop. Enter sends, Shift+Enter = newline, Ctrl/⌘+Enter sends, Esc blurs.
 import * as React from 'react'
-import { ChevronDown, ChevronLeft, ChevronRight, Clock, CornerDownRight, ListPlus, MessageCircleQuestion, Pencil, Quote, X } from 'lucide-react'
+import { Clock, CornerDownRight, ListPlus, MessageCircleQuestion, Pencil } from 'lucide-react'
 import { loadGroups, useT } from '@/i18n'
 import { Button, Sensitive, Spinner, Tooltip, toast } from '@/components/ui'
-import { cn } from '@/lib/utils'
 import { useMentionTargets } from '@/lib/queries'
 import { errorMessage } from '@/lib/api'
 import { DRAFT_EVENT, FILES_EVENT, takeFiles, leftOutbox, loadAtts, loadDraft, loadQuoteNotes, loadQuotes, loadQuotesFolded, onSeed, outboxAdd, outboxDone, outboxMove, outboxRestored, registerComposer, saveAtts, saveDraft, saveQuoteNotes, saveQuotes, saveQuotesFolded, takeSeed, useSessionsUI, type DraftAtt, type OutboxEntry, type Pending, type Seed } from './store'
 import { busyEnd, busyStart } from '@/lib/busy'
-import { joinDraft, onAppendDraft } from '@/lib/drafts'
+import { discardFiles, joinDraft, onAppendDraft } from '@/lib/drafts'
 import { cancelUpload, moveUploads, onUploads, startUpload, uploadsOf } from './uploads'
 import type { MentionTarget, QueueItem, SentMention } from '@/lib/types'
-import { baseName, findPaths, isImage, noteOf, ownText, QUOTE_BAR, quotedFile, quotesMarkdown, thumbUrl } from './util'
-import { QuotedFile } from './QuotedFile'
+import { baseName, findPaths, isImage, noteOf, ownText, quotesMarkdown, thumbUrl } from './util'
+import { QuoteCard } from './QuoteCard'
 import { useOpenPreview } from './FilePreview'
 import { useSettings } from '@/lib/queries'
 import { pastedFile, pastedName } from './pasteAsFile'
 import { VoiceButton } from '@/features/voice/VoiceButton'
 import { SlashMenu, slashAction, slashItems, type MenuRow, type SlashCommand } from './SlashMenu'
+import { wantSkills } from './slashCommands'
 import { mentionAt, mentionRows, targetChip, usedMentions } from './mentions'
 import { ChipBackdrop, findCommand, findNames } from '@/features/chips/Chip'
 import type { Att } from '@/features/composer/AttachmentChip'
+import type { VoiceMeta } from '@/features/voice/meta'
 import { CloseButton, MessageBox, StopButton, TuckedCard } from '@/features/composer/MessageBox'
 
 const NO_ITEMS: QueueItem[] = []
 
 export type { Att }
-export const fromDraftAtt = (a: DraftAtt): Att => ({ lid: Math.random().toString(36).slice(2), name: a.name, size: a.size, path: a.path, progress: 1, error: null, preview: isImage(a.path) ? thumbUrl(a.path, 160, 160) : null })
-export const toDraftAtts = (atts: Att[]): DraftAtt[] => atts.filter((a) => a.path && !a.error).map((a) => ({ path: a.path!, name: a.name, size: a.size }))
+export const fromDraftAtt = (a: DraftAtt): Att => ({ lid: Math.random().toString(36).slice(2), name: a.name, size: a.size, path: a.path, progress: 1, error: null, preview: isImage(a.path) ? thumbUrl(a.path, 160, 160) : null, ...(a.voice ? { voice: a.voice } : {}) })
+export const toDraftAtts = (atts: Att[]): DraftAtt[] => atts.filter((a) => a.path && !a.error).map((a) => ({ path: a.path!, name: a.name, size: a.size, ...(a.voice ? { voice: a.voice } : {}) }))
+/** An upload still going (uploads.ts) as a chip of the box. */
+export const fromUpload = (u: ReturnType<typeof uploadsOf>[number]): Att => ({ lid: u.lid, name: u.name, size: u.size, path: null, progress: u.progress, error: u.error ?? null, preview: null, ...(u.voice ? { voice: u.voice } : {}) })
 
 export type ComposerHandle = { addFiles: (files: File[]) => void; focus: () => void; quote: (text: string) => void; bringBack: (s: Seed) => void }
 
@@ -62,12 +65,14 @@ export const Composer = React.forwardRef<ComposerHandle, {
   askOff?: string
   asking?: boolean
   clearingQueue?: boolean
-  /** `clientId`: the outbox id, sent with the message so that a reload mid-send can tell whether it arrived. */
-  onSend: (text: string, attachments: string[], clientId?: string, mentions?: SentMention[]) => Promise<boolean>
+  /** `clientId`: the outbox id, sent with the message so that a reload mid-send can tell whether it arrived.
+   *  `voice`: the path of the voice message of the box (uploaded), sent as `voice` (the server transcribes it). */
+  onSend: (text: string, attachments: string[], clientId?: string, mentions?: SentMention[], voice?: string) => Promise<boolean>
   /** Messages a previous page load was sending when it went away: resolves to those the server never got. */
   checkSent?: (left: OutboxEntry[]) => Promise<OutboxEntry[] | null>
-  /** Voice message sent directly (setting on by default): the recording is sent as it is, the server transcribes it. */
-  onSendVoice?: (file: File) => Promise<boolean>
+  /** Voice messages sent directly (setting on by default): a recording becomes a chip of the box and goes with the
+   *  message (`voice` of onSend), the server transcribes it. Off: the mic only dictates into the text. */
+  voiceMessages?: boolean
   onStop?: () => void
   stopping?: boolean
   toolbar?: React.ReactNode
@@ -93,7 +98,6 @@ export const Composer = React.forwardRef<ComposerHandle, {
   const [notes, setNotes] = React.useState<Record<string, string>>(() => loadQuoteNotes(draftKey))
   // one quote shown at a time, Previous / Next (or a swipe) to the others; `dir` = the side the shown one came from
   const [qAt, setQAt] = React.useState<{ i: number; dir: 'next' | 'prev' | null }>(() => ({ i: Math.max(0, quotes.length - 1), dir: null }))
-  const swipe = React.useRef<{ x: number; y: number } | null>(null)
   // folded: the card shrinks to its header line and the box writes the message again
   const [quotesFolded, setQuotesFolded] = React.useState(() => loadQuotesFolded(draftKey))
   const qi = Math.min(qAt.i, Math.max(0, quotes.length - 1))
@@ -109,7 +113,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
     setNotes((cur) => ({ ...cur, [q]: typeof v === 'function' ? v(noteOf(cur, q)) : v }))
   }, [])
   // files still uploading from a previous visit come back with their progress (see uploads.ts)
-  const [atts, setAtts] = React.useState<Att[]>(() => [...loadAtts(draftKey).map(fromDraftAtt), ...uploadsOf(draftKey).map((u) => ({ lid: u.lid, name: u.name, size: u.size, path: null, progress: u.progress, error: u.error ?? null, preview: null }))])
+  const [atts, setAtts] = React.useState<Att[]>(() => [...loadAtts(draftKey).map(fromDraftAtt), ...uploadsOf(draftKey).map(fromUpload)])
   const [sending, setSending] = React.useState(false)
   const ta = React.useRef<HTMLTextAreaElement | null>(null)
   const previews = React.useRef(new Set<string>())
@@ -178,7 +182,12 @@ export const Composer = React.forwardRef<ComposerHandle, {
   React.useEffect(() => saveQuotes(draftKey, quotes), [quotes, draftKey])
   React.useEffect(() => saveQuoteNotes(draftKey, notes), [notes, draftKey])
   React.useEffect(() => saveQuotesFolded(draftKey, quotesFolded && quotes.length > 0), [quotesFolded, quotes.length, draftKey])
-  React.useEffect(() => saveAtts(draftKey, toDraftAtts(atts)), [atts, draftKey])
+  // what the draft keeps of the attachments (uploaded ones): written when that changes, not at each upload progress
+  const keptAtts = toDraftAtts(atts)
+  const kept = React.useRef(keptAtts)
+  kept.current = keptAtts
+  const keptSig = keptAtts.map((a) => `${a.path}\u0000${a.name}\u0000${a.size}`).join('\n')
+  React.useEffect(() => saveAtts(draftKey, kept.current), [keptSig, draftKey])
   // The page goes away (reload, update, closed tab): the text typed in the last 250 ms is kept too (quotes and
   // files are stored at once).
   React.useEffect(() => {
@@ -208,16 +217,17 @@ export const Composer = React.forwardRef<ComposerHandle, {
     }
   }, [])
 
+  // `voice`: the files are a voice message recorded in the box (a chip; its preview is the recording, played meanwhile)
   const addFiles = React.useCallback(
-    (files: File[]): string[] => {
+    (files: File[], voice?: VoiceMeta): string[] => {
       const lids: string[] = []
       for (const f of files) {
         const lid = Math.random().toString(36).slice(2)
         lids.push(lid)
-        const preview = f.type.startsWith('image/') ? URL.createObjectURL(f) : null
+        const preview = f.type.startsWith('image/') || voice ? URL.createObjectURL(f) : null
         if (preview) previews.current.add(preview)
-        setAtts((a) => [...a, { lid, name: f.name || 'file', size: f.size, path: null, progress: 0, error: null, preview }])
-        startUpload(live.current.draftKey, topicPath, f, lid)
+        setAtts((a) => [...a, { lid, name: f.name || 'file', size: f.size, path: null, progress: 0, error: null, preview, ...(voice ? { voice } : {}) }])
+        startUpload(live.current.draftKey, topicPath, f, lid, undefined, voice)
       }
       return lids
     },
@@ -243,11 +253,16 @@ export const Composer = React.forwardRef<ComposerHandle, {
 
   const removeAtt = (lid: string) => {
     cancelUpload(lid)
+    // a Send waiting for the uploads was for the message as it was: changed, it waits for a new Send
+    if (armedDrafts.has(live.current.draftKey)) setArmed(false)
+    const gone = live.current.atts.find((y) => y.lid === lid) // (a "Paste as text" toast calls this later: the live list)
     setAtts((a) => {
       const x = a.find((y) => y.lid === lid)
       releasePreview(x?.preview ?? null)
       return a.filter((y) => y.lid !== lid)
     })
+    // never sent: the server deletes it if it is an upload no message names (a file attached from elsewhere stays)
+    if (gone?.path) discardFiles([gone.path])
   }
 
   // Quote (selection in a reply): added once, sent as Markdown blockquotes above the typed text.
@@ -267,10 +282,12 @@ export const Composer = React.forwardRef<ComposerHandle, {
     if (s.append) s.quotes.forEach(quote)
     else if (s.quotes.length) setQuotes((cur) => [...s.quotes.filter((q) => !cur.includes(q)), ...cur])
     if (s.notes && Object.keys(s.notes).length) setNotes((cur) => (s.append ? { ...cur, ...s.notes } : { ...s.notes, ...cur }))
-    if (s.attachments.length)
+    const voice = s.voice
+    if (s.attachments.length || voice)
       setAtts((a) => [
         ...a,
         ...s.attachments.filter((p) => !a.some((x) => x.path === p)).map((p) => fromDraftAtt({ path: p, name: p.split('/').pop() || p, size: 0 })),
+        ...(voice && !a.some((x) => x.path === voice.path) ? [fromDraftAtt(voice)] : []),
       ])
     if (s.append) return // the document it was quoted from stays in front
     requestAnimationFrame(() => {
@@ -316,7 +333,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
         // already back in the draft (refused, then the page went away before its entry was removed)
         const back = lost.filter((e) => !e.restored)
         try {
-          for (const e of [...back].reverse()) bringBack({ text: e.body, quotes: e.quotes, notes: e.notes, attachments: e.attachments })
+          for (const e of [...back].reverse()) bringBack({ text: e.body, quotes: e.quotes, notes: e.notes, attachments: e.attachments, voice: e.voice })
         } finally {
           left.forEach((e) => outboxDone(draftKey, e.id)) // removed even if bringing one back failed: never again each load
         }
@@ -394,8 +411,12 @@ export const Composer = React.forwardRef<ComposerHandle, {
   const uploading = atts.some((a) => !a.path && !a.error)
   const failedUpload = atts.find((a) => a.error)
   const ready = atts.filter((a) => a.path)
+  // Recording (or transcribing) in the box: nothing is sent meanwhile (the recording would be left behind).
+  const [recording, setRecording] = React.useState(false)
   const empty = !prompt.trim() && ready.length === 0 && quotes.length === 0
-  const blocked = disabledReason || uploading || !!failedUpload
+  // one voice message per message (a refused send can bring one back beside a new one): the user removes one
+  const twoVoices = atts.filter((a) => a.voice).length > 1
+  const blocked = disabledReason || uploading || !!failedUpload || twoVoices
   // Send pressed while files are still uploading: the message leaves by itself once they are all up (kept while
   // the composer is away, e.g. another session opened in between: see armedDrafts).
   const [armed, setArmedState] = React.useState(() => armedDrafts.has(draftKey))
@@ -404,7 +425,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
     else armedDrafts.delete(draftKey)
     setArmedState(on)
   }
-  const reason = disabledReason || (uploading ? t(armed ? 'sessions.composer.sendWhenUploaded' : 'sessions.composer.uploading') : failedUpload ? t('sessions.uploadFailed', { name: failedUpload.name }) : null)
+  const reason = disabledReason || (twoVoices ? t('vchip.twoVoices') : null) || (uploading ? t(armed ? 'sessions.composer.sendWhenUploaded' : 'sessions.composer.uploading') : failedUpload ? t('sessions.uploadFailed', { name: failedUpload.name }) : null)
 
   // Follow-up chips: on an empty, idle field only. A click sends one and hides the row; the next turn brings new ones.
   const [usedSuggestions, setUsedSuggestions] = React.useState<string[] | null>(null)
@@ -415,6 +436,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
   const chain = React.useRef<Promise<unknown>>(Promise.resolve())
   const inflight = React.useRef(0)
   const send = (voiceText?: string) => {
+    if (recording && !voiceText) return
     const act = !voiceText && props.commands ? slashAction(text, props.commands) : null
     if (act && !(atts.length || quotes.length)) {
       if ((act.cmd.args?.length || act.cmd.freeArg) && !act.arg) setText(`/${act.cmd.name} `) // asks for its value
@@ -424,14 +446,17 @@ export const Composer = React.forwardRef<ComposerHandle, {
       }
       return
     }
-    if (uploading && !voiceText && !disabledReason && !failedUpload) {
+    if (uploading && !voiceText && !disabledReason && !failedUpload && !twoVoices) {
       setArmed(!armed) // pressed again: not sent automatically any more
       return
     }
     const typed = prompt.trim()
     const body = voiceText ? (typed ? `${typed}\n\n${voiceText}` : voiceText) : typed
     if (blocked || (!body && ready.length === 0 && quotes.length === 0)) return
-    const paths = ready.map((a) => a.path!) as string[]
+    // the voice message of the box goes as `voice` (one per message: a second one, brought back with a message, as a file)
+    const voiceAtt = ready.find((a) => a.voice)
+    const voiceDraft = voiceAtt && toDraftAtts([voiceAtt])[0]
+    const paths = ready.filter((a) => a !== voiceAtt).map((a) => a.path!) as string[]
     const keptNotes = Object.fromEntries(quotes.filter((q) => noteOf(notes, q).trim()).map((q) => [q, noteOf(notes, q).trim()]))
     const sent = [quotesMarkdown(quotes, keptNotes), quotes.length ? ownText(body) : body].filter(Boolean).join('\n\n')
     const named = usedMentions(sent, picked) // a name written in a quote's note counts too
@@ -450,10 +475,10 @@ export const Composer = React.forwardRef<ComposerHandle, {
     setSending(true)
     // Kept until the server answers: a reload in between brings it back (Composer mount, checkSent).
     const k0 = draftKey
-    const outId = outboxAdd(k0, { text: sent, body, quotes: kept, notes: keptNotes, attachments: paths })
+    const outId = outboxAdd(k0, { text: sent, body, quotes: kept, notes: keptNotes, attachments: paths, ...(voiceDraft ? { voice: voiceDraft } : {}) })
     busyStart()
     chain.current = chain.current.then(async () => {
-      const ok = await onSend(sent, paths, outId, named.length ? named : undefined).catch(() => false)
+      const ok = await onSend(sent, paths, outId, named.length ? named : undefined, voiceDraft?.path).catch(() => false)
       if (--inflight.current === 0 && mounted.current) setSending(false)
       // Refused: it comes back in the box below. A failure can also be the page going away (its request is cut):
       // the entry is removed only if the page is still here a moment later, else the next load brings it back.
@@ -474,7 +499,12 @@ export const Composer = React.forwardRef<ComposerHandle, {
           setPrompt(restore)
           setPicked((cur) => [...keptPicked, ...cur])
           setAtts((cur) => [...keep, ...cur])
-          setQuotes(back)
+          setQuotes((cur) => {
+            const next = back(cur)
+            // the quote shown (whose note the box writes) stays the shown one, the refused ones go before it
+            setQAt((a) => (cur.length ? { i: next.indexOf(cur[Math.min(a.i, cur.length - 1)]), dir: null } : a))
+            return next
+          })
           setNotes((cur) => ({ ...keptNotes, ...cur }))
         } else {
           const files = toDraftAtts(keep)
@@ -490,29 +520,22 @@ export const Composer = React.forwardRef<ComposerHandle, {
 
   // The last file is up: the message pressed "send" earlier leaves now (not if a file failed: it says why).
   React.useEffect(() => {
-    if (!armed || uploading) return
+    if (!armed || uploading || recording) return
     setArmed(false)
     if (!failedUpload && !disabledReason) send()
-  }, [armed, uploading]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [armed, uploading, recording]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Voice message sent directly: queued like the other sends (order kept); refused = the recording comes back attached.
-  const onVoiceMessage = (file: File) => {
-    if (!props.onSendVoice || disabledReason) {
-      addFiles([file])
-      return
-    }
-    const sendVoice = props.onSendVoice
-    inflight.current++
-    setSending(true)
-    chain.current = chain.current.then(async () => {
-      const ok = await sendVoice(file).catch(() => false)
-      if (--inflight.current === 0 && mounted.current) setSending(false)
-      if (ok) return
-      // the box went away meanwhile (another session): the recording goes to its draft, shown when it comes back
-      if (mounted.current) addFiles([file])
-      else startUpload(draftKey, topicPath, file, Math.random().toString(36).slice(2))
-    })
+  // Voice message sent directly: the recording becomes a chip of the box (uploaded now), sent with the message.
+  const onVoiceMessage = (file: File, meta: VoiceMeta, instant: boolean) => {
+    const [lid] = addFiles([file], meta)
+    if (instant && lid && !disabledReason && !failedUpload) setArmed(true)
   }
+  // a recording starts: a Send waiting for the uploads no longer goes by itself (the message is changing)
+  const onRecording = (on: boolean) => {
+    setRecording(on)
+    if (on && armedDrafts.has(live.current.draftKey)) setArmed(false)
+  }
+  const hasVoice = atts.some((a) => a.voice)
 
   // Voice transcript: inserted at the cursor for review, or sent right away (setting "send automatically").
   const onVoice = (heard: string, autoSend: boolean) => {
@@ -541,11 +564,19 @@ export const Composer = React.forwardRef<ComposerHandle, {
   const [slashOff, setSlashOff] = React.useState<string | null>(null)
   const [expanded, setExpanded] = React.useState<string[]>([])
   const menu = props.commands && noteFor === undefined && slashOff !== text ? slashItems(text, props.commands, expanded) : null
+  // a "/" typed: the topic's skills join the menu (asked now, see wantSkills)
+  const slashing = !!props.commands && text.startsWith('/')
+  React.useEffect(() => {
+    if (slashing) wantSkills(topicPath)
+  }, [slashing, topicPath])
   // The "@" menu (when no "/" menu): open while an "@name" is typed just before the caret.
   const [caret, setCaret] = React.useState(0)
   const [picked, setPicked] = React.useState<MentionTarget[]>([])
   const at = !menu && props.mentionsFor && slashOff !== text ? mentionAt(text, caret) : null
-  const { data: targets } = useMentionTargets(props.mentionsFor || '', !!props.mentionsFor && text.includes('@'))
+  // the targets are asked at the first real "@" mention (not for an e-mail address in the text), then kept
+  const [wantTargets, setWantTargets] = React.useState(false)
+  if (at && !wantTargets) setWantTargets(true)
+  const { data: targets } = useMentionTargets(props.mentionsFor || '', !!props.mentionsFor && wantTargets)
   const atRows = at && targets ? mentionRows(at.q, targets, t, expanded) : []
   // What the text names, drawn as chips behind it: the "/" command it starts with, the @ picked from the menu.
   const commands = props.commands
@@ -723,7 +754,7 @@ export const Composer = React.forwardRef<ComposerHandle, {
         // the server's own messages (summary before a compaction, handoff) are long internal prompts: their name only
         ...(q.source === 'system' && (q.kind === 'compact' || q.kind === 'handoff') ? { text: t(`sessions.queue.kind.${q.kind}`) } : {}),
       }))
-    : queued.slice(-stackCount).map((p) => ({ key: p.lid, text: p.voice ? `🎤 ${t('voice.message')}` : p.text, files: p.attachments }))
+    : queued.slice(-stackCount).map((p) => ({ key: p.lid, text: p.voice ? `🎤 ${[t('voice.message'), p.text].filter(Boolean).join(' · ')}` : p.text, files: p.attachments }))
   const extraQueued = Math.max(0, stackCount - queuedShown.length)
   // The notice (e.g. "plan ready") waits while the queue is shown; the quotes card sits right on top of the box.
   const hasNotice = !!notice && stackCount === 0
@@ -823,96 +854,32 @@ export const Composer = React.forwardRef<ComposerHandle, {
         <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 pb-4.5 text-xs text-muted-foreground">{notice}</div>
       </TuckedCard>
       <TuckedCard open={quotes.length > 0}>
-        <div className={cn('flex items-center gap-1.5 px-3 pt-2 text-xs text-muted-foreground', quotesFolded && 'pb-4.5')} data-testid="quote-card-head">
-          <Tooltip content={t(quotesFolded ? 'qcard.unfold' : 'qcard.fold')}>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setQuotesFolded((f) => !f)
-                ta.current?.focus({ preventScroll: true })
-              }}
-              aria-expanded={!quotesFolded}
-              data-testid="quote-fold"
-              className="-ml-1 flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:py-2"
-            >
-              <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', quotesFolded && '-rotate-90')} />
-              <Quote className="size-3.5 shrink-0 text-primary" />
-              <span className="min-w-0 truncate">
-                {quotes.length > 1 && !quotesFolded ? t('qcard.position', { at: qi + 1, count: quotes.length }) : t('qcard.card', { count: quotes.length })}
-                {noteCount > 0 && ` · ${t('qcard.notes', { count: noteCount })}`}
-              </span>
-            </button>
-          </Tooltip>
-          {quotes.length > 1 && !quotesFolded && (
-            <span className="ml-auto flex items-center gap-0.5">
-              <Tooltip content={t('qcard.prev')}>
-                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => goQuote(-1)} disabled={qi === 0} aria-label={t('qcard.prev')} data-testid="quote-prev" className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30 pointer-coarse:size-9">
-                  <ChevronLeft className="size-4" />
-                </button>
-              </Tooltip>
-              <Tooltip content={t('qcard.next')}>
-                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => goQuote(1)} disabled={qi === quotes.length - 1} aria-label={t('qcard.next')} data-testid="quote-next" className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30 pointer-coarse:size-9">
-                  <ChevronRight className="size-4" />
-                </button>
-              </Tooltip>
-            </span>
-          )}
-          <CloseButton label={t('qcard.clear')} onClick={() => { setQuotes([]); setNotes({}) }} />
-        </div>
-        {shownQuote !== undefined && !quotesFolded && (
-          <div
-            key={shownQuote}
-            className={cn('grid gap-1.5 overflow-hidden px-3 pt-1.5 pb-5', qAt.dir === 'next' && 'mx-quote-next', qAt.dir === 'prev' && 'mx-quote-prev')}
-            data-testid="quote-shown"
-            data-own-swipe=""
-            onTouchStart={(e) => (swipe.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
-            onTouchEnd={(e) => {
-              const s0 = swipe.current
-              swipe.current = null
-              if (!s0) return
-              const dx = e.changedTouches[0].clientX - s0.x
-              if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(e.changedTouches[0].clientY - s0.y) * 1.5) goQuote(dx < 0 ? 1 : -1)
-            }}
-          >
-            <div className="group/quote flex items-start gap-1">
-              {quotedFile(shownQuote) ? (
-                <div className={cn('min-w-0 flex-1 pl-2', QUOTE_BAR)}>
-                  <QuotedFile path={quotedFile(shownQuote)!} className="pr-2" />
-                </div>
-              ) : (
-                <blockquote className={cn('line-clamp-3 min-w-0 flex-1 pl-3 text-[15px] leading-relaxed break-words whitespace-pre-wrap text-foreground/85', QUOTE_BAR)}>
-                  <Sensitive length={16}>{shownQuote}</Sensitive>
-                </blockquote>
-              )}
-              <Tooltip content={t('qcard.remove')}>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => removeQuote(shownQuote)}
-                  aria-label={t('qcard.remove')}
-                  className="-mr-1 flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 group-hover/quote:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:opacity-100"
-                >
-                  <X className="size-3.5" />
-                </button>
-              </Tooltip>
-            </div>
-            {prompt.trim() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuotesFolded(true)
-                  ta.current?.focus({ preventScroll: true })
-                }}
-                data-testid="quote-message"
-                className="ml-3 flex min-w-0 items-center gap-1 rounded-md text-left text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <span className="shrink-0">{t('qcard.message')}</span>
-                <span className="min-w-0 truncate"><Sensitive length={16}>{prompt.trim()}</Sensitive></span>
-              </button>
-            )}
-          </div>
-        )}
+        <QuoteCard
+          quotes={quotes}
+          at={qi}
+          folded={quotesFolded}
+          noteCount={noteCount}
+          message={prompt.trim()}
+          onFold={() => {
+            setQuotesFolded((f) => !f)
+            ta.current?.focus({ preventScroll: true })
+          }}
+          onGo={goQuote}
+          onRemove={(q) => {
+            removeQuote(q)
+            ta.current?.focus({ preventScroll: true }) // Remove pressed from the keyboard: its button goes, the focus stays in the box
+          }}
+          onClear={() => {
+            setQuotes([])
+            setNotes({})
+            setQuotesFolded(false) // the next quote that comes shows open
+            ta.current?.focus({ preventScroll: true })
+          }}
+          onMessage={() => {
+            setQuotesFolded(true)
+            ta.current?.focus({ preventScroll: true })
+          }}
+        />
       </TuckedCard>
     </>
   )
@@ -963,12 +930,13 @@ export const Composer = React.forwardRef<ComposerHandle, {
         placeholder: noteFor !== undefined ? t('qcard.notePlaceholder') : placeholder || t('sessions.composer.placeholder'),
         'aria-label': noteFor !== undefined ? t('qcard.noteLabel') : t('sessions.composer.label'),
         'data-kbd-cap': '',
+        smooth: quotes.length > 0, // the box follows the note / message it shows without jumps (Textarea)
       }}
       onFiles={addFiles}
       toolbar={toolbar}
       actions={running && onStop ? <StopButton onClick={onStop} busy={stopping} label={t('sessions.stop')} /> : null}
-      voice={<VoiceButton draftKey={draftKey} onTranscript={onVoice} onVoiceMessage={props.onSendVoice ? onVoiceMessage : undefined} />}
-      send={{ onClick: () => send(), disabled: !!disabledReason || !!failedUpload || (empty && !uploading), busy: sending || armed, label: armed ? t('sessions.composer.cancelSendWhenUploaded') : running ? t('sessions.composer.queue') : t('sessions.composer.send') }}
+      voice={<VoiceButton draftKey={draftKey} onTranscript={onVoice} onVoiceMessage={props.voiceMessages ? onVoiceMessage : undefined} voiceTaken={hasVoice} onActive={onRecording} disabled={!topicPath} />}
+      send={{ onClick: () => send(), disabled: !!disabledReason || !!failedUpload || twoVoices || (empty && !uploading), busy: sending || armed, label: armed ? t('sessions.composer.cancelSendWhenUploaded') : running ? t('sessions.composer.queue') : t('sessions.composer.send') }}
       reason={reason}
       dimmed={!!disabledReason}
       boxProps={{ 'data-tour': 'composer', 'data-kbd-box': '' }}

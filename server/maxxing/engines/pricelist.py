@@ -11,15 +11,18 @@ and their prices in the public models.dev catalogue: `direct()` keeps the part H
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 URL = os.environ.get("MAXXING_PRICES_URL") or "https://openrouter.ai/api/v1/models"      # tests: a file:// URL
 MAX_AGE_S = 86400
 RETRY_S = 600                               # after a failed fetch (a turn asks at each model call)
 DIRECT_URL = os.environ.get("MAXXING_MODELS_DEV_URL") or "https://models.dev/api.json"    # tests: a file:// URL
 _mem: dict = {"at": 0.0, "models": None, "failed": 0.0}
+_disk: dict = {"key": None, "models": {}}      # kept(): the list as last read from the file
 _dmem: dict = {"at": 0.0, "providers": None, "failed": 0.0}
 
 
@@ -92,12 +95,11 @@ def table() -> dict[str, dict]:
                 if not isinstance(p, dict):       # missing, null or odd ("free"): no list price
                     continue
                 try:
-                    row = {"prompt": float(p.get("prompt") or 0),
-                           "completion": float(p.get("completion") or 0),
-                           "cache_read": float(p.get("input_cache_read") or p.get("prompt") or 0),
-                           "cache_write": float(p.get("input_cache_write") or p.get("prompt") or 0)}
-                    if min(row.values()) < 0:      # "-1" = no fixed price (a router: openrouter/auto)
-                        continue
+                    row = {"prompt": _price(p.get("prompt") or 0),
+                           "completion": _price(p.get("completion") or 0),
+                           "cache_read": _price(p.get("input_cache_read") or p.get("prompt") or 0),
+                           "cache_write": _price(p.get("input_cache_write") or p.get("prompt") or 0)}
+                    # (a negative price: "-1" = no fixed price, a router: openrouter/auto; NaN, inf: no price either)
                     new[str(m["id"])] = row
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -114,15 +116,60 @@ def table() -> dict[str, dict]:
     return got
 
 
+def kept() -> dict[str, dict]:
+    """The last list kept on disk, whatever its age, without ever fetching one: for a caller that must not wait (a turn
+    asks at each message: read again only when the file changed)."""
+    f = _file()
+    try:
+        st = f.stat()
+        key = (str(f), st.st_mtime_ns, st.st_size)
+        if _disk["key"] != key:
+            hit = json.loads(f.read_text())
+            _disk.update(key=key, models=_kept(hit, "models")[0] if isinstance(hit, dict) else {})
+    except (OSError, ValueError):
+        return {}
+    return _disk["models"]
+
+
 def cost(model: str, usage: dict) -> float:
     """Tokens (contract.usage: fresh input, cached input, cache writes, output) of the catalogue's model `model` at list prices;
     0.0 = unknown model."""
-    p = table().get(model)
+    return _priced(table().get(model), usage)
+
+
+def _price(v: Any) -> float:
+    """A price as a number of dollars; ValueError for anything that is not a finite price >= 0 (NaN, inf, 1e400,
+    a boolean, a negative price): such a cost would never reach a budget."""
+    if isinstance(v, bool):
+        raise ValueError("a boolean is not a price")
+    f = float(v)
+    if not math.isfinite(f) or f < 0:
+        raise ValueError("not a finite price >= 0")
+    return f
+
+
+def _prices(p: Any) -> dict:
+    """{prompt, completion, cache_read, cache_write} of a price row as numbers; {} when it is not one (edited by
+    hand, damaged: missing keys, null, text, a list)."""
+    if not isinstance(p, dict) or not p:
+        return {}
+    try:
+        prompt, completion, read = _price(p["prompt"]), _price(p["completion"]), _price(p["cache_read"])
+        write = _price(p.get("cache_write", prompt))                                       # (a list kept before it)
+    except (KeyError, TypeError, ValueError):
+        return {}
+    return {**p, "prompt": prompt, "completion": completion, "cache_read": read, "cache_write": write}
+
+
+def _priced(row: Any, usage: dict) -> float:
+    """Tokens of `usage` at the prices of `row`; 0.0 = no price (unknown model, damaged row): never an error."""
+    p = _prices(row)
     if not p:
         return 0.0
-    return round(int(usage.get("input") or 0) * p["prompt"] + int(usage.get("cache_read") or 0) * p["cache_read"]
-                 + int(usage.get("cache_write") or 0) * p.get("cache_write", p["prompt"])     # (a list kept before it)
-                 + int(usage.get("output") or 0) * p["completion"], 6)
+    def n(k: str) -> int:                  # a negative count would lower the cost: never below 0
+        return max(int(usage.get(k) or 0), 0)
+    return round(n("input") * p["prompt"] + n("cache_read") * p["cache_read"]
+                 + n("cache_write") * p["cache_write"] + n("output") * p["completion"], 6)
 
 
 def _direct_ids() -> list[str]:
@@ -162,11 +209,11 @@ def direct() -> dict[str, dict[str, dict]]:
                     try:
                         models[str(mid)] = {
                             "name": str(m.get("name") or mid)[:120],
-                            "prompt": float(c.get("input") or 0) / 1e6, "completion": float(c.get("output") or 0) / 1e6,
-                            "cache_read": float(c["cache_read"] if c.get("cache_read") is not None    # 0 = free
-                                                else c.get("input") or 0) / 1e6,
-                            "cache_write": float(c["cache_write"] if c.get("cache_write") is not None
-                                                 else c.get("input") or 0) / 1e6}
+                            "prompt": _price(c.get("input") or 0) / 1e6, "completion": _price(c.get("output") or 0) / 1e6,
+                            "cache_read": _price(c["cache_read"] if c.get("cache_read") is not None    # 0 = free
+                                                 else c.get("input") or 0) / 1e6,
+                            "cache_write": _price(c["cache_write"] if c.get("cache_write") is not None
+                                                  else c.get("input") or 0) / 1e6}
                     except (TypeError, ValueError):
                         continue
                 new[pid] = models
@@ -195,15 +242,10 @@ def price_of(model: str) -> dict:
     at its own prices, anything else at the catalogue's."""
     pid, _, rest = model.partition("/")
     if rest and pid in _direct_ids():
-        return (direct().get(pid) or {}).get(rest) or {}
-    return table().get(rest if pid == "openrouter" and rest else model) or {}
+        return _prices((direct().get(pid) or {}).get(rest))
+    return _prices(table().get(rest if pid == "openrouter" and rest else model))
 
 
 def cost_of(model: str, usage: dict) -> float:
-    """`cost` for a Harness model (`provider/model`); 0.0 = unknown model."""
-    p = price_of(model)
-    if not p:
-        return 0.0
-    return round(int(usage.get("input") or 0) * p["prompt"] + int(usage.get("cache_read") or 0) * p["cache_read"]
-                 + int(usage.get("cache_write") or 0) * p.get("cache_write", p["prompt"])     # (a list kept before it)
-                 + int(usage.get("output") or 0) * p["completion"], 6)
+    """`cost` for a Harness model (`provider/model`); 0.0 = unknown model or a damaged price row."""
+    return _priced(price_of(model), usage)

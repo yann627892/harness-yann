@@ -412,7 +412,7 @@ def test_run_claude_job(org, monkeypatch):
     monkeypatch.setattr(pkg, "service", svc, raising=False)
 
     modes = []
-    monkeypatch.setattr(crons, "store_mode", lambda sid, mode: modes.append((sid, mode)))
+    monkeypatch.setattr(crons, "store_mode", lambda sid, mode, **kw: modes.append((sid, mode)))
     j = crons.create_job({"name": "Digest", "kind": "claude", "topic_path": "projects/acme/topics/blog",
                           "prompt": "Summarise", "reuse_session": True, "model": "claude-sonnet-5-5",
                           "permission_mode": "acceptEdits"})
@@ -607,6 +607,25 @@ def test_claude_job_end_to_end(mx, monkeypatch, tmp_path):
     assert not r3["ok"] and r3["session_id"] != r["session_id"]
 
 
+def test_api_checks_the_job_budget_before_rounding(client):
+    from maxxing import workspace
+    workspace.create_project("acme")
+    workspace.create_topic("acme", "blog")
+    job = {"name": "Report", "kind": "claude", "topic_path": "projects/acme/topics/blog",
+           "prompt": "Report", "enabled": False}
+    for bad in (0.00001, -0.00001, 0.00099, 10000.00001):
+        r = client.post("/api/crons", json={**job, "budget_usd": bad})
+        assert r.status_code == 400 and r.json()["error"] == "invalid_budget"
+
+    saved = client.post("/api/crons", json={**job, "budget_usd": 0.25}).json()
+    url = f"/api/crons/{saved['id']}"
+    r = client.patch(url, json={"budget_usd": 0.00001})
+    assert r.status_code == 400 and r.json()["error"] == "invalid_budget"
+    assert client.get(url).json()["budget_usd"] == 0.25
+    for amount, expected in ((0.001, 0.001), (10000, 10000), (0.12346, 0.1235), (0, 0)):
+        assert client.patch(url, json={"budget_usd": amount}).json()["budget_usd"] == expected
+
+
 def test_claude_job_budget_per_run(mx, monkeypatch, tmp_path):
     """`budget_usd`: --max-budget-usd of the job's turn; a run cut by it is reported as such and not tried again."""
     import json
@@ -690,6 +709,21 @@ def test_removed_jobs_are_kept_and_restored(org, monkeypatch, capsys):
     assert cmd_cron._handler(types.SimpleNamespace(cron_cmd="restore", id=a["id"])) == 2      # already there
     assert cmd_cron._handler(types.SimpleNamespace(cron_cmd="restore", id="c_000000")) == 2   # never existed
     assert {j["id"] for j in crons.list_jobs()} == {keep["id"], a["id"]}
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+def test_deleted_job_limit_counts_jobs_not_line_separators(mx, monkeypatch, sep):
+    monkeypatch.setattr(crons, "MAX_DELETED", 2)
+    a, b, c = [crons.create_job({"name": name, "command": "echo a" + sep + "b", "enabled": False})
+               for name in ("A", "B", "C")]
+    crons.delete_job(a["id"])
+    crons.delete_job(b["id"])
+    assert [d["job"]["id"] for d in crons.deleted_jobs()] == [b["id"], a["id"]]
+    assert crons.restore_job(a["id"])["command"] == a["command"]
+
+    crons.delete_job(c["id"])
+    assert [d["job"]["id"] for d in crons.deleted_jobs()] == [c["id"], b["id"]]
+    assert crons.restore_job(b["id"])["command"] == b["command"]
 
 
 def test_restore_refuses_an_id_or_a_job_that_is_not_safe(org, monkeypatch):

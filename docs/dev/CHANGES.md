@@ -19,6 +19,257 @@ shown in the product. Newest first, same version headings as `CHANGELOG.md`.
   `agentRun` no longer gates it); only `running`, `queue`, `plan_ready` and an empty history keep the chip off. The mock
   (`web/mock/server.mjs`) answers `/api/sessions/:id/suggestions` for Jarvis's session (`MOCK_SUGGESTIONS` changes the
   text) and gives that session `turns: 2`, so the chip can be checked without a model call.
+
+## 2.4.0 - 2026-12-21
+
+- `claude_models.CHECK_EVERY_S` 24 h -> 1 h; its loop also keeps `<state>/engines/prices.json` fresh (`pricelist.table`,
+  one read a day). `claude_code.price()`: a version without its own row in `PRICES` takes `anthropic/<family>-<x.y>` from
+  `pricelist.kept()` (the file, never a request), then its family's row. Rows, `FALLBACK` and `FALLBACK_MODELS` for 5.6.
+  This prices the calls no result reported; the cost of a finished turn is still Claude Code's own (2.1.352 counts
+  Opus 5.6 at half its price, 2.1.354 is right).
+- Agents resolve legacy model fields and sparse `engine_models` overrides at turn time. A stale `model_engine` on a model edit returns 409. Readiness and switch previews share capability checks. Daily counters retain `plan_cost` for unpriced subscription turns so usage estimates leave the metered allowance available.
+
+- Standard calls resolve the session engine and model at connection time. Legacy sonnet/haiku preferences map to auto/fast. Model pins are engine-specific. The Claude Code conversation driver now applies the selected provider environment and CLI model. Added a fixed Piper sample endpoint independent of the Listen menu.
+- Voice delivery adds send_recording (off by default) for automatic submission after audio upload. The existing direct and auto_send settings retain their behavior.
+- Voice adds the openrouter engine and openrouter_model setting. The authenticated transcription-models route reads the public OpenRouter catalog without credentials. Local and direct API selections keep their own settings.
+- Jarvis defaults to an empty backstage model reference for engine resolution. Preserve saved choices. After fallback, omit the built-in backstage cap only for confirmed, unpriced plans. Keep daily accounting, custom limits and all other agents unchanged.
+- Structured question decisions in the approval store, feed and Telegram. ACP questions use a separate interactive context. Qwen maps indexed replies, Maxxing Code preserves option IDs and Claude Code receives updated input.
+- Shared credit readings, stale handling and persisted threshold crossings for DeepSeek accounts and capped OpenRouter keys. No change to budget enforcement.
+- Joint daily usage dimensions in session metadata, independent vault revisions, filtered stats and exports including models, and an explicit local gateway view. Older sessions keep their counters. No migration required.
+- Runner: an attempt with exit 0, no `init` and no result (not stopped, not handed over) is a failure: rc 1 and the line "<Engine> ended before starting the turn (no answer, no error)." appended to its stderr (turn error, fallback chain, `mx_done` note), as ENGINES.md already required. Test: test_turn_silent_exit.py. `providerLogos.ts` moved to `web/src/engines/` (engine boundary).
+- Quota ring logos: `web/src/components/shell/providerLogos.ts` (SVG bodies of @lobehub/icons-static-svg 1.107.0, MIT, checked against the package: paths, gradients, masks, filters only; `logoOf(providerOrEngineId)`), loaded on demand (`useLogos` in UsageIndicator, own chunk, not in the first load). `ProviderMark` replaces `ClaudeMark` (the generic sparkle): `PlanRing` takes `mark {id, name}` instead of `showMark`; `usePlanUsage` returns `mark` (engine provider, else `claude`), `EngineQuota` draws it in the credits ring and in the empty ring; unknown id = initial of the provider's name.
+- Plan usage for every engine: `health.engine_usage` adds `plan_readable` for any non-Claude subscription (`kind: subscription`) or `plan: True` key provider; `plan_usage` = the engine module's `limits()` when it has one (a file read, no network; an exception -> `None`), none for key plans. Web: `UsageIndicator` `usePlanUsage` builds rows from any windows (sorted shortest first, labels `usage.fiveHour|week|hours|days|window`), main ring = shortest window, inner ring = week (else the next one), heading `shell.planQuota` ({name} = engine label), age of the reading `usage.seenPlan`; `EngineQuota` shows `usage.planUnreadable` when `plan_readable === false`. `data-testid` `status-codex` -> `status-plan`. Test: test_engine_env.py `test_every_plan_says_whether_its_usage_is_readable`.
+- devices/store.py `new_invite`: the `MAX_INVITES` (10) limit counts only invites not expired AND not `used` (same filter as `invites_public`); a used invite is still kept until `INVITE_KEEP` so `invite()` answers 410 "already used". Tests: test_devices.py (store and `/api/devices/invites`).
+- messaging/shared.py `safe_name(name, default, strip=" .")`: the attachment file name rule of telegram/gateway.py (extension of at most 16 characters kept, 120 characters and 200 bytes, stem cut on a UTF-8 boundary), now used by `telegram.gateway._safe_name` and `messaging.core._safe_name` (`strip=" ._"`, as before). core cut at 120 characters only: >= 85 CJK characters went past 255 bytes, `_unique()` raised OSError (ENAMETOOLONG) in `_download` and the incoming message was dropped. Tests: test_messaging_core.py.
+- engines/helper.py `npm_install`: installs into `<home>/npm.new-<pid>`, then `_swap_in` (renameat2 RENAME_EXCHANGE, two renames where unavailable), old folder removed (a running binary keeps its inode); a failed install leaves `<home>/npm` untouched. `Turn.run_cli` retries `sandbox.popen` on ETXTBSY (0.5/1/2/4 s). List prices of an engine: `model_prices.applies(engine)` reads the engine's own `LIST_PRICES` (codex.py) instead of naming it (test_engine_boundary). Tests: test_engine_npm_swap.py.
+- Voice chip: a recording (setting `direct` on) is an attachment of the box with `voice: VoiceMeta` (`features/voice/meta.ts`: `dur`, `levels` for the waveform), uploaded at ✓ (`startUpload(..., voice)`), kept in the draft (`DraftAtt.voice`), the outbox (`OutboxEntry.voice`) and seeds; `Composer.send()` passes its path as the 5th argument of `onSend` (`voice`), the other files as `attachments` (one voice per message: the mic is `aria-disabled` with `vchip.oneVoice` while a chip exists). `onSendVoice`/`waitingVoice` removed; Column `onSend(text, atts, cid, mentions, voice, call)`, NewSessionColumn and AgentPage (`useAttachments().voice`) send it with the message. `VoiceButton`: recorder row over the bottom bar only (MessageBox bar is `relative`), `onActive` blocks sending while recording. `useRecorder` no longer sets React state per level: `levelRef` + `levels()`; `LiveSpectrum` draws from requestAnimationFrame with transforms (stops on unmount, still under reduced motion). `UserMessage`: attachments first, typed text and voice in one bubble (`VoiceNote bare`). Server unchanged.
+- Quotes card: extracted from `Composer` into `pages/sessions/QuoteCard.tsx`; `lib/smoothHeight.ts` `useSmoothHeight(outer, inner)` (ResizeObserver + WAAPI height, restarts from the height reached, width changes and reduced motion instant); the leaving quote is a DOM copy (taken at render, played in the layout effect, inert, no `data-testid`) sliding out by direction (index in `quotes`), fading/shrinking (removed) or fading (folded); `.mx-quote-next/prev` removed. `Textarea` `smooth` prop (160 ms WAAPI height, on in the session composer while quotes are open). `QuotePill`: placed from offsetWidth/Height (its `.mx-pill-in` entrance, 200 ms, not measured), FLIP glide (160 ms) from the drawn place, the same element kept inert while it fades (WAAPI, 120 ms), one pill at a time across threads (module `owner`), Quote reads the live selection. Quote card: one outgoing copy at a time (starts from the drawn opacity/transform), copies dropped in presentation mode, incoming quote not clickable until shown; `Textarea` `smooth` keeps gliding on the render that turns it off, starts from the drawn height, keeps the remaining time when retargeted to the same height.
+- Attachments lifecycle: new `maxxing/attachments.py` (module docstring = the rules) + `api/attachments.py` (`GET /api/attachments`, `POST /api/attachments/held`, `POST /api/attachments/discard`). State under `<state>/attachments/`: `files.json` (listing of each attachments dir, re-listed when its mtime changes, slim marks), `refs.json` (incremental read of session logs, trashed session logs and agent threads: files named, voice transcriptions ok/pending, by inode + offset), `state.json` (recorded uploads, drafts' held paths, archived sessions, `first_done`, `last`). Pass every 15 min (2 min after start, 30 s after a turn end / archive; thread started by `api/sessions` startup, `MAXXING_ATTACHMENTS_LOOP=0` disables, set in tests' conftest). Always: `/api/uploads` and group uploads dedupe by sha256 within the same attachments root (`after_upload`), `discard` deletes a recorded never-sent upload, unsent sweep (recorded upload > 24 h, named nowhere, not held by a draft reported in 30 d) -> trash item. Setting `attachments_cleanup` (off) + `attachments_voice_hours|image_hours|big_days|big_mb`: voice after ok transcription, pictures re-encoded in place with ffmpeg (same path, format, mtime; JPEGs with EXIF orientation skipped when ffmpeg does not autorotate), big/video/archive by age, archived sessions' unshared files -> trash item with `sid` (unarchive -> `restore_for`). First pass and `cleanup` part `attachments` (manual) send to the trash. Trash kind `attachments` (`trash.restore` -> `attachments.restore_item`), session trash/restore moves its attachments too (`service.delete_session`, `trash.restore`). Never follows links, only regular files under `attachments/`, skips busy sessions (running, queue, voice jobs). `/api/files/stat` returns `gone` (attachment paths that no longer exist). Web: Settings -> Attachments (`sections/Attachments.tsx`, i18n namespace `attach` in group `settings`), `AttachmentsLine` in System's Disk card, `StripItem` / `VoiceNote` "File expired" (`useAttachmentGone`), drafts report held paths (`reportDraftFiles`) and discard removed chips (`discardFiles`). Tests: `test_attachments.py`.
+- Attachments review fixes: dedupe skips the other files of the same upload, needs the same extension, renews the survivor before dropping the copy and restarts its 24 h; agent / group chips use `/api/attachments/discard` (never `/api/files/delete`); `discard` skips files of running or queued turns; a queue reference no longer ends an upload's tracking (`_Ctx.sent` = written messages only); paths quoted in an `mx_user` text (`📎 /…/attachments/…`) count as named; `attachments/voice/` files are voice only when a dictation name (`voice-YYYYMMDD-HHMMSS`) or sent in a message (a failed Telegram / messaging note stays); `owner_of` / `restore_item` find the owner's attachments folder (a slug `attachments` works); a pass moves archived sessions' files first, then age rules (re-stat before acting), pictures last; first-pass originals copied to the trash (the picture never missing); `_slim` uses a `mkstemp` temp, skips animated PNG / WebP, retries later on no ffmpeg / timeout / disk full; `first_done` reset when switched on again and only set once no picture is left by the budget; files restored from the trash go to `state.json` `kept` (never aged again); `restore_for` takes back only from archive / session items; an archive is marked done only once all its files moved; sessions unarchived by a message (`_enqueue` reset_cron, or seen by a pass) get their files back; trash keeps an archived session's attachments item while the session is archived; `restore_item` refuses another workspace, keeps the item on unreadable folders and returns `ok: false` (409) when nothing came back; `settings()` takes only a real `true` and real integers; Free up space empties the trash before old attachments go to it. Web: `gone` drawn again when it changes (`useSyncExternalStore`), gone files not polled, expired items without file actions, one key per strip item, an expired voice note without transcript no longer spins, a damaged draft no longer hides the others, discard sent in batches of 100.
+- Usage / GPT: `GET /api/stats/plans` (`stats.subscription_plans`: every usable non-default engine with a `SUBSCRIPTION.quota`, `subscription_signed_in()` true and `limits()`: Codex on ChatGPT -> `{id, label, engine, engine_label, plan, windows, seen_at}`); web `SubscriptionPlanCard` under `QuotaCard` (`useSubscriptionPlans`, qk.stats.plans; i18n `stats.subPlan*`, `stats.window*`, `stats.subSeen`, `stats.exportPayers|Engines`; `stats.alertPlan(Desc)` reworded). `usage_alerts.subscription_plan_check(engine)` from `api/stats._turn_end` for non-default engines (same `plan_alert_pct`, dedupe `usage:plan:<sub>:<minutes>:<reset h>`). `providers.billing`: an engine signed in (`signed_in`) but not to its plan (`subscription_signed_in` false: Codex auth.json with its own API key) and no vault key -> its vendor key provider (`openai`), not `chatgpt`. `model_prices.py`: built-in OpenAI list prices (OpenRouter catalogue snapshot 2026-12-21), used by `runner._price_unpriced` when a result says `cost_kind: "none"` (no cost from the engine). Export groups `engines`, `payers` (= `billing`), CLI `maxxing usage export --group`. Mock: `/api/stats/plans` (`MOCK_CHATGPT=pro|none|off`), OpenAI key + engines rows. Tests: `test_usage_gpt.py`. Review fixes: the list price is applied per `result` in `runner._observe` (`_list_price`, only `model_prices.ENGINES` = codex: never an engine reporting its context as usage) and written to the journal (`cost_kind: "estimated"`), also for a lost turn (`agent_cost.cost_of`); dated snapshots, gpt-4.1 family, OpenAI's exact cached rates. `providers.billing` / `health._own_provider` decide Codex's payer by its credential's mode (`providers.own_key`, no `codex login status`). A turn with no known payer is stored as `billing.unknown` (`store.UNKNOWN_PAYER`, kind "": in no block), never guessed from the session's current engine. `stats.subscription_reading` (shared by the card and the alert): plan mode AND accepted sign-in, each window checked. Alert: only for a reading written since the ended turn's message, key per account (`accounts.active_id`), a failed feed write is said again. `_turn_end` invalidates the stats caches (generation: a computation started before is not kept); a ChatGPT device sign-in drops the last reading (`api/engines._watch_login`). Web: plans + budget refreshed on turn end, engine bus and account changes; plan cards as stack children, absolute reading time, a window past its reset at 0 %, dates for resets > 6 days.
+- Link job kind `fm` (compute_fm.go, cap `fm`, needs `terminal`): release `v<version>` from codeload.github.com/makushingu/frame-maxxing untarred into `compute/fm-<v>` (regular files only, paths inside, 64 MB archive / 256 MB tree, package.json name+version checked), fixed `harness-render.mjs` (refreshRuntime + render, no sound rebuild), `FM_ON_RENDER` dropped from the env. Server: devices/render.py `_render_fm` (`fm sound` here when `<audio id=fm-sound>`, `fm_files` skips hidden, out/, node_modules, package.json and links leading out; `_ship` shared with Remotion); cmd_video `--device` default None (Remotion: auto, FM: server), `fm_next_output`, `fm_rendered`. Tests: compute_fm_test.go, test_device_functions.py::test_a_frame_maxxing_film_renders_on_a_computer_with_its_terminal.
+- Crons: `_remember()` splits `deleted.jsonl` on `\n` like `deleted_jobs()`. U+2028, U+2029 and U+0085 inside a job no longer count against the 200-entry limit. Test: `test_crons.py::test_deleted_job_limit_counts_jobs_not_line_separators`.
+- `vault.preview()` gives only a public kind marker (`PUBLIC_PREFIXES`, at least `MIN_PRIVATE_CHARS` after it) or `…`, never `value[:4]`; `/api/secrets` and `/reveal` answer `Cache-Control: no-store`; Keys.tsx hides a revealed value on `visibilitychange`. Test `test_the_list_never_shows_a_slice_of_a_value`. globals.css: `.mx-nav-row > svg` transition, sonner toasts on `cubic-bezier(0.22, 1, 0.36, 1)` + `mx-toast-rise` (reduced motion: none).
+
+- Tests: `systemctl()` checks the existing `SYSTEMD_DIR` so `test_install_user.py` can simulate both states under any uid. `test_engine_maxxing_code.py` reads only new fake CLI calls, checks mode selection separately and checks that missing bwrap or socat stops the turn before the first prompt.
+
+- Crons: `_clean` validates `budget_usd` before rounding to four decimals. POST and PATCH return `400 invalid_budget` for nonzero amounts outside 0.001 to 10000, even if they round to zero or either boundary. Test: `test_crons.py::test_api_checks_the_job_budget_before_rounding`.
+- Feed: `list_events` compares `(at, id)` with the cursor in one range. SQLite can use `events_at` without a temporary sort on unfiltered pages. `test_feed.py` checks the parameterized query plan and the id tie-breaker for equal dates.
+- Web: every date is read in the workspace zone (`timezone` setting), never the browser's. `lib/workspaceTime.ts` (pure: `formatIn`, `partsIn`, `dayKey`, `todayIn`/`yesterdayIn` by calendar, `addDays`, `startOfDay`, `nextMidnight`, `fileStamp`, `formatCivil`, `dayLabel`; unknown zone -> UTC) and `lib/useWorkspaceTime.ts` (`useWorkspaceTime()` -> `{ timezone, ready, format, dayKey, parts, today, yesterday, fileStamp }`, one shared timer refreshes `today` at the zone's midnight and on tab focus; `currentZone()` outside React). `fmtDate` without `tz` uses the zone fed by `useSettings()`/`settingsQuery` (`setWorkspaceZone`), the browser's only before the settings load. `tasks/model.ts` `todayISO` removed. Tasks board and the cron one-time default wait for the zone (`ready`); civil dates (`YYYY-MM-DD`) stay civil (charts take them as strings, `localModels/Usage.tsx` no longer goes through the browser's noon). Team summary presets select by `recv ?? at` (`TeamMessage.recv`), newest summary = max arrival. Guard: `test_web_workspace_time.py` refuses `toLocale*String(`, `toDateString(`, `.getHours(`... and `new Intl.DateTimeFormat(` without `timeZone` outside the two helpers (allowlist `ALLOW`, file: reason).
+- Time policy: `tests/test_workspace_time_policy.py` walks `server/maxxing/**` (AST, import aliases followed) and fails on
+  a naive `datetime.now()` / `datetime.today()` / `date.today()`, `fromtimestamp` without a zone, `date.fromtimestamp`,
+  `astimezone()` without argument, `time.localtime`, `time.mktime`, `time.strftime` without a time tuple, outside
+  `workspace_time.py`. Exceptions: `ALLOWED` keyed `file:function` with a reason (one: `mail/imap.py:_idate`), a stale
+  entry fails too. Behaviour tests: `tests/test_workspace_time.py` (server in UTC, Paris / Kathmandu).
+- `workspace_time.valid_zone(name)`: the one zone check (legacy names mapped, `PSEUDO_ZONES` refused) of
+  `PUT /api/settings`, `maxxing init` (given, detected, or saved before checks: else UTC) and a restored backup;
+  `zone()` and `env()` use it. `crons.apply_timezone()` (align the system zone in `follow`, else `system_clock = keep`,
+  then `sync_crontab()`, never raises) after Settings, `init` (was `sync_crontab()` only) and a restore.
+  `backup._apply` restores `config.json` BEFORE `jobs.json` (the crontab was written for the old zone) and applies a
+  restored zone even without a jobs file. `crons._offset_gaps()` samples every 30 min over 370 days (cached per hour
+  and zone pair; monthly samples saw Athens and Jerusalem as one clock). Doctor: `crontab` compares the managed lines
+  with `managed_lines(jobs)`, `timezone` warns on an unknown zone. `install.sh` `align_tz`: a failed
+  `timedatectl set-timezone` (or a zone that did not take) sets `SYSTEM_CLOCK=keep` for `init`; a cron restart failure
+  is said. `config.PUBLIC_URL_RE` takes ports 1-65535 only; `public_url` "///" is refused (was saved as "").
+  `maxxing status` shows `Time zone` (JSON `timezone`, `workspace_time`). `stats.tokens()` drops a cached payload whose
+  `today` is not today's (midnight, a new zone); a zone change in Settings calls `stats.invalidate()`.
+- Child processes that work for the workspace get `TZ` (`workspace_time.env()`): `crons._job_env` (shell jobs and
+  checks), `claude_code.claude_env`, `helper.launch` (other engines). The server process itself never sets TZ.
+- Mail: `send._take()` returns the day it counted (workspace day, read under the lock) and `_give_back(acc, n, day)`
+  refunds that day only (a failure after midnight no longer takes off the new day's count); `sent_today` uses the
+  workspace day. Quote / forward dates and the prompt's `Date:` (`poll._head`) are in the workspace zone with their
+  offset; the outgoing `Date` header carries the workspace offset (`format_datetime`).
+- Tasks: `api/tasks._num()` reads an ISO date without offset with `workspace_time.to_ts` (the workspace's time, was
+  the server's via `astimezone()`); the read cache key holds the zone (a new zone reads the file again). `_today()`
+  and `summary()` use one zone, UTC when unknown. `taskflow` (waiting, split freshness) follows through `_num`.
+- Days and names in the workspace zone: browser blocked-domain feed dedupe (`browsersite:<day>:<path>|<host>`, day
+  first), webhooks `data_stats` (`day_bounds`: a 25 h day counts its last hour), `claude_costfix` (`store.day_of`;
+  a rebuilt day missing from `days` is added), memory clean title, `importer` (one instant in the plan, `at`: folder
+  `imports/<stamp>`, merged sections, report), `customs.save` (Custom-Id day and `Saved:` from one instant), update
+  stash message, attachments month folders (`service.month_dir`, Team, Telegram, other messengers, voice: one
+  instant for folder and name), infra DB backups (`-YYYYMMDD-HHMM`, `b` suffix in the repeated autumn hour; rotation
+  regex takes both), `backup-restore-<stamp>`, trash ids, damaged copies (feed, devices, team, webpush; `config.json`
+  uses UTC with `Z`), sandbox swept folders, hub logs, `maxxing logs` rows, DKIM selector, zip entry dates of
+  downloads; `api/files` reads a zip's DOS dates in the workspace zone. Session upkeep runs at 04:30 workspace time
+  (real seconds to the next run). Teams package: fixed entry dates. Machine ISO stamps without offset (Claude
+  credentials, health, transcripts, token report, Codex, RDAP) are read as UTC (`to_ts(v, UTC)`).
+- `memory_review`: `_day()` via `workspace_time`, "unknown date" for 0 / milliseconds / out of range; `dated()` only
+  counts a date at the start (`- 2026-11-02: ...`) or the end (`(2026-11-02)`), a deadline inside the text no longer
+  stops the dating. `agent_role._today()` via `workspace_time.day_key()`.
+- `cli.local_time(ts, fmt, default="?")`: None, bool, non-numeric text, NaN / infinity and out of range dates give
+  `default` (never raise; 0 is an instant). `agents role-history` no longer prints 1970 for a missing date.
+- Team `summarize()`: messages ordered and cut by `recv` (this server's clock); "since the last summary" = the newest
+  `summary.upto` (ours: max `recv` covered, a message arriving during the generation goes into the next one) or `recv`
+  of a contact's summary, not the last one by `at`.
+- Skills (cron, setup, doctor, backup, tasks, agents): schedules are in the workspace zone, never converted to the
+  server's clock; `maxxing status` line `Time zone`.
+
+- `agent_role.teach()` dates the rule with `_today()` (`crons.tz()`, workspace zone) instead of `time.strftime` (server's local zone).
+- `memory_review.review()` starts its payload with `TODAY: _day()` and `write_skill()` dates the SKILL.md with `_day()` (workspace zone), no longer `time.strftime` (server's local zone).
+- Sessions runner: one delivery rule for every user message (send, steer, inject, voice, Telegram, agents, crons): with protected work (sub-agents, background tasks, Monitor, workflows, async agent launch not yet confirmed within 15 s) the message waits or is injected when the driver can; settings changes (model, effort, plan, permission mode, env) wait for that work, then restart the process. A steer on a turn with no protected work still ends it (also one landing before the process starts). Steer never escalates to a kill (no 15 s escalation, no SIGTERM fallback in `service.steer`, no kill on closed stdin / missing interrupt command); Codex and OpenCode interrupts are soft. Notes carry `wait: "tasks"|"turn"`, session meta `turn_wait: "tasks"`, steer answer `deferred`; `interrupted` only means a signal was sent. `keep_proc`/`warm_proc` set after a limit retry; early returns keep a handed-over process. Tests: `test_steer_background.py` (kill expectations inverted, scenario tests added).
+- `GET /api/system/health`: new `checks` (per check `status`, `checked_at`, `reason`, `enabled`: disk, memory, cpu, services, engine, telegram, backup, crons, sign-ins), `status`, `engine_id`, `engine_label`; old fields kept. `HealthIndicator`/`mood.ts`: dot always rendered, seen issues still count, stale data (> 150 s or fetch error) grey. `log.ts`: no inferred interruption without proof, Monitor/workflow/kindless tasks shown. Test: `test_health_checks.py`.
+- Perf (audit 2026-12-20, `store.edit()` skips unchanged writes, events read on cached meta in one pool hop, turn index for `trace.turn`, incremental `mx_changes` index, git snapshot lookups per folder and shared in-flight photo, prune via `update-ref --stdin` in batches, memory review streams logs (`normalize.iter_normalized`) and runs one heavy review at a time, `api.stop_task` helper, agents list one approvals pass + `feed.agent_alerts_all` + `feed.open_refs`, crons lock checks on change, `crons.update_jobs`, backup streaming restore and in-place materialize, `deps.load()` cached by stat, CLI lazy command table (`commands.py`, `test_cli_registry.py`), Telegram ordered writer thread, `messaging/shared.py`, `turn_files.py`, devices actions log append + periodic cut, `store.ids_with_prefix`, web: `pages/routeGroups.ts`, `lib/xhrUpload.ts`, i18n groups for Sessions/Files/Settings, shell icons in one chunk, Brotli twins for small files).
+- `AgentsList.tsx`: `useAgentsFold.setAll(projects, folded)` sets the fold of the listed projects only (the others, e.g.
+  out of the focused project, are kept); button `agents-fold-all` (hidden while a filter, a search or `?topic=`
+  narrows the list), texts `agents.side.expandAll` / `collapseAll` in every language (`translated.json` updated with
+  `translate_ui.py --accept`).
+- `engines._plugin_files()` treats an `OSError` while checking or scanning `<workspace>/engines` as no workspace
+  plugins. Before, the exception escaped `registry()` before it registered the shipped engines, leaving an empty
+  registry cached until `reload()` or a restart (no shipped engine, `legacy()` None). Python 3.11 to 3.13 raise there
+  (`Path.is_dir()` on a path under an unreadable folder; 3.14 returns False). Seen during pytest collection as a
+  non-root user on Linux: `mcp_auto` asks for the registry at import, before the autouse fixture replaces the default
+  workspace `/root/maxxing`. Test: `test_engines.py::test_an_engines_folder_that_cannot_be_read_hides_no_shipped_engine`
+  (`is_dir()` failing, and a lazy `glob()` failing while it is read).
+- Dependencies: `npm update` in `web/` (package.json untouched, `overrides` untouched) and `uv lock --upgrade` in `server/`. Majors left: npm `emojibase-data` 18, `mermaid` 13; Python `flatbuffers` 26 (held at 25.12.19 with `uv lock --upgrade-package flatbuffers==25.12.19`). Server tools left at their pins: `scripts/check-tools.sh` failed on Remotion 4.0.550 (`npm ci` of `templates/remotion`: the lock keeps `semver@7.5.3`, out of sync with the `semver@7.5.3 -> 7.8.6` override), so uv 0.14.0, Claude Code 2.1.352 and Remotion 4.0.550 wait for `scripts/bump-pins.sh` to be fixed. No dependency PR or issue was open.
+- Tests: `engine_boundary.json` now counts the `hub claude` sub-command in `cmd_hub.py` and one fewer match in
+  `deps.py` after the installer change. The total stays at 64.
+- `cli.local_time(ts, fmt)`: formats Unix seconds with `crons.tz()` (lazy import). Used by `cmd_feed` (list),
+  `cmd_mail._when`, `cmd_search._day`, `cmd_sessions._trace`, `cmd_backup._when`, `cmd_custom` (pending update),
+  `cmd_community._day` and `agents role-history`, which used `time.localtime` / naive `fromtimestamp` (server clock).
+  `cmd_search._day` also returns "" on `OverflowError` / `OSError`.
+- Harness Link for Mac (link 0.4.0, `link/VERSION` and the Android `versionName` / `versionCode` raised together, `link.json` left to the release): see `link/PROTOCOL.md` and `link/modules/README.md`. Link: macOS accessibility tree (`tree`, `tap_node`, `set_text`, optional `app` = background target), `settle` request, private mode (`private.json`, code `private`, `privateGate`), batched `act` is a server tool over these, menu bar app (`menubar*.go`, LaunchAgent, activity icon, keeps the Mac awake: `busy`), banner file mirrored from `state`, modules (`modules.go`, `modreq.go`: `module_install` / `module_remove` / `module_list`, hello `modules`). Caps: `tree` (macOS too), `settle`, `modules`, `banner`.
+- Devices server: `GET /api/devices/download/mac-app` (`dist.mac_app_zip_cached`: the macOS app bundle + the pairing code, signed with rcodesign, one build at a time), `GET /api/devices/modules` and `GET /api/devices/modules/{mid}/files/{name}` (`devices/modules.py`: cards `<code>/link/modules/` then `<workspace>/link-modules/`, files by https `url` downloaded once into `<state>/devices/modules/<id>/<version>/`, size cap 2 GiB, SHA-256, atomic, one download at a time per file; device token of an accepted device). `maxxing devices modules list|add`. Tools: `module` (list / install / remove, ask first), `ui_tree` / `tap_element` / `set_text` on macOS, `act`, `wait_change` (step of `act`), `app` on `ui_tree`, `key`, `type`, `set_text`; a module's `skills` are shown as a suggestion. `hub.py` sends `state.accent` and `state.done` (end of the turn: `tools._turn_end`) only to a Link with `banner`.
+- `GET /api/devices` adds `mac_app` (`dist.mac_app_offered()`: `latest_version()` >= `dist.MIN_LINK`, compared as numbers, and `darwin-arm64` in `available()`); the UI shows the Mac app button only then (a 0.3.0 build cannot print `mac-info-plist`; its 502 now says the Mac app needs Harness Link 0.4.0). `MIN_LINK` moved from `tools.py` to `dist.py`.
+- `module` tool, `list`: also the cards of this server made for the device's `<os>/<arch>` (hello's, else the saved one; a card without `platforms` everywhere), `tools._offered`. `app` on `type` / `key` / `ui_tree` / `wait_change` is refused unless the device is `darwin` and announces `settle` (`tools._need_background`): another system or a 0.3.0 Link ignored it and the keys went to the app in front. Voice Live mode actions call `hub.claude_acted(pilot=False)`: no banner pilot (no turn end follows them), the 15 s `CLAUDE_BUSY_S` tail only.
+- Tests: `test_device_modules.py`, `test_device_modules_security.py`, `test_device_mac_app.py`, `test_device_old_link.py`, `test_devices_pilot.py`, `link/modules_test.go`, `apptarget_test.go`, `menubar*_test.go`, `menustate_test.go`. UI: `DevicesSettings.tsx` Mac download button (error `sign_tool_missing`), 7 i18n keys.
+- Devices, older Harness Link: Link 0.4.0 announces the caps `settle` (`act`), `modules` (`module`) and `banner` (the `done` / `accent` fields of `state`), and `tree` on macOS. `devices/tools.py` refuses `act` and `module` on a computer whose hello lacks them (`link_lacks`, message names `MIN_LINK`), `ui_tree` / `tap_element` / `set_text` without `tree`; `hub.py` sends `done` / `accent` only with `banner`. Android is judged by its own caps. Detection is by caps, never by version string.
+- `rcodesign` 0.29.0 (apple-platform-rs `apple-codesign/<version>`, linux musl x86_64/aarch64, MPL-2.0) is a deps.toml component (`archive`, `/usr/local/bin/rcodesign`, `update = "auto"`, `deps._up_rcodesign`, `wanted` on Linux only). install.sh: `install_rcodesign` (non-fatal) runs in the uv step (`install_toolchain`). `devices/dist._rcodesign()` looks in `MAXXING_RCODESIGN`, then deps' bin folder, then the PATH; none: 503 code `sign_tool_missing` with the install command. The web button fetches the zip and shows that message.
+- `sessions/runner.py`: `Runner._clock(ts)` formats the account switch notes (`_switched_note`, every account limited
+  in `_limit_hit`) with `crons.tz()` (lazy import); they used `time.localtime`, the runner unit's server clock.
+- `memory_review._day(at)`: `dated()` and the `=== SESSION n (day) ===` headers of `learn()` use `crons.tz()` instead of
+  `time.localtime` (the server's clock). Tests compare with the UTC day (the test workspace zone).
+
+- Live mode (voice call + device): `devices/live.py` (`look`, `act` command lines, `do_instant`, `devices_for`) and
+  `devices/instant.py` (English + French phrases -> device tool calls, no model; "again" per (device, session) within
+  `REPEAT_S`). Routes `GET /api/devices/live/{sid}`, `POST .../look|act|instant` (API.md "Live mode"). Actions run
+  through `tools.call` with the context var `tools._live`: no picture after an action (`_after`), no blind refusal;
+  `look` is not a Claude request (`hub.request` without `claude=True`, so the live view keeps going) but sets
+  `hub.shots[(device, session)]`. `open_app` matches names without case nor accents (`tools._fold`).
+  `POST /api/voice/call/start` takes `device`; `voicecall.cloud_token(resume, device)` adds `ACT_TOOL` and
+  `PROMPT_DEVICE` (OpenAI pixels, Gemini 0-1000 grid: `grid` in the response, scaled by `live.act(..., grid)`);
+  `local_turn(..., instant=)` tries the sentence on the call's device first (`api/voice._instant`, through
+  `anyio.from_thread.run`). Web: `features/voice/call/screen.ts` (`useLiveDevices`, `feedScreen` ~1 picture/s, `liveAct`),
+  `Voice.screen()` (Gemini `realtimeInput.video`; OpenAI an `input_image` item every 2 s at most, the last 2 kept),
+  `Brain.act`, the screen menu of the call (`VoiceCall.tsx`). No protocol change in Harness Link.
+
+- `GET /api/usage` accepts an engine and model for the focused session. Resolve the provider before showing
+  Claude or Codex plan windows or OpenRouter credit. Cache the readings separately for each selection.
+
+- `cmd_engines._accounts`: the "back at HH:MM" of a limited account goes through `_clock()` =
+  `datetime.fromtimestamp(ts, crons.tz())` (was `time.localtime`, the server clock), as `sessions/limitretry.py`.
+  Test `test_the_cli_tells_when_a_limit_ends_in_the_workspace_time_zone`.
+- `backup._record`, `backup.history` and `health.last_backup` split `history.jsonl` on `"\n"` only, not
+  `splitlines()`: entries are written with `ensure_ascii=False`, so U+2028 / U+2029 / U+0085 stay raw inside a
+  record (same fix as 9a137ecf5 for webhooks, agents and crons). Tests
+  `test_a_history_entry_holding_a_line_separator_survives_the_next_backup`,
+  `test_the_last_backup_of_the_health_check_holds_a_line_separator`.
+- `agent_rooms._swap_messages` (authors follow a renamed topic / project) splits the room JSONL on `"\n"` only, not
+  `splitlines()`: `post()` writes with `ensure_ascii=False`, so a U+2028 inside a message cut it in two lines that
+  `_rewrite` then saved as two broken records. Test `test_rename_keeps_a_message_holding_a_line_separator`.
+- `cmd_video._node()` (used by `maxxing pdf` and the video status) searches `<state>/tools/nodejs/current/bin`
+  first, then `base_env()["PATH"]`: `print_pdf.mjs` needs the global `WebSocket` of Node.js 22 and `base_env()`
+  only adds the managed Node.js when the server has none. Sessions and `render_cmd` (npx) are unchanged. Tests
+  `test_pdf_node_prefers_the_managed_node_over_an_older_system_one`, `test_pdf_node_falls_back_to_the_system_node`.
+- **Journal and meta integrity** (`sessions/`, #309):
+  - `runner._write_line` now goes through a new `store.append_log_line` - the same flock, inode re-check
+    and 0600 opener as `append_log` (`append_log` calls it with the serialized line). The runner used a
+    plain `open(path, "a")`: a line over 8 KB is several `write()` calls, and a server append (`mx_note`,
+    `mx_hide`, `limitretry._note`) landing between two of them tore it - the reader skipped the corrupted
+    line (`json.loads` fails -> `continue`) and an event of the turn was lost with no error anywhere.
+  - `store._write` flushes and `fsync`s before `os.replace`, the rule `config._atomic_write` states ("a
+    power cut never leaves it empty"). Without it a cut could leave the meta empty: `read()` returns
+    `None`, the session vanishes from the list, nothing repairs it.
+  - `journal.events`: `e["type"]` after `legacy.translate` is read with `e.get` + `isinstance` (it was
+    outside the `try`): a dict without a `type` raised `KeyError` inside the generator and
+    `list_sessions`' `except Exception` dropped the session from the list. The `isinstance(t, str)` added
+    on `t in want` is defence in depth only - checked while writing the issue: the line pre-filter skips a
+    line whose text lacks the marker, which a JSON line with a non-text `type` can never contain, and
+    `want is None` short-circuits the membership (no repro without the fix).
+  - Tests (`test_session_logs.py`): `test_a_line_translate_gives_back_without_a_type_is_skipped`,
+    `test_the_runner_appends_through_the_logs_lock`, `test_the_meta_reaches_the_disk_before_the_rename` -
+    failing without the fixes.
+  - Not fixed here: `mx_user` is written after `_take` popped the item (a few ms window: a `kill -9` there
+    leaves the message neither queued nor logged). Closing it means writing it inside `_take`'s edit, which
+    the in-memory `_take` test (`test_inject.py`) would have to learn about - a separate change.
+- **Three races around a session** (`sessions/`, found in an audit of the turn cycle):
+  - `service.trash_sessions` moved a deleted topic's sessions without the meta lock: an edit under way
+    (an end of turn, a rename) wrote its meta back after the move - the session resurrected in the list
+    next to its trashed copy, and the trash then refused to restore it (`trash.py` checks the folder).
+    The move now runs under `store._flock(sid)`, the rule `trash.trash_session` follows.
+  - `_effective` called `spawn.unit_end_reason` (a `journalctl` subprocess, up to 5 s) **inside**
+    `store.edit`: every write of that session - its end, an appended note, a Stop - waited behind it.
+    The check now runs before the lock is taken (the unit comes from the same meta).
+  - `store.record_windows` read and rewrote the shared `context_windows.json` with no lock: two turns
+    ending at once on two models lost one of the two windows. The whole read-modify-write now runs under
+    a lock of its own (`context_windows.lock`).
+  - Tests: `test_trashing_sessions_holds_the_meta_lock` (`test_trash.py`),
+    `test_the_oom_check_does_not_hold_the_meta_lock` (`test_sessions.py`, a concurrent write must pass
+    while journalctl runs), `test_context_windows_are_recorded_under_a_lock` (`test_session_logs.py`) -
+    failing without the fixes.
+- **Memory and skills guards** (found in an audit of the turn cycle):
+  - `remote_run.context` read the topic's `CLAUDE.md`/`memory.md` with a bare `Path.read_text`: a FIFO
+    named `memory.md` blocked the turn for ever (the case `spawn._head` exists for: "a FIFO would block
+    the turn forever"), and a link put any file of the server into the prompt sent to the other server.
+    It now reads through `spawn._read_head` (non-blocking, regular files only, never outside the
+    workspace) - the rule every other prompt file follows.
+  - `engines.skills.folders` walked the workspace down to `cwd`: outside it (a worktree in the state
+    folder) the chain was empty and none of the folder's own `.claude/skills` was offered - Claude Code
+    reads them. The folder itself is the chain now when the workspace is not above it.
+  - `engines.skills._head` opened a `SKILL.md` without `O_NOFOLLOW`, while `maxxing.skills._read`
+    refuses links for the reason it states ("a link could read any file of the server"): the two readers
+    of one file disagreed, and the engine's catalogue could carry any file of the server as a
+    description.
+  - `engines.helper.imported_files`: an import that no longer exists (memory renamed or archived) was
+    dropped with no message, while its docstring promises the others are "left out and named on stderr".
+    It writes `harness: import not found: <rel>` now.
+  - Tests: `test_context_of_a_topic_never_reads_a_link_or_a_fifo` (`test_remote_run.py`, the FIFO runs in
+    a thread with a join - a block fails it),
+    `test_skills_of_a_folder_outside_the_workspace_are_kept` and
+    `test_the_engine_never_reads_a_skill_that_is_a_link` (`test_skills.py`),
+    `test_a_missing_import_is_named_on_stderr` (`test_spawn_upper_memory.py`) - failing without the fixes.
+- **`tool_use` inputs are clipped for every driver** (`engines/contract.py`, `sessions/clip.py`, found in
+  an audit of the turn cycle): `contract.tool_use` - the path every driver builds its tool calls through -
+  put `input` in the journal as it arrived. Only `claude_code` clipped its inputs (`clip.clipped_input`),
+  so an OpenCode / acp / codex session writing a big file kept the whole file **per call** in `<sid>.log`,
+  served it whole to the browser (`/events` did not touch `input` either) and the nightly compaction said
+  `unchanged`: `clip.clip_event` only understood Claude's raw shape (`message.content` blocks), never
+  `{"v": 2, "type": "tool_use", ...}`. `tool_use` now runs `clip.clipped_input` (merging its line counts
+  into `input_lines`), and `clip_event` clips the contract's shape too - older journals are caught by the
+  compaction. Tests: `test_a_tool_use_of_any_driver_is_clipped_in_the_journal` (`test_engine_contract.py`),
+  `test_a_contract_tool_use_is_clipped_by_the_compaction` (`test_session_logs.py`) - failing without the
+  fixes (the raw input, 100 000 characters, came through unchanged).
+- `claude_auth.ending()` and the "verified" time of `claude_doctor.check_auth()` format with
+  `datetime.fromtimestamp(ts, crons.tz())` instead of `time.localtime`: the server clock is not the workspace zone.
+  Tests `test_sign_in_end_is_told_in_the_workspace_time_zone`, `test_doctor_tells_the_last_check_in_the_workspace_time_zone`
+  (server clock forced to UTC, workspace in Asia/Tokyo).
+- **A queue left by a dead turn runs again** (`sessions/service.py`, #305): `_effective` - the repair of a
+  session whose runner died - now starts a runner for the queue it left behind instead of waiting for a new
+  message (`_queue_respawn`, at most `RESPAWN_MAX = 3` tries; the count is dropped by `runner._take` when a
+  turn really starts, so a session that recovers recovers again - and a spawn that keeps failing leaves the
+  error state standing, no spawn storm). The same repair drops `held` from those messages: the summary that
+  held them died with it, and a held message was invisible - not counted in `queue`, not in `sent_items` -
+  while the thread showed it as sent and nothing would ever run it. `stop()` does the same for the `held` it
+  keeps when no runner is left to take it back. Three tests in `test_sessions.py`, failing without the fix.
+- **Three windows in a turn** (`sessions/`, #307):
+  - `service.compact_log` touches the `.compacting` marker as soon as it takes the run lock - in `dry_run`
+    too (it used to appear only after the whole log was read, and never in dry_run). A runner arriving in
+    that window failed `hold_run_lock(20s)`, found no marker and gave up in silence (`runner.run` returns 0):
+    the session stayed `running` with no runner and the message was never taken.
+  - `runner._take` clears `steer_pending` with the other flags of the previous turn. A steer arriving while
+    the runner hands its process over (`keep_proc`) survived into the next turn and ran `_steer_step` on its
+    first line: interrupted at once, truncated answer, a note for a message that never came.
+  - `runner.turn` records the end of a voice turn that fails or is stopped (`_record`, like the five other
+    error paths): state `error` used to keep the previous turn's `error`, `last_turn` and `finished_at`, so
+    the watcher reported a **died** end for that previous turn - its notifications fired again and
+    `limitretry.plan` re-evaluated a turn the user had just cancelled.
+  - Tests: `test_the_compaction_marker_exists_while_the_lock_is_held` and
+    `test_a_failed_voice_turn_records_its_own_end` (`test_sessions.py`),
+    `test_a_steer_from_a_handover_never_cuts_the_next_turn` (`test_inject.py`) - failing without the fixes.
+- `backup.LEAKS` "password": the value (8+ characters, one digit, one letter) is now printable ASCII only
+  (`[!#-&*-;=?-_a-~]`, the old class minus non-ASCII bytes), so compressed PNG data (`pW:\x82\xc14…`) no longer
+  matches; test `test_scanner_ignores_compressed_bytes_after_a_label`. A non-ASCII password next to a label is no
+  longer caught (the format rules are unchanged).
+
 ## 2.3.0 - 2026-12-18
 
 - Browser stop: `unit.stop(slug, proc, run)` first asks Chromium to quit (`unit.close`: DevTools `Browser.close` sent

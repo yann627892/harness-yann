@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../api'
-import type { ChatModels, EngineAccounts, EngineLogin, EngineCatalog, EngineImpact, EnginesState, ProvidersState } from '../types'
+import type { ChatModels, EngineAccounts, EngineLogin, EngineCatalog, EnginesState, ProvidersState } from '../types'
 import { useMut } from './util'
 
 // Engines (api/engines.py): ONE active engine for the whole of Harness; a session may run on another one it chose
@@ -11,7 +11,6 @@ const engineKeys = {
   state: ['engines', 'state'] as const,
   models: (id: string) => ['engines', 'models', id] as const,
   catalog: (id: string) => ['engines', 'catalog', id] as const,
-  impact: (id: string) => ['engines', 'impact', id] as const,
   providers: ['engines', 'providers'] as const,
 }
 
@@ -69,12 +68,8 @@ export function useEngineCatalog(engine: string, enabled: boolean) {
   })
 }
 
-export function useEngineImpact(engine: string, enabled: boolean) {
-  return useQuery({ queryKey: engineKeys.impact(engine), queryFn: () => api.get<EngineImpact>(`/api/engines/${encodeURIComponent(engine)}/impact`), enabled })
-}
-
 export function useProviders(usage = false) {
-  return useQuery({ queryKey: [...engineKeys.providers, usage], queryFn: () => api.get<ProvidersState>(`/api/providers${usage ? '?usage=1' : ''}`), staleTime: 30_000 })
+  return useQuery({ queryKey: [...engineKeys.providers, usage], queryFn: () => api.get<ProvidersState>(`/api/providers${usage ? '?usage=1' : ''}`), refetchInterval: usage ? 120_000 : false, staleTime: 30_000 })
 }
 
 export function useSaveProvider() {
@@ -102,7 +97,7 @@ export function useEngineAccounts(id: string, enabled = true) {
 }
 
 export function useAccountAction(id: string) {
-  const opts = { invalidate: [engineKeys.all] }
+  const opts = { invalidate: [engineKeys.all, ['stats', 'plans']] }   // the plan card shows the active account's
   return {
     begin: useMut((label: string) => api.post<EngineAccounts>(`/api/engines/${id}/accounts`, { label }), opts),
     use: useMut((aid: string) => api.post<EngineAccounts>(`/api/engines/${id}/accounts/${aid}/use`, {}), opts),

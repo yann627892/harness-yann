@@ -1006,14 +1006,20 @@ def test_the_branch_name_preview_is_the_name_the_server_gives(tmp_path):
 def test_a_grouped_alert_repeated_today_is_shown_under_today(tmp_path):
     src = (WEB / "pages" / "feed" / "index.tsx").read_text(encoding="utf-8")
     a = src.index("function byDay(")
-    (tmp_path / "days.ts").write_text("type FeedEvent = { id: number; at: number }\nexport "
+    # the days are those of the workspace zone (lib/workspaceTime.ts dayKey), inlined with byDay
+    (tmp_path / "days.ts").write_text((WEB / "lib" / "workspaceTime.ts").read_text(encoding="utf-8")
+                                      + "\ntype FeedEvent = { id: number; at: number }\nexport "
                                       + src[a:src.index("\n}\n", a) + 3], encoding="utf-8")
     day = 86400
     # ids newest first, as the server sends them: id 1 is an alert of yesterday repeated now (its date moved)
     events = [{"id": 3, "at": 10 * day + 100}, {"id": 2, "at": 9 * day + 100}, {"id": 1, "at": 10 * day + 200}]
     out = _run_ts(tmp_path, tmp_path / "days.ts",
-                  f"return m.byDay({json.dumps(events)}).map((d) => d.events.map((e) => e.id))")
-    assert out == [[1, 3], [2]]
+                  f"return ['UTC', 'Europe/Paris'].map((z) => m.byDay({json.dumps(events)}, z).map((d) => d.events.map((e) => e.id)))")
+    assert out == [[[1, 3], [2]], [[1, 3], [2]]]
+    late = [{"id": 2, "at": 10 * day - 1800}, {"id": 1, "at": 10 * day - 5400}]       # 23:30 and 22:30 UTC
+    out = _run_ts(tmp_path, tmp_path / "days.ts",
+                  f"return ['UTC', 'Europe/Paris'].map((z) => m.byDay({json.dumps(late)}, z).map((d) => d.events.map((e) => e.id)))")
+    assert out == [[[2, 1]], [[2], [1]]]
 
 
 def test_an_agent_menu_item_held_down_never_reaches_the_long_press_of_the_card():
@@ -2068,6 +2074,15 @@ def test_the_terminal_shortcut_of_the_small_session_menu_is_hidden_on_touch_scre
     assert "pointer-coarse:hidden" in line
 
 
+def test_archive_and_delete_of_the_small_session_menu_are_tall_enough_for_a_finger():
+    # Tablet (820x600, touch): the popover's Archive and Delete were 22 px tall, too small for a finger.
+    src = (WEB / "pages" / "sessions" / "SessionOptions.tsx").read_text(encoding="utf-8")
+    for action in ("onArchive", "onDelete"):
+        m = re.search(r'<button type="button" onClick=\{run\(' + action + r'\)\} className="([^"]*)"', src)
+        assert m, action
+        assert "pointer-coarse:min-h-10" in m.group(1).split(), action
+
+
 WAKE = WEB / "features" / "voice" / "call" / "wake.ts"
 
 
@@ -2452,3 +2467,148 @@ return { offline: await run({ status: 0 }, 3), signedOut: await run({ status: 40
     assert out["offline"] == {"prepared": 3, "waits": [2000, 4000, 8000], "phase": "failed"}
     # signed out: the sign-in page takes over, no new try
     assert out["signedOut"] == {"prepared": 1, "waits": [], "phase": "failed"}
+
+
+def test_a_whole_agent_or_group_thread_is_captured_without_waiting_for_a_status(tmp_path):
+    out = _run_ts(tmp_path, WEB / "components/shell/threadHistory.ts", """
+      const run = async (attrs, earlier = 0) => {
+        let t = 0, frames = 0
+        const btn = { disabled: false, click() { earlier-- } }
+        const el = { querySelector: () => (earlier > 0 ? btn : null), getAttribute: (k) => attrs[k] ?? null }
+        const whole = await m.loadWholeThread(el, async () => { t += 16; frames++ }, () => t)
+        return [whole, frames]
+      }
+      return [await run({}), await run({}, 2), await run({ 'data-status': 'ready' }, 1),
+              await run({ 'data-status': 'loading' }), await run({ 'data-status': 'error' })]""")
+    assert out[:3] == [[True, 3], [True, 5], [True, 4]]  # agent / group threads have no data-status
+    assert out[3] == [False, 7500]                        # a session history still loading after 2 minutes
+    assert out[4] == [False, 0]
+
+
+def test_the_last_shift_click_wins_while_the_selection_texts_load(tmp_path):
+    out = _run_ts_stubbed(tmp_path, WEB / "pages/sessions/selection.ts", """
+      const tree = { querySelectorAll: () => ['a', 'b', 'c', 'd', 'e'].map((r) => ({ dataset: { sessionRow: r } })) }
+      const row = { closest: () => tree }
+      const S = m.useSessionSelection
+      m.setAnchor('a')
+      const p1 = m.pickRange('b', row), p2 = m.pickRange('e', row)   // two clicks before the texts are loaded
+      globalThis.release(); await Promise.all([p1, p2])
+      const range = S.getState().ids
+      const p3 = m.pickAll(['x']), p4 = m.pickAll(['y'])
+      globalThis.release(); await Promise.all([p3, p4])
+      return [range, S.getState().ids]""",
+                          prelude="let gate\nglobalThis.loaded = new Promise((r) => (gate = r))\n"
+                                  "globalThis.release = () => gate()\n",
+                          swap={"import { create } from 'zustand'\n": """const create = (init: any) => {
+  let state = init(); const store: any = () => state
+  store.getState = () => state
+  store.setState = (p: any) => { state = { ...state, ...p } }
+  return store
+}
+""", "import { loadGroups } from '@/i18n'\n": "const loadGroups = (_: string[]) => (globalThis as any).loaded.then(() => undefined)\n"})
+    assert out == [["a", "b", "c", "d", "e"], ["a", "b", "c", "d", "e", "y"]]
+
+
+def test_a_plain_click_on_the_starting_row_while_the_texts_load_drops_the_range(tmp_path):
+    out = _run_ts_stubbed(tmp_path, WEB / "pages/sessions/selection.ts", """
+      const tree = { querySelectorAll: () => ['a', 'b', 'c'].map((r) => ({ dataset: { sessionRow: r } })) }
+      const row = { closest: () => tree }
+      const S = m.useSessionSelection
+      m.setAnchor('a')
+      const p1 = m.pickRange('c', row)
+      m.setAnchor('a')                                   // a plain click on the starting row before the texts are loaded
+      globalThis.release(); await p1
+      return [S.getState().ids, S.getState().anchor]""",
+                          prelude="let gate\nglobalThis.loaded = new Promise((r) => (gate = r))\n"
+                                  "globalThis.release = () => gate()\n",
+                          swap={"import { create } from 'zustand'\n": """const create = (init: any) => {
+  let state = init(); const store: any = () => state
+  store.getState = () => state
+  store.setState = (p: any) => { state = { ...state, ...p } }
+  return store
+}
+""", "import { loadGroups } from '@/i18n'\n": "const loadGroups = (_: string[]) => (globalThis as any).loaded.then(() => undefined)\n"})
+    assert out == [[], "a"]
+
+
+def test_a_topic_server_hides_the_project_one_of_the_same_name_as_claude_code_does(tmp_path):
+    out = _run_ts(tmp_path, WEB / "features/mcp/visible.ts", """
+      const srv = (name, scope, rel, state) => ({ name, scope, state, type: 'http', where: { rel } })
+      const all = [srv('notion', 'project', 'projects/acme', 'needs_auth'), srv('notion', 'local', 'projects/acme/topics/blog', 'connected'),
+                   srv('notion', 'user', null, 'needs_auth'), srv('docs', 'project', '.', 'connected'),
+                   srv('docs', 'project', 'projects/acme/', 'needs_auth'), srv('mail', 'user', null, 'connected')]
+      const pick = (f) => m.serversFor(all, f).map((s) => `${s.name}:${s.scope}:${s.where.rel}`)
+      return [pick('projects/acme/topics/blog'), pick('projects/acme/topics/other'), pick('projects/zen')]""")
+    assert out == [["notion:local:projects/acme/topics/blog", "docs:project:projects/acme/", "mail:user:null"],
+                   ["notion:project:projects/acme", "docs:project:projects/acme/", "mail:user:null"],
+                   ["notion:user:null", "docs:project:.", "mail:user:null"]]
+
+
+def test_an_unapproved_project_server_hides_nothing_as_claude_code_does(tmp_path):
+    out = _run_ts(tmp_path, WEB / "features/mcp/visible.ts", """
+      const all = [{ name: 'notion', scope: 'user', state: 'needs_auth', type: 'http', where: { rel: null } },
+                   { name: 'notion', scope: 'project', state: 'needs_auth', type: 'http', where: { rel: 'projects/acme' },
+                     approved: false }]
+      return m.serversFor(all, 'projects/acme/topics/blog').map((s) => `${s.name}:${s.scope}`)""")
+    assert out == ["notion:user"]
+
+
+PRELOAD_COPY = WEB / "features" / "files" / "preloadCopy.ts"
+
+
+def test_a_video_replaced_at_the_same_path_gets_its_own_lighter_copy(tmp_path):
+    # MediaPlayer keeps its instance (key={path}) when the file changes; the light copy follows mtime+size
+    src = PRELOAD_COPY.read_text(encoding="utf-8")
+    for imp, shim in [("import * as React from 'react'", "const React = (globalThis as any).R"),
+                      ("import { useQueryClient } from '@tanstack/react-query'",
+                       "const useQueryClient = () => ({ setQueryData() {} })"),
+                      ("import { api } from '@/lib/api'", "const api = (globalThis as any).API"),
+                      ("import { videoInfoKey, type VideoInfo } from './videoQuality'",
+                       "type VideoInfo = any\nconst videoInfoKey = (p: string, v: unknown) => [p, v]")]:
+        assert imp in src
+        src = src.replace(imp, shim)
+    (tmp_path / "hook.ts").write_text(src, encoding="utf-8")
+    out = _run_main(tmp_path, """
+let refs = [], effects = [], ri = 0, ei = 0
+globalThis.R = {
+  useRef: (v) => (refs[ri] ??= { current: v }, refs[ri++]),
+  useEffect: (fn, deps) => {
+    const e = effects[ei] ?? (effects[ei] = {}); ei++
+    if (e.deps && deps.every((d, i) => Object.is(d, e.deps[i]))) return
+    e.cleanup?.(); e.deps = deps; e.cleanup = fn() || undefined
+  },
+}
+const timers = []
+globalThis.setTimeout = (f) => (timers.push(f), timers.length)
+globalThis.clearTimeout = (id) => { timers[id - 1] = null }
+const flush = () => timers.splice(0).forEach((f) => f && f())
+const posts = []
+globalThis.API = { post: (u, b) => (posts.push(b), new Promise(() => {})) }
+const { usePreloadCopy } = await import('./hook.ts')
+const render = (...a) => { ri = 0; ei = 0; usePreloadCopy(...a) }
+const info = () => ({ auto: 480, qualities: [{ q: 480, state: 'none' }] })
+render('/v.mp4', info(), true, 100); flush()
+render('/v.mp4', info(), true, 100); flush()
+render('/v.mp4', info(), true, 200); flush()
+const out = posts.length
+""")
+    assert out == 2
+
+
+MEDIA_MEMORY = WEB / "features" / "files" / "mediaMemory.ts"
+
+
+def test_a_stored_position_dated_in_the_future_does_not_win_over_a_new_one(tmp_path):
+    src = MEDIA_MEMORY.read_text(encoding="utf-8")
+    imp = "import { store } from '@/lib/utils'"
+    assert imp in src
+    (tmp_path / "mod.ts").write_text(src.replace(imp, "const store = (globalThis as any).S"), encoding="utf-8")
+    out = _run_main(tmp_path, """
+const ls = new Map([['mx-media-pos', JSON.stringify({ 'v|': { t: 40, at: 9e15 } })]])
+globalThis.S = { get: (k) => ls.get(k) ?? null, set: (k, v) => ls.set(k, v), remove: (k) => ls.delete(k) }
+const m = await import('./mod.ts')
+m.setMediaPos('v|', 80)
+await new Promise((r) => setTimeout(r, 1100))
+const out = [m.resumePos('v|', 100), JSON.parse(ls.get('mx-media-pos'))['v|'].t]
+""")
+    assert out == [80, 80]

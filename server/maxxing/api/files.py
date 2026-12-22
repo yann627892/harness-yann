@@ -22,6 +22,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import datetime
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -75,10 +76,10 @@ def _inside(p: Path, root: Path) -> bool:
     return p == root or root in p.parents
 
 
-def resolve(path: str | None, *, follow: bool = True, new: bool = False) -> Path:
+def resolve(path: str | None, *, follow: bool = True, new: bool = False, root: Path | None = None) -> Path:
     """Absolute path inside files_root. follow=False keeps a final symlink itself (for mutations); new=True: the
-    last part is a name to create, taken as typed."""
-    root = _root()
+    last part is a name to create, taken as typed. `root`: _root() when the caller already resolved it."""
+    root = root or _root()
     raw = Path(path) if path else root
     if not raw.is_absolute():
         raise _err(400, "bad_path", "Paths must be absolute")
@@ -107,15 +108,42 @@ def confined(path: str, within: list[str]) -> Path:
     """resolve(path), and with `within` (folders of the files root, e.g. an agent's own: what its answers may show)
     the real path must also be inside the real path of one of them (a link that leads out is refused) and the path
     as written may hold no `.` / `..` part. No `within`: resolve() alone."""
-    p = resolve(path)
-    if not within:
-        return p
-    if any(part in (".", "..") for part in path.split("/")):
-        raise _err(403, "forbidden", "Outside the allowed folders")
-    for w in within[:20]:
-        if _inside(p, resolve(w)):
+    return _Confine(within).check(path)
+
+
+class _Confine:
+    """confined() for many paths of one request: the files root and each `within` folder are resolved once (the
+    first time one is needed), every path is still resolved and checked on its own."""
+
+    def __init__(self, within: list[str]) -> None:
+        self.within = within[:20] if within else []
+        self.root: Path | None = None
+        self.allowed: dict[int, Path | HTTPException] = {}
+
+    def _allowed(self, i: int) -> Path:
+        got = self.allowed.get(i)
+        if got is None:
+            try:
+                got = resolve(self.within[i], root=self.root)
+            except HTTPException as e:
+                got = e
+            self.allowed[i] = got
+        if isinstance(got, HTTPException):
+            raise got
+        return got
+
+    def check(self, path: str) -> Path:
+        if self.root is None:
+            self.root = _root()
+        p = resolve(path, root=self.root)
+        if not self.within:
             return p
-    raise _err(403, "forbidden", "Outside the allowed folders")
+        if any(part in (".", "..") for part in path.split("/")):
+            raise _err(403, "forbidden", "Outside the allowed folders")
+        for i in range(len(self.within)):
+            if _inside(p, self._allowed(i)):
+                return p
+        raise _err(403, "forbidden", "Outside the allowed folders")
 
 
 def _unshow(raw: Path) -> Path:
@@ -171,7 +199,8 @@ def _scan_entry(d: os.DirEntry) -> dict | None:
             "mime": "inode/directory" if is_dir else (mimetypes.guess_type(d.name)[0] or "application/octet-stream")}
 
 
-def _list(p: Path) -> dict:
+def _list(p: Path, scanned: Callable[[], None] | None = None) -> dict:
+    """`scanned`: called as soon as the folder has been read, before the sort (a shared listing stops being shared)."""
     if not p.is_dir():
         raise _err(404, "not_found", "Not a folder")
     try:
@@ -179,6 +208,8 @@ def _list(p: Path) -> dict:
             entries = [e for e in (_scan_entry(d) for d in it) if e]
     except PermissionError:
         raise _err(403, "forbidden", "Permission denied") from None
+    if scanned:
+        scanned()
     entries.sort(key=lambda e: (e["type"] != "dir", e["name"].lower()))
     root = _root()
     return {"path": _shown(str(p)), "parent": _shown(str(p.parent)) if p != root else None, "root": str(root),
@@ -196,9 +227,57 @@ def _shared(root: Path) -> str | None:
         return None
 
 
+# Listings in flight: str(folder) -> (folder's (dev, inode, mtime_ns) when it started, its JSON body, set once the
+# folder has been read). A request for the same folder while one is still reading it waits for that one instead of
+# reading it again - only when the folder has not changed since it started (a file added, removed or renamed in it
+# changes its mtime). Once the folder has been read (sort and encoding left), a new request reads it again: a file
+# rewritten in place leaves the folder's mtime as it was, and that request must see its new size. A file rewritten
+# while the folder is being read can still show its earlier size to a request that joined meanwhile, as to the first
+# one. The entry goes away when the listing ends.
+_listings: dict[str, tuple[tuple, asyncio.Future, threading.Event]] = {}
+
+
+LIST_RACY_S = 1.0             # a folder changed this recently is never shared: a change in the same clock tick
+                              # would leave its mtime as it was
+
+
+def _folder_ident(p: Path) -> tuple | None:
+    """What a shared listing of `p` is valid for; None: not shared (missing, or changed less than LIST_RACY_S ago)."""
+    try:
+        st = os.stat(p)
+    except (OSError, ValueError):
+        return None
+    if time.time() - st.st_mtime <= LIST_RACY_S:
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns
+
+
+def _list_body(p: Path, scanned: Callable[[], None] | None = None) -> bytes:
+    return JSONResponse(_list(p, scanned)).body         # encoded once for every request sharing it
+
+
 @router.get("/list")
 async def list_dir(path: str = ""):
-    return JSONResponse(await _t(_list, resolve(path or None)))   # plain JSON: skips jsonable_encoder
+    p = resolve(path or None)
+    key, loop = str(p), asyncio.get_running_loop()
+    ident = await _t(_folder_ident, p)
+    hit = _listings.get(key)
+    if ident is None or hit is None or hit[0] != ident or hit[2].is_set() or hit[1].get_loop() is not loop:
+        read = threading.Event()
+        fut = asyncio.ensure_future(_t(_list_body, p, read.set))
+        if ident is not None:
+            _listings[key] = (ident, fut, read)
+
+            def done(f: asyncio.Future) -> None:
+                if (cur := _listings.get(key)) is not None and cur[1] is f:
+                    del _listings[key]
+                if not f.cancelled():
+                    f.exception()                 # retrieved: no "never retrieved" warning when every waiter left
+            fut.add_done_callback(done)
+    else:
+        fut = hit[1]
+    body = await asyncio.shield(fut)              # a client leaving never cancels the others' listing
+    return Response(body, media_type="application/json")   # plain JSON: skips jsonable_encoder
 
 
 def _read(p: Path) -> dict:
@@ -377,16 +456,14 @@ PREVIEW_ORIGINAL_EXT = {".gif", ".svg"}   # animated / vector: never flattened i
 async def preview(path: str, w: int = Query(2048, ge=64, le=4096), v: str = "", within: list[str] = Within):
     """An image for the viewer: a WebP at most `w` px wide when the original is heavy, else the original."""
     p = await _t(confined, path, within)
-    if not await _t(p.is_file):
-        raise _err(404, "not_found", "File not found")
+    st = await _t(_file_stat, p)                  # one stat: type, size and the version the render is keyed on
     ext = p.suffix.lower()
     if ext not in IMAGE_EXT and not _mime(p).startswith("image/"):
         raise _err(415, "unsupported", "Not an image")
-    size = (await _t(p.stat)).st_size
     convert = ext in CONVERT_EXT
-    if not convert and (size <= PREVIEW_MIN_BYTES or ext in PREVIEW_ORIGINAL_EXT):
+    if not convert and (st.st_size <= PREVIEW_MIN_BYTES or ext in PREVIEW_ORIGINAL_EXT):
         return _serve(p, v)
-    f, mime = await _render(p, w)
+    f, mime = await _render(p, w, mtime_ns=st.st_mtime_ns)
     if f == p:                                # no ffmpeg: the original (or nothing the browser can show)
         if convert:
             raise _err(415, "unsupported", "This image format cannot be converted on this server")
@@ -600,15 +677,24 @@ def _bucket(n: int) -> int:
     return next((b for b in THUMB_WIDTHS if b >= n), THUMB_WIDTHS[-1]) if n else 0
 
 
-def _thumb(p: Path, w: int, h: int = 0) -> tuple[Path, str]:
-    if not p.is_file():
+def _file_stat(p: Path) -> os.stat_result:
+    """The stat of a regular file (links followed), else 404: is_file() and stat() in one call."""
+    try:
+        st = p.stat()
+    except (OSError, ValueError):
+        raise _err(404, "not_found", "File not found") from None
+    if not stat.S_ISREG(st.st_mode):
         raise _err(404, "not_found", "File not found")
+    return st
+
+
+def _thumb(p: Path, w: int, h: int = 0) -> tuple[Path, str]:
+    st = _file_stat(p)
     w, h = _bucket(w), _bucket(h)
     ext = p.suffix.lower()
     pdf, video = ext in PDF_EXT, ext in VIDEO_EXT
     if not pdf and not video and ext not in IMAGE_EXT and not _mime(p).startswith("image/"):
         raise _err(415, "unsupported", "No thumbnail for this file type")
-    st = p.stat()
     f = _cached(f"{p}|{st.st_mtime_ns}|{w}|pdf" if pdf else f"{p}|{st.st_mtime_ns}|{w}{f'x{h}' if h else ''}",
                 st.st_size, lambda dest: _pdf_thumb(p, dest, w) if pdf else _ffmpeg_thumb(p, dest, w, video, h))
     if f:
@@ -620,11 +706,13 @@ def _thumb(p: Path, w: int, h: int = 0) -> tuple[Path, str]:
     return p, _mime(p)                        # fallback: the original image
 
 
-async def _render(p: Path, w: int, h: int = 0) -> tuple[Path, str]:
+async def _render(p: Path, w: int, h: int = 0, mtime_ns: int | None = None) -> tuple[Path, str]:
     """_thumb in the thumbnail pool (previews too: up to 30 s of ffmpeg each, never in the shared worker threads);
     requests for the same version of a file and width wait for one render instead of running ffmpeg each (a file
     rewritten meanwhile - a video still being written - gets its own render, never the old one's result)."""
-    return await _pooled((str(p), await _mtime_ns(p), _bucket(w), _bucket(h)), _thumb, p, w, h)
+    # `mtime_ns`: from the caller's own stat of the file just before (the preview); _thumb checks the file again
+    mt = await _mtime_ns(p) if mtime_ns is None else mtime_ns
+    return await _pooled((str(p), mt, _bucket(w), _bucket(h)), _thumb, p, w, h)
 
 
 async def _pooled(key: tuple, fn: Callable[..., Any], *a: Any) -> Any:
@@ -733,6 +821,16 @@ def _zip_directory(f, deadline: float):
         yield name, usize, name.endswith("/"), ((dt >> 9) + 1980, (dt >> 5) & 15, dt & 31, tm >> 11, (tm >> 5) & 63, (tm & 31) * 2)
 
 
+def _dos_ts(d: tuple) -> float | None:
+    """A zip entry's DOS date (no zone) read in the workspace zone; None when it is not a date (month 0...). Seconds
+    go up to 62 (a 5-bit field counting by two): 60 and 62 roll over into the next minute."""
+    from .. import workspace_time
+    try:
+        return (datetime.datetime(*d[:5], tzinfo=workspace_time.zone()) + datetime.timedelta(seconds=d[5])).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
 _archive_cache: dict[tuple, dict] = {}
 
 
@@ -762,7 +860,7 @@ def _archive(p: Path) -> dict:
                         total += size
                         if len(entries) < ARCHIVE_MAX:
                             entries.append({"name": fname, "size": size, "dir": is_dir,
-                                            "mtime": time.mktime(dt + (0, 0, -1)) if dt[0] > 1980 else None})
+                                            "mtime": _dos_ts(dt) if dt[0] > 1980 else None})
                         else:
                             truncated = True
                 except _ReadCap:
@@ -996,16 +1094,22 @@ class StatIn(BaseModel):
 
 def _stat(paths: list[str], within: list[str] | None = None) -> dict:
     out: dict[str, float | None] = {}
+    gone: list[str] = []
+    conf = _Confine(within or [])                   # the root and the allowed folders resolved once per request
     for raw in paths:
         try:
             os.fsencode(raw)
         except UnicodeEncodeError:                  # a lone surrogate: no such file, and no JSON key for it
             continue
         try:
-            out[raw] = confined(raw, within or []).stat().st_mtime
+            out[raw] = conf.check(raw).stat().st_mtime
         except (HTTPException, OSError, ValueError, RuntimeError):     # RuntimeError: a symlink loop (< 3.13)
             out[raw] = None
-    return {"mtimes": out}
+            # an attachment of a conversation that is no longer there (Settings -> Attachments, deleted, moved):
+            # the UI shows "File expired" instead of a broken thumbnail
+            if "/attachments/" in raw and raw.startswith("/") and "\0" not in raw and not os.path.lexists(raw):
+                gone.append(raw)
+    return {"mtimes": out, "gone": gone}
 
 
 @router.post("/stat")
@@ -1218,16 +1322,29 @@ def _search(q: str) -> list[dict]:
     base = workspace.root()
     for cur, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".cache"))
-        for name in dirs + sorted(files):
-            scanned += 1
-            if term in name.lower():
-                kind = "dir" if name in dirs else "file"
-                out.append({"path": _shown(os.path.join(cur, name)), "name": _shown(name), "type": kind})
-                if len(out) >= SEARCH_MAX:
-                    return out
+        for kind, names in (("dir", dirs), ("file", _search_files(files, term))):
+            for name in names:
+                if term in name.lower():
+                    out.append({"path": _shown(os.path.join(cur, name)), "name": _shown(name), "type": kind})
+                    if len(out) >= SEARCH_MAX:
+                        return out
+        scanned += len(dirs) + len(files)
         if scanned > SEARCH_SCAN_MAX:
             break
     return out
+
+
+SEARCH_SAMPLE = 64            # names of a folder looked at to choose how to walk its files (_search_files)
+SEARCH_SAMPLE_HITS = 4
+
+
+def _search_files(files: list[str], term: str) -> list[str]:
+    """The files of a folder in name order, as the search walks them: when few names match (a sample of the first
+    ones says so), only the matching ones are sorted - the same order, without sorting a big folder for 20 hits.
+    When many match, the search stops after a few: the whole folder is sorted, then walked until it has enough."""
+    if len(files) <= SEARCH_SAMPLE or sum(term in n.lower() for n in files[:SEARCH_SAMPLE]) >= SEARCH_SAMPLE_HITS:
+        return sorted(files)
+    return sorted(n for n in files if term in n.lower())
 
 
 @router.get("/search")

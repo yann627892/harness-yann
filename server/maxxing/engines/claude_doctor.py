@@ -7,9 +7,10 @@ import os
 import re
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
-from maxxing import config
+from maxxing import config, crons
 from maxxing.cmd_core import FAIL, INFO, OK, WARN, _c, home, run
 
 
@@ -36,9 +37,11 @@ def sign_in() -> tuple[str | None, str]:
         return "oauth_token", "CLAUDE_CODE_OAUTH_TOKEN in the environment"
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "api_key", "ANTHROPIC_API_KEY in the environment"
-    cred = config.claude_dir() / ".credentials.json"
-    if cred.is_file():
-        return "credentials", f"Claude CLI sign-in ({cred})"
+    from maxxing import claude_auth
+    where = claude_auth.credentials_where()
+    if where:
+        return "credentials", ("Claude CLI sign-in (macOS Keychain)" if where == "keychain"
+                               else f"Claude CLI sign-in ({claude_auth.credentials_file()})")
     return None, "no token, API key or CLI sign-in found"
 
 
@@ -54,21 +57,25 @@ def check_cli() -> Check:
 
 
 def check_version(fetch: bool = True) -> Check | None:
-    """Claude Code behind its latest release (its own auto-update may be off): updates carry security fixes."""
+    """Claude Code behind its latest release, or behind the `stable` release the automatic update installs when it is
+    on: updates carry security fixes."""
     b = claude_bin()
     if not b or not fetch:
         return None
     from maxxing import depcheck
     code, out = run([b, "--version"], timeout=20)
     installed = (re.findall(r"\d+\.\d+\.\d+", out) or [""])[0] if code == 0 else ""
-    latest = depcheck.claude_latest()
+    from maxxing import claude_update
+    auto = claude_update.enabled()
+    # the automatic update installs (and records in last.to) the npm `stable` tag, not `latest`
+    latest = depcheck.claude_stable() if auto else depcheck.claude_latest()
     if not installed or not latest:
         return None
     n = depcheck.claude_behind(installed, latest)
     if not n:
-        return _c("claude_version", OK, f"Claude Code {installed} is the latest release")
-    from maxxing import claude_update
-    if claude_update.enabled():
+        return _c("claude_version", OK,
+                  f"Claude Code {installed} is the {'stable' if auto else 'latest'} release")
+    if auto:
         last = claude_update.load().get("last") or {}
         why = (f"the automatic update failed: {last.get('error')}" if last.get("ok") is False and last.get("to") == latest
                else "the server updates it by itself when nothing has run for 10 min (Settings -> Engine -> Claude Code)")
@@ -102,7 +109,7 @@ def check_auth(live: bool = False) -> Check:
             return _c("claude_auth", WARN, f"Claude sign-in ends on {ends}", detail,
                       "run `claude` then /login on the server again, or `claude setup-token` and paste the "
                       "long-lived token in Settings -> Engine -> Claude Code")
-        when = (f", verified {time.strftime('%Y-%m-%d %H:%M', time.localtime(st['checked_at']))}"
+        when = (f", verified {datetime.fromtimestamp(st['checked_at'], crons.tz()).strftime('%Y-%m-%d %H:%M')}"
                 if st["method"] == method and st.get("checked_at") else ", not verified yet")
         return _c("claude_auth", OK, f"Claude auth: {method}{when}", detail)
     b = claude_bin()

@@ -404,7 +404,7 @@ async def update_fix():
     from .. import smartupdate
     from ..sessions import service
     rep = await asyncio.to_thread(smartupdate.last_report)
-    if not rep or rep.get("ok"):
+    if not rep or rep.get("ok") or not smartupdate.broken(rep):
         raise _err(409, "nothing_to_fix", "The last verification found nothing broken")
     try:
         s = await asyncio.to_thread(service.create_session, smartupdate.update_topic_path(),
@@ -421,9 +421,9 @@ def changelog(limit: int = Query(10, ge=1, le=500)):
 
 
 @router.get("/usage")
-async def usage(force: bool = False):
+async def usage(force: bool = False, engine: str = "", model: str = ""):
     def run() -> dict:                                 # + the active engine and what pays it (the sidebar's quota)
-        return {**health.usage(force), "engine": health.engine_usage()}
+        return {**health.usage(force), "engine": health.engine_usage(engine, model)}
     return await asyncio.to_thread(run)
 
 

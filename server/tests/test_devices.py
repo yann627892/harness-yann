@@ -36,6 +36,8 @@ def dv(client, mx, monkeypatch, tmp_path):
     monkeypatch.setattr(devices_api, "loopback", lambda conn: True)
     monkeypatch.setattr(devices_api, "_fails", {})
     monkeypatch.setattr("maxxing.devices.tools.SETTLE_S", 0.0)
+    # a test's turn has no running session: alive as a real one (`act` checks it between its steps)
+    monkeypatch.setattr(turns, "turn_alive", lambda sid: True)
     assert client.put("/api/settings", json={"devices_feature": True}).status_code == 200
     return client
 
@@ -87,7 +89,7 @@ class FakeDevice:
                 code, msg = self.errors[t]
                 ws.send_json({"t": "err", "id": rid, "code": code, "message": msg})
                 continue
-            if "follow" in self.caps and self.screens and t in ("shot", "input"):    # as Harness Link 0.2 (screen.go)
+            if "follow" in self.caps and self.screens and t in ("shot", "input", "tree"):  # as Harness Link (screen.go)
                 want = m.get("display")
                 if want is None and t == "shot" and not m.get("crop") and self.focus >= 0:
                     want = self.focus
@@ -103,6 +105,8 @@ class FakeDevice:
                     sw, sh = m["crop"]["w"] * 2, m["crop"]["h"] * 2
                 ws.send_json({"t": "ok", "id": rid, "jpeg": base64.b64encode(b"\xff\xd8JPEG" + bytes([len(self.got) % 250])).decode(),
                               "w": sw, "h": sh, "sw_screen": w, "sh_screen": h, "display": self.display})
+            elif m.get("app") and m.get("app") == getattr(self, "front_app", None) and t in ("tree", "input"):
+                ws.send_json({"t": "ok", "id": rid, "nodes": [], "app": m["app"], "front": True})   # named, in front
             elif t == "tree":
                 ws.send_json({"t": "ok", "id": rid, "sw": m.get("sw"), "sh": m.get("sh"), "nodes": [
                     {"id": "n1", "role": "button", "text": "Send", "desc": "", "b": [10, 20, 100, 40], "click": True},
@@ -289,6 +293,31 @@ def test_codes_expire_and_wrong_codes_are_throttled(dv, monkeypatch):
     assert dv.get("/link/ZZZZZZZZ").status_code == 429
 
 
+def test_used_codes_are_not_codes_waiting(mx):
+    """Each pairing used a code that still counted until it expired: after ten devices paired within 15 minutes
+    a new code was refused ("Too many codes waiting") although none was waiting."""
+    for k in range(store.MAX_INVITES):
+        store.pair(store.new_invite("linux")["code"], {"os": "linux", "name": f"pc{k}"})
+    assert store.invites_public() == []
+    assert store.new_invite("linux")["code"]
+
+
+def test_codes_not_used_yet_are_still_limited(mx):
+    for _ in range(store.MAX_INVITES):
+        store.new_invite("linux")
+    with pytest.raises(store.DevicesError) as e:
+        store.new_invite("linux")
+    assert e.value.status == 429
+
+
+def test_the_page_gives_a_new_code_after_ten_devices_paired(dv):
+    for k in range(store.MAX_INVITES):
+        code = dv.post("/api/devices/invites", json={}).json()["code"]
+        assert dv.post("/api/devices/pair", json={"code": code, "os": "android", "name": f"phone{k}"}).status_code == 200
+    r = dv.post("/api/devices/invites", json={})
+    assert r.status_code == 200 and r.json()["code"]
+
+
 def test_phone_link_page(dv):
     code = dv.post("/api/devices/invites", json={"os": "android"}).json()["code"]
     r = dv.get(f"/link/{code}")
@@ -426,10 +455,112 @@ def test_an_action_without_its_screenshot_never_lets_a_click_land_blind(dv):
         assert _call(dv, "sessbl", "click", {"device": did, "x": 1, "y": 1}, tok)["isError"]
 
 
+def test_view_only_set_during_the_settle_pause_stops_the_click(dv, monkeypatch):
+    """The checks hold after the pause of an action answered without its picture: the person switching the device to
+    View only (or taking it from this session) while the call waits is obeyed, the click never lands."""
+    monkeypatch.setattr("maxxing.devices.tools.SETTLE_S", 0.6)
+    p = _pair(dv, "linux", "laptop", CAPS_PC)
+    did = p["device_id"]
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "linux", CAPS_PC, (1280, 720)).start()
+        _online(dv, did)
+        tok = turns.write_turn("sessvo", T)
+        _call(dv, "sessvo", "screenshot", {"device": did}, tok)
+        assert not _call(dv, "sessvo", "key", {"device": did, "keys": "tab", "look": False}, tok).get("isError")
+        n = len(dev.of("input"))
+        out = []
+        th = threading.Thread(target=lambda: out.append(
+            _call(dv, "sessvo", "key", {"device": did, "keys": "tab", "look": False}, tok)))
+        th.start()
+        time.sleep(0.2)                                                   # the call waits out the pause
+        store.update(did, mode="view")
+        th.join(10)
+        assert out and out[0].get("isError") and "view" in _text(out[0]).lower(), out
+        assert len(dev.of("input")) == n                                  # nothing reached the device
+
+
+def test_fewer_steps_wait_alias_key_limit_scroll_cap_and_no_pause_without_a_picture(dv, monkeypatch):
+    """Seen in real sessions: `wait` called with `seconds` (it waited 2 s), keys cut at 60 characters without a word,
+    scrolls of 2500 notches cut to 100 by the device; and an action without its picture needs no settle pause."""
+    p = _pair(dv, "linux", "laptop", CAPS_PC)
+    did = p["device_id"]
+    slept = []
+    real = tools.asyncio.sleep
+
+    async def sleep(s, *a, **k):
+        slept.append(s)
+        return await real(s if s <= tools.SETTLE_S else 0)          # the settle pause is real, background loops not
+    monkeypatch.setattr(tools.asyncio, "sleep", sleep)
+    monkeypatch.setattr(tools, "SETTLE_S", 0.4)
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "linux", CAPS_PC, (1280, 720)).start()
+        _online(dv, did)
+        tok = turns.write_turn("sessfs", T)
+        _call(dv, "sessfs", "screenshot", {"device": did}, tok)
+        slept.clear()
+        assert "Waited 4 s" in _text(_call(dv, "sessfs", "wait", {"device": did, "seconds": 4}, tok))
+        assert 4.0 in slept
+        slept.clear()
+        _call(dv, "sessfs", "key", {"device": did, "keys": "ctrl+a ctrl+v", "look": False}, tok)
+        short = lambda: [x for x in slept if 0 < x <= tools.SETTLE_S]           # (background loops sleep longer)
+        assert dev.of("input")[-1]["keys"] == "ctrl+a ctrl+v" and not short()  # answered at once: no picture to wait for
+        _call(dv, "sessfs", "key", {"device": did, "keys": "enter"}, tok)
+        assert short() and short()[0] < tools.SETTLE_S and short()[-1] == tools.SETTLE_S  # the next one waits out the rest
+        n = len(dev.of("input"))
+        r = _call(dv, "sessfs", "key", {"device": did, "keys": "tab " * 20}, tok)
+        assert r["isError"] and "at most 60" in _text(r) and len(dev.of("input")) == n
+        r = _call(dv, "sessfs", "scroll", {"device": did, "x": 5, "y": 5, "dy": 2500}, tok)
+        assert not r.get("isError") and dev.of("input")[-1]["dy"] == tools.MAX_SCROLL and "100 notches only" in _text(r)
+
+
+@pytest.mark.parametrize("names", [("key", "key"), ("click", "key")])
+def test_two_blind_actions_that_overlap_are_both_counted(monkeypatch, names):
+    """Two calls at once (the MCP bridge runs them in parallel): each blind action counts, none is lost."""
+    monkeypatch.setattr(tools, "_blind", {})
+    monkeypatch.setattr(tools, "_settle_at", {})
+    did = "dev_87654321"
+
+    async def both():
+        await asyncio.gather(*(tools._after(did, {}, "Done. ", n, {"look": False}) for n in names))
+    asyncio.run(both())
+    assert tools._blind[tools._k(did)] == (2, names == ("key", "key"))
+
+
+def test_two_blind_clicks_sent_at_once_never_both_land(dv, monkeypatch):
+    """The MCP bridge runs calls in parallel: a second click while a `look: false` one is still on its way is refused
+    (the rule is checked before the first one is counted), and a blind action that failed blocks nothing."""
+    monkeypatch.setattr("maxxing.devices.tools.SETTLE_S", 0.5)          # the first click is still running
+    p = _pair(dv, "linux", "laptop", CAPS_PC)
+    did = p["device_id"]
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "linux", CAPS_PC, (1280, 720)).start()
+        _online(dv, did)
+        tok = turns.write_turn("sesspb", T)
+        _call(dv, "sesspb", "screenshot", {"device": did}, tok)
+        go, out = threading.Barrier(2), []
+
+        def click(x):
+            go.wait()
+            out.append(_call(dv, "sesspb", "click", {"device": did, "x": x, "y": 10, "look": False}, tok))
+        ts = [threading.Thread(target=click, args=(x,)) for x in (10, 20)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        assert len([m for m in dev.of("input") if m.get("a") == "click"]) == 1, [_text(r) for r in out]
+        assert sorted(bool(r.get("isError")) for r in out) == [False, True]
+        monkeypatch.setattr("maxxing.devices.tools.SETTLE_S", 0.0)
+        _call(dv, "sesspb", "screenshot", {"device": did}, tok)
+        dev.errors["input"] = ("failed", "no")                          # a blind click the device refused
+        assert _call(dv, "sesspb", "click", {"device": did, "x": 10, "y": 10, "look": False}, tok)["isError"]
+        dev.errors.clear()
+        assert not _call(dv, "sesspb", "click", {"device": did, "x": 10, "y": 10}, tok).get("isError")
+
+
 def test_screenshot_scales_and_actions_use_its_pixels(dv):
     p = _pair(dv, "linux", "laptop", CAPS_PC)
     with _ws(dv, p["token"]) as ws:
-        dev = FakeDevice(ws, "linux", CAPS_PC, (2560, 1440)).start()
+        dev = FakeDevice(ws, "linux", CAPS_PC + ["banner"], (2560, 1440)).start()
         _online(dv, p["device_id"])
         did = p["device_id"]
         tok = turns.write_turn("sess01", T)
@@ -473,7 +604,7 @@ def test_screenshot_scales_and_actions_use_its_pixels(dv):
         assert acts[0]["device"] == did and any(a["tool"] == "type" and a["args"]["text"] == "<5 chars>" for a in acts)
         assert "hello" not in json.dumps(acts)
         # while Claude acts, the device is told (and the session line knows)
-        assert dev.of("state")[-1] == {"t": "state", "busy": True, "by": "claude"}
+        assert dev.of("state")[-1] == {"t": "state", "busy": True, "by": "claude", "accent": "violet"}
         u = dv.get("/api/devices/session/sess01").json()
         assert u["using"][0]["id"] == did and u["using"][0]["name"] == "laptop"
 
@@ -509,6 +640,80 @@ def test_phone_tree_elements_and_errors(dv):
         assert not _call(dv, "sess02", "screenshot", {"device": did}, tok).get("isError")
     r = _call(dv, "sess02", "screenshot", {"device": did}, tok)
     assert r["isError"] and "offline" in _text(r) and "open the Harness Link app" in _text(r)
+
+
+def test_act_runs_steps_in_one_call(dv):
+    """`act`: the steps run in order, one look at the end, a step that fails
+    stops the rest and says which; text is never kept in the actions log."""
+    p = _pair(dv)
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws).start()
+        _online(dv, p["device_id"])
+        did = p["device_id"]
+        tok = turns.write_turn("sess09", T)
+        _call(dv, "sess09", "screenshot", {"device": did}, tok)
+        shots = len(dev.of("shot"))
+        r = _call(dv, "sess09", "act", {"device": did, "steps": [
+            {"tool": "set_text", "element": "n2", "text": "secret words"}, {"tool": "tap_element", "element": "n1"},
+            {"tool": "key", "keys": "enter"}, {"tool": "wait", "s": 0.1}]}, tok)
+        assert not r.get("isError") and "All 4 steps done" in _text(r), r
+        assert dev.of("set_text")[-1]["text"] == "secret words" and dev.of("tap_node")[-1]["node"] == "n1"
+        assert dev.of("input")[-1]["keys"] == "enter" and len(dev.of("shot")) == shots + 1
+        r = _call(dv, "sess09", "act", {"device": did, "steps": [{"tool": "key", "keys": "tab"},
+                                                                 {"tool": "click", "x": 99999, "y": 1},
+                                                                 {"tool": "key", "keys": "enter"}]}, tok)
+        assert "1 of 3 steps done" in _text(r) and "Stopped at step 2 (click)" in _text(r)
+        assert dev.of("input")[-1]["keys"] == "tab"
+        r = _call(dv, "sess09", "act", {"device": did, "steps": [{"tool": "run", "command": "ls"}]}, tok)
+        assert r["isError"] and "nothing was done" in _text(r)
+        r = _call(dv, "sess09", "act", {"device": did, "then": "none", "steps": [{"tool": "key", "keys": "tab"}]}, tok)
+        assert "No look" in _text(r)
+        assert _call(dv, "sess09", "click", {"device": did, "x": 1, "y": 1}, tok)["isError"]   # look first
+        _call(dv, "sess09", "ui_tree", {"device": did}, tok)
+        r = _call(dv, "sess09", "act", {"device": did, "then": "tree", "steps": [{"tool": "key", "keys": "tab"}]}, tok)
+        assert '[n1] button "Send"' in _text(r)
+        assert "secret words" not in json.dumps(dv.get("/api/devices").json()["actions"])
+
+
+def test_wait_change_and_background_app(dv):
+    """wait_change asks the device to wait for the screen to settle (an
+    older Link refuses it: a plain wait instead), ui_tree / key / type carry the background app to a Mac (0.4.0 on)."""
+    caps = CAPS_PC + ["settle", "modules", "banner", "tree"]
+    p = _pair(dv, os_name="darwin", name="mac", caps=caps)
+    assert dv.put(f"/api/devices/{p['device_id']}", json={"mode": "control"}).status_code == 200
+    with _ws(dv, p["token"]) as ws:
+        dev = FakeDevice(ws, "darwin", caps).start()
+        _online(dv, p["device_id"])
+        did = p["device_id"]
+        tok = turns.write_turn("sess10", T)
+        _call(dv, "sess10", "screenshot", {"device": did}, tok)
+        r = _call(dv, "sess10", "act", {"device": did, "steps": [
+            {"tool": "key", "keys": "enter", "app": "Notes"}, {"tool": "wait_change", "s": 3}]}, tok)
+        assert "All 2 steps done" in _text(r), r
+        assert dev.of("settle")[-1]["ms"] == 3000 and dev.of("input")[-1]["app"] == "Notes"
+        _call(dv, "sess10", "ui_tree", {"device": did, "app": "Notes"}, tok)
+        assert dev.of("tree")[-1]["app"] == "Notes"
+        r = _call(dv, "sess10", "wait", {"device": did, "s": 2, "change": True}, tok)
+        assert not r.get("isError") and dev.of("settle")[-1]["ms"] == 2000
+        dev.errors["settle"] = ("unsupported", 'unknown request "settle"')     # an older Harness Link
+        t0 = time.time()
+        r = _call(dv, "sess10", "act", {"device": did, "then": "none", "steps": [{"tool": "wait_change", "s": 0.6}]}, tok)
+        assert "All 1 steps done" in _text(r) and time.time() - t0 >= 0.5
+
+
+def test_ui_tree_refusal_names_the_mac_permission(dv):
+    """A Mac without the "tree" capability: the refusal says Accessibility is off, not "not available yet"."""
+    for os_name, name, mac in (("darwin", "MacBook", True), ("linux", "Box", False)):
+        p = _pair(dv, os_name=os_name, name=name, caps=CAPS_PC)
+        did = p["device_id"]
+        with _ws(dv, p["token"]) as ws:
+            FakeDevice(ws, os_name=os_name, caps=CAPS_PC).start()
+            _online(dv, did)
+            tok = turns.write_turn("sess-mac" + os_name, T)
+            r = _call(dv, "sess-mac" + os_name, "ui_tree", {"device": did}, tok)
+            assert r["isError"]
+            assert ("Accessibility is off" in _text(r) and "Device Control and Data Access" in _text(r)) == mac
+            assert ("accessibility bus" in _text(r)) == (not mac)   # Linux: AT-SPI missing or Wayland
 
 
 def test_view_only_device(dv):
@@ -730,6 +935,20 @@ def test_the_actions_log_keeps_a_last_line_without_a_newline(mx, monkeypatch, tm
     store.log_action("d1", "click", {"x": 1}, True, 3)
     kept = (tmp_path / "actions.jsonl").read_text().splitlines()
     assert kept[:2] == ['{"a":1}', '{"a":3}'] and len(kept) == 3
+
+def test_the_actions_log_stays_bounded_and_gives_the_newest_first(mx, monkeypatch, tmp_path):
+    monkeypatch.setattr(store, "home", lambda: tmp_path)
+    monkeypatch.setattr(store, "MAX_ACTIONS", 20)
+    monkeypatch.setattr(store, "ACTIONS_SLACK", 5)
+    for i in range(60):
+        store.log_action("d2" if i % 3 == 0 else "d1", "click", {"x": i}, True, 3)
+    kept = [ln for ln in (tmp_path / "actions.jsonl").read_text().split("\n") if ln]
+    assert 20 <= len(kept) <= 25 and json.loads(kept[-1])["args"]["x"] == "59"
+    assert (tmp_path / "actions.jsonl").stat().st_mode & 0o777 == 0o600
+    assert [a["args"]["x"] for a in store.actions(3)] == ["59", "58", "57"]
+    assert [a["args"]["x"] for a in store.actions(2, "d2")] == ["57", "54"]
+    assert len(store.actions(0)) == len(kept)
+
 
 # ---- runner, CLI, guards, doctor -----------------------------------------------------------------------------------------
 def test_a_turn_gets_the_devices_only_when_one_is_visible(dv):
@@ -1184,7 +1403,7 @@ def test_harness_link_follows_the_active_window(dv, capsys):
     """Harness Link 0.2 (cap follow): the screen of the active window, nothing to choose; a click goes to the screen of
     Claude's last picture; screenshot `screen` looks at another one; no display frame, no choice in the menus."""
     from maxxing import cli
-    caps = CAPS_PC + ["follow"]
+    caps = CAPS_PC + ["follow", "tree"]
     p = _pair(dv, "darwin", "mac", caps)
     did = p["device_id"]
     with _ws(dv, p["token"]) as ws:
@@ -1204,6 +1423,9 @@ def test_harness_link_follows_the_active_window(dv, capsys):
         assert dev.of("shot")[-1]["display"] == 0 and not r.get("isError")
         r = _call(dv, "sessfw", "screenshot", {"device": did, "screen": 1}, tok)
         assert dev.of("shot")[-1]["display"] == 1 and "Screen 1 (Display 2) of 2." in _text(r)
+        dev.focus = 0                                          # the tree is read on the screen of that picture
+        _call(dv, "sessfw", "ui_tree", {"device": did}, tok)
+        assert dev.of("tree")[-1]["display"] == 1 and dev.display == 1
         assert "no screen 5" in _text(_call(dv, "sessfw", "screenshot", {"device": did, "screen": 5}, tok))
         assert not dev.of("display")                           # Harness never sends a screen choice to it
         assert (store.get(did) or {}).get("display") in (None, -1)
@@ -1326,8 +1548,32 @@ def test_local_only_sees_every_address_that_does_not_reach_this_server(url):
     assert not cmd_devices._local_only("http://10.0.0.5:8080") and not cmd_devices._local_only("https://ui.example.com")
 
 
+@pytest.mark.parametrize("url", ["http://127.1:8080", "http://2130706433:8080", "http://0x7f000001:8080",
+                                 "http://0:8080"])
+def test_local_only_sees_the_short_forms_of_loopback(url):
+    """curl and browsers read these as 127.0.0.1 / 0.0.0.0: the device never reaches the server."""
+    from maxxing import cmd_devices
+    assert cmd_devices._local_only(url)
+
+
+def test_a_blank_url_does_not_pin_the_local_address_on_the_invite(dv, capsys):
+    from maxxing import cli, config
+    config.update_config(public_url="https://ui.example.com")
+    assert cli.main(["devices", "add", "--os", "linux", "--url", "   "]) == 0
+    capsys.readouterr()
+    assert [i.get("url") or "" for i in store.load()["invites"]] == [""]     # the code follows the public address
+
+
 def test_cli_add_refuses_an_url_without_its_scheme(dv, capsys):
     from maxxing import cli
     assert cli.main(["devices", "add", "--url", "127.0.0.1:8080"]) == 1
     assert "http://" in capsys.readouterr().err
     assert store.invites_public() == []
+
+
+def test_act_does_not_advertise_look():
+    """`act` ends with its own look (`then`): a `look` argument would be ignored, so its schema has none."""
+    from maxxing.devices import tools as dtools
+    spec = next(t for t in dtools.TOOLS if t["name"] == "act")
+    assert "look" not in spec["inputSchema"]["properties"] and "then" in spec["inputSchema"]["properties"]
+    assert "look" in next(t for t in dtools.TOOLS if t["name"] == "click")["inputSchema"]["properties"]

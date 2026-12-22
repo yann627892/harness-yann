@@ -34,11 +34,13 @@ def _http(e: VoiceError) -> HTTPException:
 
 
 class SettingsIn(BaseModel):
-    engine: Optional[Literal["off", "local", "groq", "openai"]] = None
+    engine: Optional[Literal["off", "local", "groq", "openai", "openrouter"]] = None
+    openrouter_model: Optional[str] = None
     model: Optional[Literal["tiny", "base", "small", "medium"]] = None
     language: Optional[str] = None
     auto_send: Optional[bool] = None
     direct: Optional[bool] = None
+    send_recording: Optional[bool] = None
     mic: Optional[bool] = None
     call: Optional[bool] = None
     listen: Optional[bool] = None
@@ -63,6 +65,11 @@ async def startup() -> None:
 @router.get("")
 async def get_voice():
     return await asyncio.to_thread(voice.status)
+
+
+@router.get("/transcription-models")
+async def transcription_models():
+    return await asyncio.to_thread(voice.transcription_models)
 
 
 @router.put("/settings")
@@ -116,21 +123,24 @@ def _save(up: UploadFile, dest: Path, limit: int = 0) -> int:
     return size
 
 
-def _topic_folder(topic: str) -> Path:
-    from .. import workspace
-    if not topic:                                      # "/" would be the workspace root, not a topic
-        raise VoiceError(400, "bad_path", "path must be a topic")
+def _topic_folder(topic: str, at: float | None = None) -> Path:
+    from .. import workspace, workspace_time
     try:
-        return workspace.topic_dir(topic) / "attachments" / "voice" / time.strftime("%Y-%m")
+        p = workspace.normalize_path(topic)
+        if not p:                                      # "", "/", ".", " " would be the workspace root, not a topic
+            raise ValueError("path must be a topic")
+        return workspace.topic_dir(p) / "attachments" / "voice" / workspace_time.month_key(at)
     except ValueError as e:
         raise VoiceError(400, "bad_path", str(e)) from None
 
 
 def _keep(tmp: Path, topic: str, ext: str) -> str:
     """Copy the original audio to <topic>/attachments/voice/YYYY-MM/voice-YYYYMMDD-HHMMSS<ext>."""
-    folder = _topic_folder(topic)
+    from .. import workspace_time
+    at = time.time()                                   # one instant for the month folder and the name
+    folder = _topic_folder(topic, at)
     folder.mkdir(parents=True, exist_ok=True)
-    base = f"voice-{time.strftime('%Y%m%d-%H%M%S')}"
+    base = f"voice-{workspace_time.stamp(at)}"
     dest, n = folder / f"{base}{ext}", 1
     while True:                                        # exclusive create: two recordings in the same second never share a file
         try:
@@ -196,7 +206,7 @@ class CallSettingsIn(BaseModel):
     openai_voice: Optional[str] = None
     gemini_model: Optional[str] = None
     gemini_voice: Optional[str] = None
-    talker_model: Optional[Literal["haiku", "sonnet"]] = None
+    talker_model: Optional[str] = Field(default=None, max_length=300)
     local_voice: Optional[str] = None
     local_speed: Optional[float] = None
     silence_ms: Optional[int] = None
@@ -208,6 +218,40 @@ class CallStartIn(BaseModel):
     session: str
     language: str | None = Field(default=None, max_length=12)   # the interface language of the browser
     resume: str | None = Field(default=None, max_length=4000)  # cloud: a new token for the same call (reconnection)
+    device: str | None = Field(default=None, max_length=64)    # live mode: the device the call sees and acts on
+
+
+class PreviewIn(BaseModel):
+    language: str = Field(default="en", max_length=12)
+
+
+@router.post("/tts/preview")
+def preview_voice(body: PreviewIn):
+    """Fixed samples only. Preview works independently of the message menu's Listen switch."""
+    from .. import tts, voicecall
+
+    samples = {"en": "Hello, this is how I sound. How can I help you today?",
+               "fr": "Bonjour, voici ma voix. Comment puis-je vous aider aujourd’hui ?",
+               "de": "Hallo, so klingt meine Stimme. Wie kann ich heute helfen?",
+               "es": "Hola, así suena mi voz. ¿En qué puedo ayudarte hoy?",
+               "it": "Ciao, questa è la mia voce. Come posso aiutarti oggi?",
+               "pt": "Olá, esta é a minha voz. Como posso ajudar hoje?",
+               "ja": "こんにちは。これが私の声です。今日は何をお手伝いしましょうか？",
+               "zh": "你好，这是我的声音。今天有什么可以帮你的吗？"}
+    s = voicecall.settings()
+    wanted = s["local_voice"]
+    lang = tts.VOICES.get(wanted, {}).get("lang") or body.language.split("-")[0].lower()
+    if wanted == "auto":
+        installed = [tts.VOICES[v]["lang"] for v in tts.installed_voices()]
+        if lang not in installed:
+            lang = installed[0] if installed else "en"
+    elif wanted not in tts.installed_voices():
+        raise HTTPException(409, detail={"error": "tts_voice_missing", "message": "Install this voice first"})
+    try:
+        out = tts.say_cached(samples[lang], None if wanted == "auto" else wanted, s["local_speed"], lang)
+    except VoiceError as e:
+        raise _http(e) from None
+    return {"url": f"/api/voice/said/{out['file']}"}
 
 
 @router.get("/tts")
@@ -298,13 +342,36 @@ async def call_start(body: CallStartIn):
     """Local voice: starts the talker of this session's call. Cloud voice: a short-lived token for the browser."""
     from .. import voicecall
     try:
+        device = await _call_device(body.session, body.device) if body.device else None
         mode = (await asyncio.to_thread(voicecall.settings))["mode"]
         if mode == "cloud":
-            out = await asyncio.to_thread(voicecall.cloud_token, body.resume)
-            return {"mode": "cloud", **out}
-        return await asyncio.to_thread(voicecall.start_local, body.session, body.language)
+            out = await asyncio.to_thread(voicecall.cloud_token, body.resume, device)
+            return {"mode": "cloud", **out, "device": device}
+        out = await asyncio.to_thread(voicecall.start_local, body.session, body.language,
+                                      device["id"] if device else None)
+        return {**out, "device": device}
     except VoiceError as e:
         raise _http(e) from None
+
+
+async def _call_device(sid: str, ref: str) -> dict:
+    """The device a call sees and acts on (live mode): one of the session's own, online, in control mode."""
+    from .. import devices
+    from ..devices import live
+    if not devices.feature_on():
+        raise VoiceError(409, "devices_off", "Devices are off (Settings -> Features)")
+    try:
+        mine = await asyncio.to_thread(live.devices_for, sid)
+    except live.LiveError as e:
+        raise VoiceError(e.status, e.code, e.message) from None
+    dev = next((d for d in mine if d["id"] == ref), None)
+    if dev is None:
+        raise VoiceError(404, "not_found", "This device is not available to this session")
+    if not dev["online"] or not dev["screen"]:
+        raise VoiceError(409, "device_unavailable", f"{dev['name']} is offline or its Screen function is off")
+    if dev["mode"] != "control":
+        raise VoiceError(409, "device_view_only", f"{dev['name']} is not in Control mode (Settings -> Devices)")
+    return {"id": dev["id"], "name": dev["name"], "os": dev["os"]}
 
 
 class CallSortIn(BaseModel):
@@ -324,6 +391,16 @@ async def call_sort(body: CallSortIn):
 def _cid(cid: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{12}", cid):
         raise HTTPException(404)
+
+
+def _instant(sid: str, device: str, text: str) -> dict:
+    """In the worker thread of a call's turn: the user's words as an instant command on the call's device."""
+    import anyio.from_thread
+    from ..devices import live
+    try:
+        return anyio.from_thread.run(live.do_instant, sid, device, text)
+    except live.LiveError:
+        return {"matched": False}
 
 
 @router.post("/call/{cid}/turn")
@@ -353,7 +430,7 @@ async def call_turn(cid: str, audio: Optional[UploadFile] = File(None), text: Op
             for item in voicecall.local_turn(cid, audio=tmp, text=text, event=event, outcome=outcome,
                                              note=(note or "")[:3000], tool=(tool or "")[:120],
                                              context=(context or "")[:1000], busy=busy,
-                                             saying=(saying or "")[:2000]):
+                                             saying=(saying or "")[:2000], instant=_instant):
                 yield json.dumps(item, ensure_ascii=False) + "\n"
         except VoiceError as e:
             yield json.dumps({"error": e.message, "code": e.code}, ensure_ascii=False) + "\n"

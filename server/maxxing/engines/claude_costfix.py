@@ -23,8 +23,9 @@ log = logging.getLogger("maxxing.costfix")
 
 
 def _day(ev: dict) -> str | None:
+    """The `days` key of an event: its day in the workspace zone (store.day_of), like the counters it rebuilds."""
     at = ev.get("mx_at") or ev.get("at")
-    return time.strftime("%Y-%m-%d", time.localtime(float(at))) if isinstance(at, (int, float)) else None
+    return store.day_of(float(at)) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
 
 
 def fix_session(sid: str) -> str:
@@ -49,8 +50,8 @@ def fix_session(sid: str) -> str:
         last: dict[str, float] = {}                   # Claude thread -> its last running total
         total, days, changed = 0.0, {}, False
         last_thread: tuple[str, float] | None = None
-        marks = {int(meta.get("thread_log_at") or 0)} | {int(t.get("log_at") or 0) for t in
-                                                         (meta.get("engine_threads") or {}).values() if isinstance(t, dict)}
+        marks = {int(meta.get(k) or 0) for k in ("thread_log_at", "catch_up_at")}
+        marks |= {int(t.get("log_at") or 0) for t in (meta.get("engine_threads") or {}).values() if isinstance(t, dict)}
         moved: dict[int, int] = {}                    # the engines' byte marks -> where their line now starts
         old_at = new_at = 0
         with open(path, "rb") as src, open(tmp, "wb") as out:
@@ -93,9 +94,15 @@ def fix_session(sid: str) -> str:
             service._move_log_marks(sid, moved)        # the engines' marks (thread_log_at...) follow their lines
         with store.edit(sid) as m:
             m["cost_usd"] = round(total, 6)
-            for day, d in (m.get("days") or {}).items():
+            have = m.get("days") if isinstance(m.get("days"), dict) else {}
+            for day, d in have.items():
                 if isinstance(d, dict):
                     d["cost"] = round(days.get(day, 0.0), 6)
+            for day, c in days.items():       # a day the counters filed under another key (the zone changed): kept
+                if c and not isinstance(have.get(day), dict):
+                    have[day] = {"tokens": 0, "cost": round(c, 6)}
+            if have:
+                m["days"] = {k: have[k] for k in sorted(have)[-store.DAYS_KEPT:]}
             if last_thread and last_thread[0] == (m.get("csid") or sid):
                 m["thread_cost"] = {"csid": last_thread[0], "total": last_thread[1]}
             m["cost_v"] = COST_V

@@ -34,7 +34,7 @@ checks and the logs, explains, and fixes what is safe to fix.
 |---|---|
 | python, uv | runtime and toolchain |
 | claude_cli, claude_auth | Claude Code installed and signed in |
-| claude_version | Claude Code behind its latest release (info; releases carry security fixes). With Settings -> Engine -> Claude Code -> Update Claude Code automatically (off by default) the server installs the stable release by itself when nothing has run for 10 min; the hint says why it did not - fix: `claude update` |
+| claude_version | Claude Code behind its latest release (info; releases carry security fixes), or behind the stable release when the automatic update is on. With Settings -> Engine -> Claude Code -> Update Claude Code automatically (off by default) the server installs the stable release by itself when nothing has run for 10 min; the hint says why it did not - fix: `claude update` |
 | skill_listing | how many skills the last session got and their size; the ones listed by their name only, past Claude Code's budget (info) - see [Skills](skills) |
 | deps | with `--deps`: installed packages (server, web, video tools) with a known vulnerability, from osv.dev |
 | setup | first sign-in done |
@@ -140,10 +140,10 @@ context was started automatically. The history stays visible.
 managed block?), `maxxing cron sync`, `systemctl status cron`. Run it by hand: `maxxing cron run <id>`.
 
 **A job runs at the wrong hour.** The cron daemon uses the system time zone, the UI uses the one
-from Settings -> General. `maxxing doctor` shows both. On a shared server, keep the server clock
-and let jobs follow your zone: `maxxing init --system-clock keep`. Otherwise align them:
-`timedatectl set-timezone <Zone> && systemctl restart cron`, and
-`maxxing init --timezone <Zone> && systemctl restart claude-maxxing`.
+from Settings -> General. `maxxing doctor` shows both (checks `timezone` and `crontab`). On a shared server, keep the
+server clock and let jobs follow your zone: `maxxing init --system-clock keep`. Otherwise
+`maxxing init --timezone <Zone>` switches the system zone (or keeps the clock when it cannot) and rewrites the
+crontab; then `systemctl restart claude-maxxing`.
 
 **Telegram is silent.** `maxxing telegram status` shows the last error; `maxxing telegram test`.
 See [Telegram](telegram).

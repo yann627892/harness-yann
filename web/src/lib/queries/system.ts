@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, seg } from '../api'
-import type { Changelog, CleanupPartId, CleanupResult, CleanupScan, CpuSnapshot, Health, LogFilters, LogsPayload, MemoryInfo, MemoryReview, MemoryReviewAction, MetricsStatus, Ok, Preflight, Service, ServiceAction, Session, TokenStats, UpdateReport, UsagePayload, VersionInfo } from '../types'
+import type { AttachmentsInfo, Changelog, CleanupPartId, CleanupResult, CleanupScan, CpuSnapshot, Health, LogFilters, LogsPayload, MemoryInfo, MemoryReview, MemoryReviewAction, MetricsStatus, Ok, Preflight, Service, ServiceAction, Session, SubscriptionPlan, TokenStats, UpdateReport, UsagePayload, VersionInfo } from '../types'
 import { qk } from './keys'
 import { useMut } from './util'
 
@@ -87,6 +87,10 @@ export function useTokenStats(enabled = true) {
 export function useBudget() {
   return useQuery({ queryKey: qk.stats.budget, queryFn: () => api.get<{ usd_per_day: number; spent_today: number; reached: boolean }>('/api/stats/budget'), staleTime: 30_000 })
 }
+/** The other engines' subscription plans (ChatGPT for Codex), Settings -> Usage. */
+export function useSubscriptionPlans() {
+  return useQuery({ queryKey: qk.stats.plans, queryFn: () => api.get<{ plans: SubscriptionPlan[] }>('/api/stats/plans'), staleTime: 30_000, refetchInterval: 60_000 })
+}
 export function useMemory(enabled = true) {
   return useQuery({ queryKey: qk.memory, queryFn: () => api.get<MemoryInfo>('/api/memory'), enabled })
 }
@@ -99,8 +103,15 @@ export function useMemoryReviewAction() {
 export function useCompactMemory() {
   return useMut(() => api.post<{ session: Session }>('/api/memory/compact'), { invalidate: [qk.sessions.all, qk.workspace] })
 }
-export function useUsage(enabled = true, poll = false) {
-  return useQuery({ queryKey: qk.system.usage, queryFn: () => api.get<UsagePayload>('/api/usage'), enabled, staleTime: 60_000, refetchInterval: poll ? 60_000 : false })
+export function useUsage(enabled = true, poll = false, engine = '', model = '') {
+  const params = new URLSearchParams()
+  if (engine) params.set('engine', engine)
+  if (model) params.set('model', model)
+  return useQuery({
+    queryKey: engine || model ? [...qk.system.usage, engine, model] : qk.system.usage,
+    queryFn: () => api.get<UsagePayload>(engine || model ? `/api/usage?${params}` : '/api/usage'),
+    enabled, staleTime: 60_000, refetchInterval: poll ? 60_000 : false,
+  })
 }
 export function useServiceAction() {
   return useMut(({ name, action }: { name: string; action: ServiceAction }) => api.post<Ok>(`/api/system/services/${seg(name)}/${action}`), {
@@ -118,8 +129,12 @@ export function useCleanupScan(enabled: boolean) {
 }
 export function useCleanup() {
   return useMut((parts: CleanupPartId[]) => api.post<CleanupResult>('/api/system/cleanup', { parts }), {
-    invalidate: [qk.system.cleanup, qk.health],
+    invalidate: [qk.system.cleanup, qk.health, qk.system.attachments, qk.trash],
   })
+}
+/** Settings -> Attachments and the Disk space card: the size of the attachments, folder by folder. */
+export function useAttachmentsInfo(enabled = true) {
+  return useQuery({ queryKey: qk.system.attachments, queryFn: () => api.get<AttachmentsInfo>('/api/attachments'), enabled, staleTime: 30_000 })
 }
 export function useUpdate() {
   return useMut(() => api.post<Ok>('/api/system/update'), { invalidate: [qk.system.version] })

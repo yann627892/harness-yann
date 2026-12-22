@@ -295,12 +295,7 @@ class Pool:
             except Exception:  # noqa: BLE001
                 log.exception("stopping the browser")
         except asyncio.CancelledError:              # cut short (the server stops): nothing of it stays running
-            for t in list(b.turns.values()):
-                proc = getattr(t.child, "proc", None)
-                if proc is not None and proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-            unit.kill_now(b.pid, b.proc)
+            self._kill_now(b)
             raise
         finally:
             if b.proxy:
@@ -326,11 +321,35 @@ class Pool:
                 await self._stop_locked(b.pid, "its screen was installed")
             self._changed()
 
+    @staticmethod
+    def _kill_now(b: Browser) -> None:
+        """At once, without waiting: its tools children, the browser, and its proxy stops listening."""
+        for t in list(b.turns.values()):
+            proc = getattr(t.child, "proc", None)
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+        unit.kill_now(b.pid, b.proc)
+        if b.proxy:
+            b.proxy.close()
+
     async def stop_all(self) -> None:
-        """Every profile at once (the server gives them one deadline): a slow one never keeps the others running."""
-        async with self._start_lock:
+        """Every profile at once (the server gives them one deadline): a slow one never keeps the others running.
+        Cut short while a start holds the lock (up to READY_TIMEOUT): every profile is killed without it."""
+        try:
+            await self._start_lock.acquire()
+        except asyncio.CancelledError:
+            for pid in list(self.browsers):
+                b = self.browsers.pop(pid)
+                b.state = "stopped"
+                b.released.set()
+                self._kill_now(b)
+            raise
+        try:
             await asyncio.gather(*(self._stop_locked(pid, "server stops") for pid in list(self.browsers)),
                                  return_exceptions=True)
+        finally:
+            self._start_lock.release()
         self._changed()
 
     def by_secret(self, pid: str, secret: str) -> tuple[Browser, Turn] | None:
@@ -551,6 +570,8 @@ class Pool:
         args = {k: v for k, v in args.items() if k != "human"} if "human" in args else args
         keyed = cdm.keyed(name, args) or (human and name in ("fill", "fill_form") and args.get("mode") != "fast")
         handed = human and name in human_mod.TOOLS
+        # type_text "fast" with a uid: the field is clicked first (the tools child's type_text has no uid)
+        click_first = args.get("uid") if name == "type_text" and not keyed else None
         if not keyed:
             args = cdm.child_args(name, args)
         staged: list[str] | None = None
@@ -594,6 +615,10 @@ class Pool:
                     else:
                         # None: the hand leaves it to the tools child (an element in a frame, covered, out of reach)
                         res = await self._human(b, t, name, args) if handed else None
+                        if res is None and isinstance(click_first, str) and click_first:
+                            r = await t.child.call("tools/call", {"name": "click",   # type: ignore[union-attr]
+                                                                  "arguments": {"uid": click_first}})
+                            res = r if r.get("isError") else None
                         if res is None:
                             res = await t.child.call("tools/call", {"name": name, "arguments": args})  # type: ignore[union-attr]
                 except RuntimeError as e:
@@ -1015,6 +1040,8 @@ class Pool:
         watcher, a turn's relay)."""
         assert b.watcher
         async with b.create_lock:
+            if key and (woken := b.tabs.items.get(key)) and woken.get("target"):
+                return woken["target"]                     # woken up meanwhile (a double click): never a 2nd page
             c = b.tabs.claim(by, nav, key)
             try:
                 tid = await b.watcher.open_tab(url or "about:blank", nav)
@@ -1478,6 +1505,7 @@ def stage(b: Browser, name: str, data: bytes | None = None, src: BinaryIO | None
                     left -= len(chunk)
                 if not left:
                     os.unlink(safe, dir_fd=d)
+                    os.rmdir(sub, dir_fd=root)          # its folder too: unstage() never sees a refused copy
                     raise browser.BrowserError(413, "upload", f"{safe} is larger than {limit // 1024 // 1024} MB.")
             else:
                 out.write(data or b"")
@@ -1541,8 +1569,8 @@ def claude_file(b: Browser, owner_path: str, raw: str) -> str:
     p = Path(raw).expanduser()
     try:
         p = (p if p.is_absolute() else (config.workspace() / owner_path / p)).resolve()
-    except OSError:                                         # a link removed while it is read
-        raise browser.BrowserError(404, "upload", f"No such file: {raw}") from None
+    except (OSError, RuntimeError, ValueError):             # a link removed while it is read, a link loop, a NUL
+        raise browser.BrowserError(404, "upload", f"No such file: {raw!r}") from None
     if not p.is_relative_to(root):
         raise browser.BrowserError(403, "upload", f"Only files of this folder ({root}) can be given to a page: copy the "
                                                   "file there first.")

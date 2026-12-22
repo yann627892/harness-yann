@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import bus, config
+from . import bus, config, workspace_time
 from .deps import _size   # bytes an item takes: a link counts for itself, never for what it points to
 
 log = logging.getLogger("maxxing.trash")
@@ -249,7 +249,8 @@ def _build(t: Path, root: Path) -> list[dict[str, Any]]:
         name = side.get("title") or (Path(side["original"]).name if side.get("original") and kind != "session"
                                       else re.sub(r"^\d{8}-\d{6}-", "", p.name))
         items.append({"id": p.name, "kind": kind, "name": name,
-                      "original": side.get("path", "") if kind == "session" else _rel(side.get("original", ""), root),
+                      "original": side.get("path", "") if kind in ("session", "attachments")
+                      else _rel(side.get("original", ""), root),
                       "at": at, "size": _item_size(p),
                       "sessions": 1 if kind == "session" else len(_sessions_of(p)),
                       "restorable": bool(side.get("original"))})
@@ -392,6 +393,17 @@ def _put_sessions(folder: Path, old_prefix: str | None = None, new_prefix: str |
     return done
 
 
+def _session_ids(folder: Path) -> dict[str, float | None]:
+    """The sessions of a trash folder -> their archived_at (None: not archived)."""
+    out: dict[str, float | None] = {}
+    for mp in folder.glob("*.json"):
+        meta = config.read_json(mp, {})
+        if isinstance(meta, dict):
+            at = meta.get("archived_at") or meta.get("updated") or 0
+            out[mp.stem] = float(at) if meta.get("archived") and isinstance(at, (int, float)) else None
+    return out
+
+
 def _in_trash(folder: Path, kind: str) -> bool:
     """A deleted project / topic that was at `folder` waits in the trash."""
     return any(side.get("original") == str(folder) and _kind(p, side) == kind
@@ -406,6 +418,16 @@ def restore(item_id: str) -> dict[str, Any]:
         raise TrashError(409, "not_restorable", "This item cannot be restored from here")
     kind = _kind(p, side)
     from . import workspace
+    if kind == "attachments":                               # files of conversations (maxxing/attachments.py)
+        from . import attachments
+        with _restore_lock:
+            if not p.exists():
+                raise TrashError(404, "not_found", "This item is no longer in the trash")
+            r = attachments.restore_item(p, side)
+        if not r.get("ok"):                                 # nothing put back: said, not shown as restored
+            raise TrashError(409, str(r.get("error") or "not_restored"),
+                             "No file could be put back (its place is taken, its folder is gone or the workspace moved)")
+        return r
     if kind == "session":
         try:
             path = workspace.normalize_path(side.get("path"))
@@ -423,10 +445,17 @@ def restore(item_id: str) -> dict[str, Any]:
                     config.write_json(mp, meta)
                 except (OSError, ValueError, TypeError, RecursionError):
                     pass
+            back = _session_ids(p)
             n = _put_sessions(p)
             if p.exists():                                      # a damaged file stayed: the item stays in the trash
                 raise TrashError(409, "not_restorable", "This session file is damaged and cannot be restored")
             p.with_name(p.name + ".json").unlink(missing_ok=True)
+        from . import attachments
+        for sid, archived_at in back.items():                   # its attachments, if they went to the trash with it
+            try:
+                attachments.restore_for(sid, archived_at)
+            except Exception:                                   # noqa: BLE001 - the session is back whatever happens
+                log.exception("attachments of %s not restored", sid)
         bus.invalidate("sessions", "workspace", "trash")
         return {"ok": True, "kind": kind, "restored_to": path, "sessions": n}
     original = Path(side["original"])
@@ -548,13 +577,28 @@ def empty() -> int:
     return len(items)
 
 
+def _archived_owner(side: dict | None) -> bool:
+    """An attachments item (maxxing/attachments.py) of a session that is still archived (it can come back)."""
+    if not isinstance(side, dict) or side.get("kind") != "attachments" or not isinstance(side.get("sid"), str):
+        return False
+    from .sessions import store
+    try:
+        m = store.read_cached(side["sid"])
+    except Exception:                                   # noqa: BLE001 - a bad id: purged as any item
+        return False
+    return isinstance(m, dict) and bool(m.get("archived"))
+
+
 def purge_old(days: int = KEEP_DAYS) -> int:
     cutoff = time.time() - days * 86400
     n = 0
     for p in _entries():
         try:
-            at = _deleted_at(p, _side(p))
+            side = _side(p)
+            at = _deleted_at(p, side)
         except OSError:                                 # a broken link or an item removed meanwhile
+            continue
+        if at < cutoff and _archived_owner(side):       # the attachments of a session still archived: kept with it
             continue
         if at < cutoff:
             _remove(p)
@@ -570,7 +614,7 @@ def trash_session(sid: str, only_if=None) -> Path:
     from .sessions.service import _text
     meta = store.read(sid) or {}
     slug = re.sub(r"[^a-z0-9]+", "-", (_text(meta.get("title")) or "session").lower()).strip("-")[:40] or "session"
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = workspace_time.stamp()
     base = f"{stamp}-session-{slug}"
     dest, n = trash_dir() / base, 1
     # The name is reserved by creating its sidecar exclusively (as workspace.move_to_trash does): empty() or a second

@@ -18,13 +18,14 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .. import config
+from .. import config, workspace_time
 from . import ID_RE, MODES, OS_NAMES, OSES, DevicesError, clean_scope, harness_functions, home, kind_of
 
 log = logging.getLogger("maxxing.devices")
@@ -34,6 +35,7 @@ INVITE_KEEP = 24 * 3600              # an expired code still answers `expired` (
 CANDIDATE_TTL = 15 * 60
 MAX_INVITES = 10
 MAX_DEVICES = 30
+MAX_CAPS = 32                        # capabilities kept from a hello (Harness Link 0.4.0 on a Mac announces 17)
 MAX_ACTIONS = 500
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I: read on a phone, typed by hand
 CODE_LEN = 8
@@ -64,7 +66,7 @@ def normalize_code(code: str) -> str:
 
 def _keep_copy() -> None:
     path = _path()
-    dest = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}")
+    dest = path.with_name(f"{path.name}.damaged-{workspace_time.stamp()}-{time.monotonic_ns()}")
     try:
         shutil.copy2(path, dest)
         os.chmod(dest, 0o600)
@@ -198,7 +200,7 @@ def new_invite(os_name: str = "", url: str = "") -> dict:
         d = load()
         now = time.time()
         _prune(d, now)
-        live = [i for i in d["invites"] if now < _num(i.get("expires"))]
+        live = [i for i in d["invites"] if now < _num(i.get("expires")) and not i.get("used")]   # waiting
         if len(live) >= MAX_INVITES:
             raise DevicesError(429, "too_many", "Too many codes waiting: use one or wait 15 minutes")
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
@@ -259,7 +261,7 @@ def pair(code: str, info: dict, ip: str = "") -> dict:
             name = f"{base[:NAME_MAX - len(str(n)) - 1]} {n}"
         dev = {"id": did, "name": name, "os": os_name,
                "kind": kind_of(os_name), "arch": _text(info.get("arch"), 16), "version": _text(info.get("version"), 32),
-               "caps": [_text(c, 16) for c in (info.get("caps") or [])[:16] if isinstance(c, str)],
+               "caps": [_text(c, 16) for c in (info.get("caps") or [])[:MAX_CAPS] if isinstance(c, str)],
                "token_hash": _hash(token), "created": now, "last_seen": now, "confirmed": False,
                "mode": "control", "scope": ["*"], "screen": None, "note": "", "ip": _text(ip, 64)}
         d["devices"].append(dev)
@@ -371,7 +373,7 @@ def resolve(ref: str) -> dict | None:
 def public(dev: dict) -> dict:
     out = {k: dev.get(k) for k in ("id", "name", "os", "kind", "arch", "version", "created", "last_seen", "confirmed",
                                    "mode", "scope", "caps", "screen", "note", "ip", "display", "screens", "allow",
-                                   "models")}
+                                   "models", "modules")}
     out["functions"] = harness_functions(dev)
     out["os_name"] = OS_NAMES.get(str(dev.get("os")), str(dev.get("os") or ""))
     return out
@@ -385,6 +387,8 @@ def invites_public() -> list[dict]:
 
 # ---- actions log ---------------------------------------------------------------------------------------------------
 _alock = threading.Lock()
+ACTIONS_SLACK = 50                   # the log is appended to, and cut back to MAX_ACTIONS once it has this many more
+_acount: tuple[tuple, int] | None = None   # (signature of the log after our last write, its count of lines)
 SAFE_ARGS = ("x", "y", "x2", "y2", "w", "h", "dx", "dy", "button", "double", "keys", "app", "name", "screen", "element", "ms", "s",
              "command", "cwd", "src", "dest")
 
@@ -401,31 +405,76 @@ def log_action(device: str, tool: str, args: dict, ok: bool, ms: int, session: s
     p = home() / "actions.jsonl"
     try:
         with _alock:
-            # errors="replace": one bad byte must not stop the log for good (UnicodeDecodeError is a ValueError)
-            lines = [ln for ln in p.read_text(errors="replace").split("\n") if ln][-(MAX_ACTIONS - 1):] if p.exists() else []
-            fd, tmp = tempfile.mkstemp(prefix=".actions.", dir=p.parent)
-            try:
-                with os.fdopen(fd, "w") as f:
-                    f.write("\n".join(lines + [line]) + "\n")
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, p)
-            finally:
-                Path(tmp).unlink(missing_ok=True)
+            if not _append_action(p, line):
+                _rewrite_actions(p, line)
     except (OSError, ValueError):
         pass
 
 
+def _append_action(p: Path, line: str) -> bool:
+    """Add `line` at the end of the log when it is short enough (its count of lines known from our last write) ->
+    False when it must be rewritten instead (missing, not a plain file, unknown or too many lines)."""
+    global _acount
+    try:
+        fd = os.open(p, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    with os.fdopen(fd, "a+b") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        sig = (str(p), st.st_ino, st.st_size, st.st_mtime_ns)
+        if _acount is not None and _acount[0] == sig:
+            n = _acount[1]
+        else:                                          # written by another process, or not seen yet: counted once
+            f.seek(0)
+            n = sum(1 for ln in f.read().split(b"\n") if ln)
+        if n + 1 > MAX_ACTIONS + ACTIONS_SLACK:
+            return False
+        nl = b""
+        if st.st_size:
+            f.seek(-1, os.SEEK_END)
+            nl = b"" if f.read(1) == b"\n" else b"\n"   # a cut write (no final newline) stays a line of its own
+        f.write(nl + line.encode("utf-8") + b"\n")
+        f.flush()
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+        _acount = ((str(p), st.st_ino, st.st_size, st.st_mtime_ns), n + 1)
+    return True
+
+
+def _rewrite_actions(p: Path, line: str) -> None:
+    """The last MAX_ACTIONS lines of the log, `line` last, written whole (a new file, 0600, renamed over the log)."""
+    global _acount
+    # errors="replace": one bad byte must not stop the log for good (UnicodeDecodeError is a ValueError)
+    lines = [ln for ln in p.read_text(errors="replace").split("\n") if ln][-(MAX_ACTIONS - 1):] if p.exists() else []
+    fd, tmp = tempfile.mkstemp(prefix=".actions.", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(lines + [line]) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    st = os.stat(p)
+    _acount = ((str(p), st.st_ino, st.st_size, st.st_mtime_ns), len(lines) + 1)
+
+
 def actions(limit: int = 30, device: str | None = None) -> list[dict]:
+    """The last `limit` actions, the newest first: read from the end, only those lines decoded."""
     out: list[dict] = []
     try:
         # split on "\n" only: str.splitlines() also cuts on U+2028 and friends, which JSON keeps inside a string
-        for ln in (home() / "actions.jsonl").read_text(errors="replace").split("\n"):
-            try:
-                a = json.loads(ln)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(a, dict) and (device is None or a.get("device") == device):
-                out.append(a)
+        lines = (home() / "actions.jsonl").read_text(errors="replace").split("\n")
     except OSError:
-        pass
-    return list(reversed(out[-limit:]))
+        return out
+    for ln in reversed(lines):
+        if limit > 0 and len(out) >= limit:
+            break
+        try:
+            a = json.loads(ln)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(a, dict) and (device is None or a.get("device") == device):
+            out.append(a)
+    return out[:len(out) + limit] if limit < 0 else out    # as out[-limit:] of the old order for limit <= 0

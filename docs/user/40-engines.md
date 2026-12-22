@@ -50,6 +50,10 @@ Code runs on your Claude subscription, and also on OpenRouter models with an Ope
   and the Sandbox).
 - Unsure: stay on Claude Code. You can look at the other engines and switch back at any time.
 
+The sidebar and the Windows layout follow the focused session's engine and model. On a ChatGPT subscription, Codex shows the percentages used
+over five hours and a week when reported by a turn. Hover over the indicator for reset times. **Settings -> Usage** shows the same ChatGPT windows in their own card next to Claude's, and counts Codex's turns in the totals: on ChatGPT under **Subscription cost (OAuth)**, on an OpenAI key under **API cost (keys)**. For OpenRouter, the sidebar shows the key's remaining credit or spending, with a percentage when the key
+has a positive spending limit. DeepSeek shows its account balance when paid directly. Other API keys show the provider and model without a subscription percentage.
+
 ## What changes with a Beta engine
 
 The panel of Codex and OpenCode starts with the box **What changes with <engine>**. Each line is shown only when it
@@ -86,7 +90,7 @@ The same table as Settings -> Engine, from the capabilities Harness declares for
 | Models | its own list | any provider | its own list |
 | Effort levels | low, medium, high, xhigh, max | none | low, medium, high, xhigh |
 | Cost | in dollars | in dollars | estimated in dollars (list prices) |
-| Subscription usage limits | yes | no | no |
+| Subscription usage limits | yes | yes | no |
 | **In a conversation** | | | |
 | Continues the conversation | yes | yes | yes |
 | Steer (interrupt and redirect) | yes | yes | yes |
@@ -146,8 +150,8 @@ Shared by every engine:
   expired when another engine needs it, the server is skipped, the session is told, and Settings -> MCP shows **To
   reconnect for ...**: **Connect** signs in again, and every engine uses the new sign-in.
 - **Cost**: in dollars as the provider reports it; for Codex, estimated from its tokens at the public list prices.
-  An agent's daily budget needs a cost it can know: on a ChatGPT subscription (paid by the month) or with a model
-  that has no list price, a budget is refused with the reason.
+  Agents can use confirmed subscriptions without a per-turn price. A daily budget blocks unpriced API calls.
+  See [Switching engines](30-agents.md#switching-engines) for model choices and protections.
 - The **voice mode** (Settings -> Voice) talks through the active engine when you use a local voice.
 - Each provider has its own terms, prices and limits; free models are slower and less reliable. A model that is not
   good at using tools makes a poor coding agent: prefer the models made for agents.
@@ -175,7 +179,7 @@ Shared by every engine:
 
 The card **If the engine stops** (off by default: empty list) lists other engines, in order, that carry on a **scheduled
 job** or an **agent run** when its engine stops on its usage limit or an API error (overloaded, unreachable). Add an
-engine (and a model if you want one, such as Claude Code on Sonnet, or OpenCode with a local model), reorder, remove.
+engine (and a model if you want one, such as Claude Code on Sonnet, or OpenCode on an OpenRouter model), reorder, remove.
 The engine that takes over gets what was said so far and finishes the task, in the same session; a note says which
 engine took over and why, and the notifications feed records it. At most 4 engines; an engine already tried is never
 tried twice in the same run. When every engine stopped, the job's usual retries apply.

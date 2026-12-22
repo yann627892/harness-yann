@@ -5,11 +5,12 @@ import * as React from 'react'
 import { useNavigate } from 'react-router'
 import { ArrowUpRight, Bell, Check, CheckCheck, CheckCircle2, CircleAlert, Eye, Info, MoreHorizontal, Settings2, Trash2, TriangleAlert, X } from 'lucide-react'
 import { feedReadUpto, useAgentReviews, useDeleteFeedEvent, useFeed, useFeedAct, useMarkFeedRead } from '@/lib/queries'
-import { ReviewCard } from '@/features/agents/review'
 import type { FeedAction, FeedEvent, FeedLevel } from '@/lib/types'
 import { fmtRelative } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useLang, useT } from '@/i18n'
+
+const ReviewCard = React.lazy(() => import('@/features/agents/review').then((m) => ({ default: m.ReviewCard })))
 import {
   Button,
   CountBadge,
@@ -85,7 +86,13 @@ function FeedReview({ ev, onOpen, compact }: { ev: FeedEvent; onOpen: () => void
   const { data } = useAgentReviews(ev.agent || null, !ev.resolved)
   const r = data?.find((x) => x.id === id)
   if (ev.resolved || !ev.agent || !r || r.status !== 'pending') return <FeedActions ev={ev} onOpen={onOpen} />
-  return <ReviewCard path={ev.agent} r={r} compact={compact} showQuestion={false} />
+  // the card (its files come with the conversation's components) loads only for a review still waiting; meanwhile the
+  // event's own buttons answer it
+  return (
+    <React.Suspense fallback={<FeedActions ev={ev} onOpen={onOpen} />}>
+      <ReviewCard path={ev.agent} r={r} compact={compact} showQuestion={false} />
+    </React.Suspense>
+  )
 }
 
 /** `compact`: the dashboard panel; `roomy`: a row of the Notifications page (in a day's card), its text folded to three
@@ -131,8 +138,8 @@ export function FeedItem({ ev, compact, roomy }: { ev: FeedEvent; compact?: bool
       ) : (
         <L.icon className={cn('mt-0.5 size-4 shrink-0', L.cls)} />
       )}
-      <div className="grid min-w-0 flex-1 gap-1.5">
-        <button type="button" onClick={open} className="grid min-w-0 gap-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] gap-1.5">
+        <button type="button" onClick={open} className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className={cn('flex min-w-0 items-center gap-1.5 leading-snug', roomy ? 'text-sm' : 'text-[13px]', !ev.read && 'font-medium')}>
             <span className={cn('[overflow-wrap:anywhere]', compact ? 'line-clamp-1' : 'line-clamp-2')}>
               <Sensitive length={12}>{ev.title}</Sensitive>

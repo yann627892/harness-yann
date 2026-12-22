@@ -136,3 +136,78 @@ def test_basic_and_password_rules_leave_plain_text_alone():
     assert logs.redact("password=secret") == "password=<redacted>"
     assert logs.redact("{'password': 'hunter2'}") == "{'password': '<redacted>'}"
     assert logs.redact('"client_secret":"abc123"') == '"client_secret":"<redacted>"'
+
+
+def test_basic_unpadded_base64_is_redacted():
+    # base64 without its "=" padding (user:passw0rd1): many clients and logs drop it
+    assert logs.redact("Authorization: Basic dXNlcjpwYXNzdzByZDE") == "Authorization: Basic <redacted>"
+    assert logs.redact("Authorization: Basic dXNlcjpzM2NyM3QtcGFzcw") == "Authorization: Basic <redacted>"
+
+
+def test_password_names_with_a_prefix_are_redacted():
+    # env dumps and docker compose config: the name ends in _PASSWORD / _CLIENT_SECRET
+    for raw in ("DB_PASSWORD=fake-Value-123", "POSTGRES_PASSWORD=fake-Value-123", '{"db_password": "fake-Value-123"}',
+                "OAUTH_CLIENT_SECRET=fake-Value-123", "MYSQL_ROOT_PASSWD=fake-Value-123"):
+        assert "fake-Value-123" not in logs.redact(raw), raw
+    assert logs.redact("DB_PASSWORD=x") == "DB_PASSWORD=<redacted>"
+    for plain in ("PASSWORD_FILE=/run/secrets/db", "mypassword=reset", "db_password: required"):
+        assert logs.redact(plain) == plain, plain
+
+
+def test_url_password_without_a_user_is_redacted():
+    assert logs.redact("REDIS_URL=redis://:fake-Pass-123@redis:6379/0") == "REDIS_URL=redis://:<redacted>@redis:6379/0"
+    for plain in ("http://:8080/x", "see https://host:8443/a@b", "ws://:9000"):
+        assert logs.redact(plain) == plain, plain
+
+
+def test_url_password_holding_an_at_sign_is_redacted():
+    assert logs.redact("postgres://u:p@ss-fake-Pass@db/x") == "postgres://u:<redacted>@db/x"
+    assert logs.redact("postgres://u:fake@db/x mail me@example.com") == "postgres://u:<redacted>@db/x mail me@example.com"
+    import time
+    for text in ("a://:" + "@" * 200_000, "a://:" + "x" * 200_000, "a://u:x@" * 50_000):
+        t = time.perf_counter()
+        logs.redact(text)
+        assert time.perf_counter() - t < 2
+
+
+def test_tokens_in_query_strings_and_api_key_headers_are_redacted():
+    secret = "fake-Token-0123456789"
+    for raw in (f"GET /x?access_token={secret} HTTP/1.1", f"https://h/api?token={secret}#top",
+                f"https://h/api?a=1&api_key={secret}&b=2", f"https://h/v1?key={secret}",
+                f"Authorization: Token {secret}", f"X-Api-Key: {secret}", f'{{"x-api-key": "{secret}"}}'):
+        assert secret not in logs.redact(raw), raw
+    assert logs.redact(f"https://h/api?a=1&api_key={secret}&b=2") == "https://h/api?a=1&api_key=<redacted>&b=2"
+    for plain in ("https://h/search?q=token&page=2", "the token expired", "api key: missing", "?monkey=1",
+                  "GET /x?key=[hidden]&v=1", "GET /x?key=<redacted>"):
+        assert logs.redact(plain) == plain, plain
+
+
+def test_quoted_and_escaped_passwords_are_redacted_in_full():
+    import json
+    assert logs.redact('password="fake secret value"') == 'password="<redacted>"'
+    assert logs.redact('{"password":"ab\\"fake-Pass-123", "user": "bob"}') == '{"password":"<redacted>", "user": "bob"}'
+    twice = json.dumps(json.dumps({"password": "fake-Pass-123", "user": "bob"}))
+    assert "fake-Pass-123" not in logs.redact(twice) and "bob" in logs.redact(twice)
+    assert logs.redact(twice) == twice.replace("fake-Pass-123", "<redacted>")
+    assert logs.redact("{'password': 'it is fake'}") == "{'password': '<redacted>'}"
+
+
+def test_postgres_and_mysql_password_variables_are_redacted():
+    for raw in ("PGPASSWORD=hunter2secret psql -h db", "MYSQL_PWD=hunter2secret mysql -h db",
+                '{"PGPASSWORD": "hunter2secret"}', "export MYSQL_PWD='hunter2secret'"):
+        assert "hunter2" not in logs.redact(raw), raw
+    for plain in ("PWD=/root/dev", "OLDPWD=/tmp", "mypassword=reset"):
+        assert logs.redact(plain) == plain, plain
+
+
+def test_generic_key_names_and_more_token_prefixes_are_redacted():
+    secret = "a8f3c9d1e2b4f6a7c8d9"
+    for raw in (f'{{"api_key": "{secret}"}}', f'"token":"{secret}"', f'{{"secret": "{secret}"}}',
+                f"X-Goog-Api-Key: {secret}", f"OPENAI_API_KEY={secret}", f"GET /x?api%5Fkey={secret}",
+                f'{{\\"access_token\\": \\"{secret}\\"}}', f"glpat-{secret}", f"npm_{secret}{secret}",
+                f"xapp-1-A0123-{secret}"):
+        assert secret not in logs.redact(raw), raw
+    assert logs.redact(f'{{"api_key": "{secret}"}}') == '{"api_key": "<redacted>"}'
+    for plain in ("the token expired", "api key: missing", "token: short", '{"token_count": 1234567890123456789}',
+                  "mytoken=a8f3c9d1e2b4f6a7c8d9", "secret: none"):
+        assert logs.redact(plain) == plain, plain

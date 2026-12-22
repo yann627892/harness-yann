@@ -27,8 +27,8 @@ import { cn } from '@/lib/utils'
 import { TouchSessionsButton } from '@/components/shell/TouchNav'
 import { Logo } from '@/components/shell/Logo'
 import { useQueryClient } from '@tanstack/react-query'
-import { costTip, useCostIsBilled, useResultLine } from './resultLine'
-import { loadGroups, useT, withGroups } from '@/i18n'
+import { costTip, ResultFactsProvider, useCostIsBilled, useResultLine } from './resultLine'
+import { loadGroups, useT, withGroups, type TKey } from '@/i18n'
 import {
   useClaudeStatus,
   useClearQueue,
@@ -48,7 +48,6 @@ import {
   useStopSession,
   useTelegram,
   useWorkspace,
-  uploadAttachment,
   sessionsQuery,
   useSessionEngine,
 } from '@/lib/queries'
@@ -423,8 +422,8 @@ function DragGrip({ colKey }: { colKey: string }) {
 // Memo: a column re-renders when it gains or loses the focus (and on every session poll); its thread only when its own
 // props change (callbacks below are stable per session).
 const LiveThread = React.memo(
-  React.forwardRef<ThreadHandle, Omit<React.ComponentProps<typeof Thread>, 'log'> & { sid: string }>(function LiveThread({ sid, ...props }, ref) {
-    return <Thread ref={ref} log={useSessionLog(sid, false)} {...props} />
+  React.forwardRef<ThreadHandle, Omit<React.ComponentProps<typeof Thread>, 'log'> & { sid: string; hidden?: boolean }>(function LiveThread({ sid, hidden, ...props }, ref) {
+    return <Thread ref={ref} log={useSessionLog(sid, false, !hidden)} {...props} />
   }),
 )
 
@@ -469,7 +468,10 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
   })
   const t = useT()
   const navigate = useNavigate()
-  const { data: session, isError, error } = useSessionSeeded(sid)
+  // A hidden tab neither refetches its session on each change nor loads its thread: both come when it is shown (the
+  // stream resumes from the last event). Without any cached copy (not in a list), it still asks once.
+  const hiddenTab = !!place?.hidden
+  const { data: session, isError, error } = useSessionSeeded(sid, !hiddenTab)
   const deleted = useLogSelect(sid, (st) => st.deleted)
   const pending = usePendingFor(sid)
   const { data: ws } = useWorkspace()
@@ -596,16 +598,17 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
     if (session) trimQueued(sid, session.queue)
   }, [session?.queue, sid, trimQueued]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const onSend = async (text: string, attachments: string[], clientId?: string, named?: SentMention[], call?: string) => {
+  // `voice`: the voice message of the box (uploaded), sent with the message - the server transcribes it.
+  const onSend = async (text: string, attachments: string[], clientId?: string, named?: SentMention[], voice?: string, call?: string) => {
     if (!(await engineSettled(sid))) return false // the engine picked just before was refused: the message stays
     const add = usePending.getState().add
     const remove = usePending.getState().remove
     const mentions = named?.map((m) => ({ kind: m.kind, ref: m.ref }))
-    const lid = add(sid, { text, attachments, queued: running, mentions: named, cid: clientId })
+    const lid = add(sid, { text, attachments, queued: running, mentions: named, cid: clientId, ...(voice ? { voice: [voice] } : {}) })
     thread.current?.scrollToBottom()
     notifySent(sid)
     try {
-      const r = await send.mutateAsync({ id: sid, text, attachments, client_id: clientId, mentions, ...(call ? { call } : {}) })
+      const r = await send.mutateAsync({ id: sid, text, attachments, client_id: clientId, mentions, ...(voice ? { voice } : {}), ...(call ? { call } : {}) })
       // in place: the live stream may have settled it already, it must not come back
       if (r.queued !== running) usePending.getState().setQueued(sid, lid, r.queued)
       return true
@@ -644,25 +647,6 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
     },
     [sid],
   )
-
-  // Voice message sent directly: an optimistic voice bubble while the recording uploads, then sent with `voice`.
-  const onSendVoice = async (file: File) => {
-    if (!(await engineSettled(sid))) return false
-    const { add, remove } = usePending.getState()
-    const lid = add(sid, { text: '', attachments: [], queued: running, voice: true })
-    thread.current?.scrollToBottom()
-    try {
-      const up = await uploadAttachment(path, file)
-      const r = await send.mutateAsync({ id: sid, text: '', voice: up.path })
-      // in place: the live stream may have settled it already, it must not come back
-      if (r.queued !== running) usePending.getState().setQueued(sid, lid, r.queued)
-      return true
-    } catch (e) {
-      remove(sid, lid)
-      toast.error(errorMessage(e))
-      return false
-    }
-  }
 
   // mutateAsync: the follow-up runs even if the column is gone by then (another page)
   const onStop = () =>
@@ -891,7 +875,7 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
             </Button>
           </div>
         )}
-        <ItemContext.Provider value={React.useMemo(() => ({ filesRoot: settings?.files_root || null, models: claude?.models, running, tz: settings?.timezone, topicDir: dir, wsRoot: ws?.root || null, sid, path }), [settings?.files_root, settings?.timezone, claude?.models, running, dir, ws?.root, sid, path])}>
+        <ItemContext.Provider value={React.useMemo(() => ({ filesRoot: settings?.files_root || null, models: claude?.models, running, known: !!session, tz: settings?.timezone, topicDir: dir, wsRoot: ws?.root || null, sid, path }), [settings?.files_root, settings?.timezone, claude?.models, running, !!session, dir, ws?.root, sid, path])}>
           {notFound ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
               {t('sessions.deleted')}
@@ -901,7 +885,9 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
             </div>
           ) : (
             <CutContext.Provider value={cut}>
-              <LiveThread ref={thread} sid={sid} session={session} pending={pending} onRetry={onRetry} onLoadEarlier={onLoadEarlier} onEdit={onEdit} onFork={path && !own ? onFork : undefined} />
+              <ResultFactsProvider engine={session?.engine}>
+                <LiveThread ref={thread} sid={sid} hidden={hiddenTab} session={session} pending={pending} onRetry={onRetry} onLoadEarlier={onLoadEarlier} onEdit={onEdit} onFork={path && !own ? onFork : undefined} />
+              </ResultFactsProvider>
             </CutContext.Provider>
           )}
         </ItemContext.Provider>
@@ -1031,7 +1017,7 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
             clearingQueue={clearQueue.isPending}
             onSend={onSend}
             checkSent={checkSent}
-            onSendVoice={onSendVoice}
+            voiceMessages
             onStop={onStop}
             stopping={stop.isPending}
             autoFocus={variant !== 'mobile' && !background}
@@ -1041,7 +1027,7 @@ export function SessionColumn({ col, sid, variant, index, count, place, agentRun
                   <ModelPicker chosen={session.model} chosenProvider={session.provider} real={session.real_model} contextTokens={session.context_tokens} onChange={actions.model} effort={session.effort || ''} onEffort={actions.effort} engine={session.engine_choice || ''} onEngine={actions.engine} lastEngine={session.engine} />
                   <CompactGauge tokens={session.context_tokens} window={session.context_window} model={session.model} realModel={session.real_model} setting={session.compact_tokens} />
                   {session.plan_mode && <PlanChip session={session} />}
-                  <VoiceCall sid={sid} running={running} queueCount={session.queue || 0} onSend={(text, atts, call) => onSend(text, atts, undefined, undefined, call)} onStop={onStop} />
+                  <VoiceCall sid={sid} running={running} queueCount={session.queue || 0} onSend={(text, atts, call) => onSend(text, atts, undefined, undefined, undefined, call)} onStop={onStop} />
                 </>
               ) : (
                 <Skeleton className="h-6 w-24" />
@@ -1272,9 +1258,11 @@ function MoveSessionPicker({ session, rootLabel, locked }: { session: Session; r
   const topic = m?.[2] ? project?.topics.find((tp) => tp.name === m[2]) : undefined
   const agent = m?.[3] ? findAgent(ws, session.path) : undefined
   // Topics only: an agent's folder is the agent's (its runs live on the Agents page).
-  const options = placeOptions(ws, false, (l) => mask(l, 10))
+  // built when the picker opens (Combobox calls it then), not on every header render
+  const options = () => placeOptions(ws, false, (l) => mask(l, 10))
   const busy = !!locked || session.state === 'running' || session.queue > 0
-  const hint = t(locked ? 'sessions.move.agentRun' : busy ? 'sessions.move.busy' : 'where.move')
+  // the key, translated in the tooltip (the `where` texts load on its first hover, not with the header)
+  const hint: TKey = locked ? 'sessions.move.agentRun' : busy ? 'sessions.move.busy' : 'where.move'
   const label = m ? (
     <>
       <WhereBadge kind="project" name={m[1]} description={project?.description} dir={absTopicDir(ws, `projects/${m[1]}`)} hint={hint}>
@@ -1339,13 +1327,15 @@ function MoveSessionPicker({ session, rootLabel, locked }: { session: Session; r
   )
 }
 
+const warmWhere = () => void loadGroups(['where'])
+
 /** One part of the session's place (project or topic) as a badge; hovering it explains what it is. */
-function WhereBadge({ kind, name, description, dir, hint, children }: { kind: 'project' | 'topic' | 'agent'; name: string; description?: string; dir?: string | null; hint: string; children?: React.ReactNode }) {
+function WhereBadge({ kind, name, description, dir, hint, children }: { kind: 'project' | 'topic' | 'agent'; name: string; description?: string; dir?: string | null; hint: TKey; children?: React.ReactNode }) {
   const t = useT()
   return (
     <TooltipRoot delayDuration={350}>
       <TooltipTrigger asChild>
-        <span className="inline-flex h-[18px] min-w-0 items-center gap-1 rounded-md border bg-muted px-1.5 text-[11px] font-medium text-foreground/80 max-md:h-5 max-md:text-xs" data-testid={`where-${kind}`}>
+        <span onPointerEnter={warmWhere} onFocus={warmWhere} className="inline-flex h-[18px] min-w-0 items-center gap-1 rounded-md border bg-muted px-1.5 text-[11px] font-medium text-foreground/80 max-md:h-5 max-md:text-xs" data-testid={`where-${kind}`}>
           {children}
           <span className="truncate"><Sensitive length={8}>{name}</Sensitive></span>
         </span>
@@ -1361,7 +1351,7 @@ function WhereBadge({ kind, name, description, dir, hint, children }: { kind: 'p
         {description && <span className="mt-0.5 block text-xs text-muted-foreground"><Sensitive length={20}>{description.replace(/[*`_]+/g, '')}</Sensitive></span>}
         <span className="mt-2 block text-xs leading-relaxed">{t(kind === 'project' ? 'where.projectHelp' : kind === 'agent' ? 'where.agentHelp' : 'where.topicHelp')}</span>
         {dir && <span className="mt-2 block truncate font-mono text-[11px] text-muted-foreground"><Sensitive length={16}>{dir}</Sensitive></span>}
-        <span className="mt-2 block border-t pt-2 text-[11px] text-muted-foreground">{hint}</span>
+        <span className="mt-2 block border-t pt-2 text-[11px] text-muted-foreground">{t(hint)}</span>
       </TooltipContent>
     </TooltipRoot>
   )
@@ -1397,8 +1387,8 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
   const made = React.useRef<string | null>(null)
   const toMade = async (sid: string, text: string, attachments: string[], extra: { client_id?: string; voice?: string }) => {
     const { add, remove } = usePending.getState()
-    const voice = extra.voice ? { voice: true } : {}
-    const lid = add(sid, { text, attachments, queued: true, ...voice })
+    const voice = extra.voice ? { voice: [extra.voice] } : {}
+    const lid = add(sid, { text, attachments, queued: true, cid: extra.client_id, ...voice })
     try {
       const r = await send.mutateAsync({ id: sid, text, attachments, ...extra })
       if (!r.queued) usePending.getState().setQueued(sid, lid, false) // in place: it may be settled already
@@ -1436,20 +1426,11 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
       return false
     }
   }
-  const onSend = async (text: string, attachments: string[], clientId?: string) => {
-    if (made.current) return toMade(made.current, text, attachments, { client_id: clientId })
-    return start({ message: text, client_id: clientId, attachments }, { text, attachments, queued: false })
-  }
-  const onSendVoice = async (file: File) => {
-    let voice: string
-    try {
-      voice = (await uploadAttachment(col.path, file)).path
-    } catch (e) {
-      toast.error(errorMessage(e))
-      return false
-    }
-    if (made.current) return toMade(made.current, '', [], { voice })
-    return start({ voice }, { text: '', attachments: [], queued: false, voice: true })
+  // `voice`: the voice message of the box (uploaded): the session starts with it (transcribed by the server)
+  const onSend = async (text: string, attachments: string[], clientId?: string, _named?: SentMention[], voice?: string) => {
+    const v = voice ? { voice } : {}
+    if (made.current) return toMade(made.current, text, attachments, { client_id: clientId, ...v })
+    return start({ ...(text || !voice ? { message: text } : {}), client_id: clientId, attachments, ...v }, { text, attachments, queued: false, cid: clientId, ...(voice ? { voice: [voice] } : {}) })
   }
 
   // The first message was being sent when the page went away: if the server made the session (its first message,
@@ -1547,7 +1528,7 @@ export function NewSessionColumn({ col, variant, index, count, place }: { col: E
           disabledReason={!valid ? t('sessions.new.pickTopic') : engineAuthReason(t, eng.caps, claude)}
           onSend={onSend}
           checkSent={checkSent}
-          onSendVoice={onSendVoice}
+          voiceMessages
           autoFocus={variant !== 'mobile'}
           placeholder={planMode ? t('plan.placeholder') : t('sessions.new.placeholder')}
           toolbar={

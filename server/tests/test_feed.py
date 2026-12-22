@@ -394,7 +394,7 @@ def test_the_alert_of_the_same_group_is_found_through_its_index(client, mx):
     feed.post("one", "", "error", "crons", group="job:a")
     with feed._conn() as c:
         plan = " ".join(r[-1] for r in c.execute(
-            "EXPLAIN QUERY PLAN SELECT * FROM events WHERE source=? AND grp=? AND read=0 AND level=? AND at>? "
+            "EXPLAIN QUERY PLAN SELECT * FROM events WHERE source=? AND grp=? AND read=0 AND level=? AND +at>? "
             "AND resolved IS NULL ORDER BY id DESC LIMIT 1", ("crons", "job:a", "error", 0)))
         assert "events_grp" in plan and "TEMP B-TREE" not in plan, plan
 
@@ -543,6 +543,37 @@ def test_upto_marks_a_grouped_event_bumped_after_the_page_loaded(client):
     assert not feed.get(ida)["read"]                                         # the repeat never seen stays unread
 
 
+def test_mark_all_as_read_reaches_a_grouped_alert_repeated_before_the_page_loaded(mx):
+    # the repeat keeps its old id with the newest date: the page must show it, or upto_at leaves it unread
+    alert = feed.post("Disk full", level="warning", source="system", group="disk", notify=False)
+    for i in range(30):
+        feed.post(f"sale {i}", source="shop", notify=False)
+    time.sleep(0.01)
+    feed.post("Disk full", level="warning", source="system", group="disk", notify=False)
+    shown = feed.list_events(limit=30)["events"]
+    assert shown[0]["id"] == alert["id"]                                     # newest date first
+    upto, upto_at = max(e["id"] for e in shown), max(e["at"] for e in shown)
+    assert feed.mark_read(everything=True, upto=upto, upto_at=upto_at) == 0
+
+
+def test_pages_follow_the_date_order_without_gaps_or_repeats(mx):
+    alert = feed.post("Disk full", level="warning", source="system", group="disk", notify=False)
+    for i in range(7):
+        feed.post(f"sale {i}", source="shop", notify=False)
+    time.sleep(0.01)
+    feed.post("Disk full", level="warning", source="system", group="disk", notify=False)
+    seen, before = [], None
+    while True:
+        page = feed.list_events(limit=3, before=before)
+        seen += [e["id"] for e in page["events"]]
+        if not page["more"]:
+            break
+        before = page["events"][-1]["id"]
+    assert len(seen) == len(set(seen)) == 8 and seen[0] == alert["id"]
+    ats = [feed.get(i)["at"] for i in seen]
+    assert ats == sorted(ats, reverse=True)
+
+
 def test_dedupe_key_folded_into_a_group_is_kept(mx):
     # a script reposting the same orders each run: a key that only grew a group row must not grow it again
     assert feed.post("Order 1", source="shop", dedupe="o1", group="orders", notify=False)
@@ -552,3 +583,165 @@ def test_dedupe_key_folded_into_a_group_is_kept(mx):
     assert feed.post("Order 2", source="shop", dedupe="o2", notify=False) is None     # without the group too
     assert feed.post("Order 2", source="other", dedupe="o2", group="orders", notify=False)   # per source
     assert [e["count"] for e in feed.list_events(source="shop")["events"]] == [2]
+
+
+def test_same_group_posted_by_several_processes_is_one_row(mx):
+    """The server, `maxxing feed` and the crons post the same grouped alert at once: one row "x N", not one each."""
+    import os
+    import subprocess
+    import sys
+    feed.list_events()                                   # the base exists before the race
+    start = time.time() + 2
+    code = ("import time\nfrom maxxing import feed\n"
+            f"time.sleep(max(0, {start} - time.time()))\n"
+            "for _ in range(20):\n"
+            "    feed.post('Job failed', level='error', source='crons', group='job-y', notify=False)\n")
+    env = {**os.environ, "MAXXING_STATE": str(mx["state"])}
+    procs = [subprocess.Popen([sys.executable, "-c", code], env=env, cwd=Path(feed.__file__).parent.parent)
+             for _ in range(4)]
+    assert all(p.wait(60) == 0 for p in procs)
+    c = sqlite3.connect(feed.db_path())
+    rows = c.execute("SELECT id, count FROM events WHERE grp='job-y'").fetchall()
+    c.close()
+    assert len(rows) == 1 and rows[0][1] == 80, rows
+
+
+def test_event_posted_after_the_clock_stepped_back_is_first_and_marked_read(mx, monkeypatch):
+    for i in range(5):
+        feed.post(f"sale {i}", source="shop", notify=False)
+    real = time.time
+    monkeypatch.setattr(feed.time, "time", lambda: real() - 120)     # NTP steps the clock back 2 min
+    late = feed.post("Backup failed", level="error", source="system", notify=False)
+    monkeypatch.setattr(feed.time, "time", real)
+    shown = feed.list_events(limit=3)["events"]
+    assert shown[0]["id"] == late["id"]
+    assert feed.mark_read(everything=True, upto=max(e["id"] for e in shown),
+                          upto_at=max(e["at"] for e in shown)) == 0
+
+
+def test_repeat_after_the_clock_stepped_back_is_not_read_away_by_mark_all(mx, monkeypatch):
+    """Dated like the newest event shown, a repeat never seen would fall under upto_at: it is dated strictly after."""
+    alert = feed.post("Job failed", level="error", source="crons", group="job", notify=False)
+    time.sleep(0.01)
+    feed.post("sale", source="shop", notify=False)
+    shown = feed.list_events()["events"]
+    upto, upto_at = max(e["id"] for e in shown), max(e["at"] for e in shown)
+    real = time.time
+    monkeypatch.setattr(feed.time, "time", lambda: real() - 120)     # NTP steps the clock back 2 min
+    rep = feed.post("Job failed again", level="error", source="crons", group="job", notify=False)
+    monkeypatch.setattr(feed.time, "time", real)
+    assert rep["id"] == alert["id"] and rep["count"] == 2 and rep["at"] > upto_at
+    assert feed.mark_read(everything=True, upto=upto, upto_at=upto_at) == 1
+    assert not feed.get(alert["id"])["read"]
+
+
+def test_one_event_dated_far_ahead_does_not_freeze_the_later_dates(mx, monkeypatch):
+    """Clock a year ahead for one post (wrong at boot, then fixed): the next events keep the real clock, and a failure
+    3 days after the last one of its group is a new alert, not folded into it as "x2"."""
+    real = time.time
+    monkeypatch.setattr(feed.time, "time", lambda: real() + 365 * 86400)
+    feed.post("Booted", source="system", notify=False)
+    monkeypatch.setattr(feed.time, "time", real)
+    first = feed.post("Backup failed", level="error", source="crons", group="backup", notify=False)
+    assert abs(first["at"] - real()) < 60
+    monkeypatch.setattr(feed.time, "time", lambda: real() + 3 * 86400)
+    later = feed.post("Backup failed", level="error", source="crons", group="backup", notify=False)
+    assert later["id"] != first["id"] and later["count"] == 1
+
+
+def test_feed_filtered_by_source_is_read_in_index_order(mx):
+    """A source with 200,000 events: each page of its filter must not sort the whole source (USE TEMP B-TREE)."""
+    feed.post("first", source="shop", notify=False)
+    seen = []
+    real = feed._conn
+
+    def tracing():
+        c = real()
+        c.set_trace_callback(seen.append)
+        return c
+    feed._conn = tracing
+    try:
+        first = feed.list_events(source="shop")["events"]
+        feed.list_events(source="shop", before=first[-1]["id"])
+        feed.mark_read(source="shop", upto=first[0]["id"], upto_at=first[0]["at"])
+    finally:
+        feed._conn = real
+    queries = [q for q in seen if q.startswith("SELECT * FROM events WHERE") and "source='shop'" in q]
+    assert len(queries) == 2
+    c = sqlite3.connect(feed.db_path())
+    for q in queries:
+        plan = " ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN " + q))
+        assert "TEMP B-TREE" not in plan, plan
+    # Mark all as read of the source still goes through its unread ones, not the whole source by date
+    marks = [q for q in seen if q.startswith("UPDATE events SET read=1")]
+    assert len(marks) == 1
+    plan = " ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN " + marks[0]))
+    assert "events_src " in plan + " ", plan
+    c.close()
+
+
+def test_load_more_reads_the_unfiltered_feed_in_index_order(mx, monkeypatch):
+    """Keep the bound parameters: replaying a trace with literal dates can hide the sort."""
+    first = feed.post("first", notify=False)
+    last = feed.post("last", notify=False)
+    assert first and last
+    plans = []
+
+    class Capture(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.startswith("SELECT * FROM events WHERE"):
+                rows = super().execute("EXPLAIN QUERY PLAN " + sql, parameters)
+                plans.append(" ".join(row[3] for row in rows))
+            return super().execute(sql, parameters)
+
+    c = sqlite3.connect(feed.db_path(), factory=Capture)
+    c.row_factory = sqlite3.Row
+    try:
+        # Split two notifications with the same date across pages: the lower id belongs on page two.
+        c.execute("UPDATE events SET at=? WHERE id=?", (last["at"], first["id"]))
+        c.commit()
+        monkeypatch.setattr(feed, "_conn", lambda: c)
+        page = feed.list_events(before=last["id"], before_at=last["at"], limit=1)
+        assert [e["id"] for e in page["events"]] == [first["id"]]
+        assert len(plans) == 1
+        assert "TEMP B-TREE" not in plans[0], plans[0]
+    finally:
+        c.close()
+
+
+def test_load_more_cursor_keeps_the_date_shown_when_its_alert_repeats(client, mx):
+    """The last alert of page 1 repeated before Load more: page 2 must go on after it, not start page 1 again."""
+    for i in range(3):
+        feed.post(f"sale {i}", source="shop", notify=False)
+    g = feed.post("Disk full", level="warning", source="system", group="disk", notify=False)
+    time.sleep(0.01)
+    for i in range(3, 5):
+        feed.post(f"sale {i}", source="shop", notify=False)
+    p1 = client.get("/api/feed", params={"limit": 3}).json()["events"]
+    last = p1[-1]
+    assert last["id"] == g["id"]
+    time.sleep(0.01)
+    feed.post("Disk full", level="warning", source="system", group="disk", notify=False)   # repeats meanwhile
+    p2 = client.get("/api/feed", params={"limit": 3, "before": last["id"], "before_at": repr(last["at"])}).json()
+    assert {e["id"] for e in p1}.isdisjoint(e["id"] for e in p2["events"])
+    assert [e["title"] for e in p2["events"]] == ["sale 2", "sale 1", "sale 0"]
+    # an older client sends the id alone: still accepted
+    old = client.get("/api/feed", params={"limit": 3, "before": p2["events"][0]["id"]}).json()["events"]
+    assert [e["title"] for e in old] == ["sale 1", "sale 0"]
+
+
+def test_mark_all_read_reads_the_open_alerts_at_once(mx, monkeypatch):
+    """Mark all as read with many open alerts: not one connection and one settings read per alert (3,000 = 4 s)."""
+    for i in range(30):
+        feed.post(f"Request {i}", source="agents", ref=f"x:{i}", actions=[{"id": "ok"}], notify=False)
+    calls = {"get": 0, "settings": 0}
+    real_get, real_settings = feed.get, feed.settings
+    monkeypatch.setattr(feed, "get", lambda i: calls.__setitem__("get", calls["get"] + 1) or real_get(i))
+    monkeypatch.setattr(feed, "settings", lambda: calls.__setitem__("settings", calls["settings"] + 1)
+                        or real_settings())
+    out = []
+    monkeypatch.setattr(feed, "_alert_out", lambda ev, new, s=None: out.append(ev) or True)
+    assert feed.mark_read(everything=True) == 0
+    assert sorted(e["title"] for e in out) == sorted(f"Request {i}" for i in range(30))
+    assert all(e["read"] == 1 for e in out)
+    assert calls["get"] == 0 and calls["settings"] <= 1, calls

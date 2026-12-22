@@ -50,6 +50,7 @@ import html as htmllib
 import json
 import logging
 import mimetypes
+import os
 import re
 import time
 from pathlib import Path
@@ -239,6 +240,7 @@ class MatrixChannel(Channel):
     def __init__(self, core: Any):
         super().__init__(core)
         self._http: httpx.AsyncClient | None = None
+        self._space_seen: tuple[tuple[int, int, int], dict] | None = None   # (file signature, its "space")
         self._task: asyncio.Task | None = None
         self._stopping = False
         self._synced = False
@@ -246,6 +248,7 @@ class MatrixChannel(Channel):
         self._seen_at = 0.0
         self._base = ""
         self._since: str | None = None                # next_batch, read from the store once
+        self._damaged = ""                            # matrix.json cannot be written (StateUnreadable)
         self._txn = 0
         self.me = ""
         self.my_name = ""
@@ -397,13 +400,13 @@ class MatrixChannel(Channel):
                 self._base = str(st["base"])
             elif hs:
                 self._base = await self._discover(hs)
-                await asyncio.to_thread(store.change, CID, lambda d: d.update({"hs": hs, "base": self._base}))
+                await asyncio.to_thread(self._save, lambda d: d.update({"hs": hs, "base": self._base}))
             else:
                 raise ChannelError("Matrix is not set up (no homeserver)", "not_configured")
         return self._base
 
     async def _call(self, method: str, path: str, *, body: Any = None, params: dict | None = None,
-                    content: bytes | None = None, headers: dict | None = None, base: str | None = None,
+                    content: bytes | net.FileBody | None = None, headers: dict | None = None, base: str | None = None,
                     token: str | None = None, auth: bool = True, timeout: float | None = None) -> dict:
         """One request. A Matrix error -> ChannelError(code = errcode); M_LIMIT_EXCEEDED / 429 waits retry_after_ms
         (RATE_TRIES times at most); network errors -> code "network"."""
@@ -460,6 +463,17 @@ class MatrixChannel(Channel):
                 await self._http.aclose()
             self._http = None
 
+    def _save(self, fn: Any) -> Any:
+        """store.change that never stops receiving: with a damaged matrix.json (kept as it is) the values stay in
+        memory, None is returned and the health names the file until a write works again."""
+        try:
+            out = store.change(CID, fn)
+        except store.StateUnreadable as e:
+            self._damaged = str(e)
+            return None
+        self._damaged = ""
+        return out
+
     def health(self) -> dict:
         return {"ok": self._synced and not self._error, "error": self._error, "seen": self._seen_at}
 
@@ -480,9 +494,9 @@ class MatrixChannel(Channel):
                                 timeout=SYNC_TIMEOUT_MS / 1000 + 30)
         nb = str(data.get("next_batch") or "")
         if nb and nb != since:
-            await asyncio.to_thread(store.change, CID, lambda d: d.__setitem__("since", nb))
-            self._since = nb
-        self._synced, self._error = True, ""
+            await asyncio.to_thread(self._save, lambda d: d.__setitem__("since", nb))
+            self._since = nb                              # kept in memory when matrix.json cannot be written
+        self._synced, self._error = True, self._damaged
         return {"data": data, "first": not since}
 
     async def _once(self) -> str:
@@ -584,7 +598,8 @@ class MatrixChannel(Channel):
             was, info["enc"] = info["enc"], True
             return not was
         if ev.get("type") == "m.room.member":
-            c = ev.get("content") or {}
+            c = ev.get("content")
+            c = c if isinstance(c, dict) else {}
             uid = str(ev.get("state_key") or "")
             if c.get("displayname"):
                 info["names"][uid] = str(c["displayname"])
@@ -603,7 +618,7 @@ class MatrixChannel(Channel):
                 return False
             d["e2ee"] = (done + [room])[-E2EE_KEEP:]
             return True
-        if not await asyncio.to_thread(store.change, CID, note):
+        if not await asyncio.to_thread(self._save, note):  # matrix.json damaged: no notice (not one per sync)
             return
         with contextlib.suppress(ChannelError):
             await self._put_event(room, "m.room.message", {"msgtype": "m.notice", "body": E2EE_NOTICE,
@@ -862,9 +877,9 @@ class MatrixChannel(Channel):
         if size > self.caps.max_file_mb * 1024 * 1024:
             raise ChannelError(f"{path.name} is too big for Matrix ({self.caps.max_file_mb} MB at most)", "too_big")
         mime = mimetypes.guess_type(path.name)[0] or ("audio/ogg" if voice else "application/octet-stream")
-        data = await asyncio.to_thread(path.read_bytes)
-        up = await self._call("POST", "/_matrix/media/v3/upload", params={"filename": path.name}, content=data,
-                              headers={"Content-Type": mime}, timeout=300.0)
+        up = await self._call("POST", "/_matrix/media/v3/upload", params={"filename": path.name},
+                              content=net.FileBody(path, size),     # by blocks, not the whole file in memory
+                              headers={"Content-Type": mime, "Content-Length": str(size)}, timeout=300.0)
         uri = str(up.get("content_uri") or "")
         if not uri.startswith("mxc://"):
             raise ChannelError("Matrix: the upload gave no address", "no_upload_url")
@@ -1009,8 +1024,19 @@ class MatrixChannel(Channel):
         return self.place_kind == "rooms"
 
     def _space_state(self) -> dict:
+        """The "space" part of matrix.json (read only): decoded again only when the file changed (a sync looks at
+        every room of the space, each one asked for its groups and parents)."""
+        try:
+            st = os.stat(store._path(CID))                # noqa: SLF001
+            sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            sig = None
+        if sig is not None and self._space_seen is not None and self._space_seen[0] == sig:
+            return self._space_seen[1]
         sp = store.load(CID).get("space")
-        return sp if isinstance(sp, dict) else {}
+        sp = sp if isinstance(sp, dict) else {}
+        self._space_seen = (sig, sp) if sig is not None else None
+        return sp
 
     async def _set_space_state(self, key: str, fn: Any) -> None:
         def change(d: dict) -> None:

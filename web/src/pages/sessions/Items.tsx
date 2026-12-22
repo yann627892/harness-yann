@@ -2,25 +2,22 @@
 // when the log grows, see log.ts), so appending events only renders the new rows.
 import * as React from 'react'
 import { authServer as authServerOf, legacyKind, ownCostTexts } from '@/engines'
-import { useActiveEngine } from '@/lib/queries/engines'
-import { useAnsweredBy } from '@/lib/queries/sessions'
-import { AlertTriangle, Brain, FolderSearch, Check, ChevronRight, CircleAlert, Copy, FileText, GripVertical, History, Info, MessageSquarePlus, Mic, Paperclip, Pause, Pencil, Play, ScrollText, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Brain, FolderSearch, Check, ChevronRight, CircleAlert, Copy, FileText, FileX2, GripVertical, History, Info, MessageSquarePlus, Mic, MicOff, Paperclip, Pause, Pencil, Play, ScrollText, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useT, useLang, withGroups } from '@/i18n'
 import { fmtDate, fmtNumber } from '@/lib/format'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Sensitive, Spinner, Tooltip, usePresentation } from '@/components/ui'
 import { Markdown } from '@/components/ui/markdown'
-import { filePreviewUrl, fileRawUrl, fileStamp, fileThumbUrl, prefetchImage, PREVIEW_W } from '@/lib/queries/files'
+import { filePreviewUrl, fileRawUrl, fileStamp, fileThumbUrl, prefetchImage, PREVIEW_W, useAttachmentGone } from '@/lib/queries/files'
 import { Thumb } from '@/features/files/Thumb'
 import type { ChangesEvent, ClaudeModel, MessageFrom, ResultField, SentMention, ToolKind } from '@/lib/types'
 import { MessageCard, messageFrom } from './MessageCard'
 import { ChipText } from './mentions'
-import { costTip, ResultLineMenu, useCostIsBilled, useResultLine } from './resultLine'
+import { costTip, ResultFactsContext, ResultFactsProvider, ResultLineMenu, type ResultFacts } from './resultLine'
 import { isShownTask, taskStatus, type Item } from './log'
 import { TaskDetails, TaskElapsed, TaskStatusIcon, useOpenTaskLine } from './Tasks'
 import type { Seed } from './store'
 import { useOpenPreview } from './FilePreview'
-import { MediaPlayer } from '@/features/files/MediaPlayer'
 import { QuotedFile } from './QuotedFile'
 import { ChangesChip } from './ChangesChip'
 import { CutCard } from './Cut'
@@ -32,10 +29,22 @@ import { toolKind, toolLabel } from './toolLabel'
 import { McpAuthButton } from '@/features/mcp/AuthButton'
 import { artifactPaths, audioPaths, claudeArtifactFile, claudeArtifactLink, baseName, diffStats, FILE_HREF, fileHrefPath, fmtCost, fmtMs, fmtTokens, isAudio, isImage, isVideo, kindOf, lineDiff, linkifyMarkdown, mediaPaths, modelLabel, noteOf, scopeOf, quotedFile, QUOTE_BAR, relPath, relPaths, splitQuotes, toolIcon, toolName, type DiffLine } from './util'
 
+// The audio player: loaded with the first audio file a thread shows (most threads have none)
+const LazyMediaPlayer = React.lazy(() => import('@/features/files/MediaPlayer').then((m) => ({ default: m.MediaPlayer })))
+function MediaPlayer(props: React.ComponentProps<typeof LazyMediaPlayer>) {
+  return (
+    <React.Suspense fallback={<div className={cn('h-[60px] rounded-lg border bg-card', props.className)} />}>
+      <LazyMediaPlayer {...props} />
+    </React.Suspense>
+  )
+}
+
 export type ItemCtx = {
   filesRoot: string | null
   models: ClaudeModel[] | undefined
   running: boolean
+  /** false while the session itself is loading: its tasks are not judged by `running` yet */
+  known?: boolean
   tz?: string
   /** Absolute topic folder of the session and workspace root: tool cards show paths relative to them. */
   topicDir?: string | null
@@ -340,8 +349,10 @@ export function UserMessage({
   return (
     <div className={cn('group/msg relative flex flex-col items-end gap-1.5 pl-8', pending && 'opacity-70')} onContextMenu={onContextMenu} {...touch}>
       {menu}
-      {voice && <VoiceNote paths={voice === true ? [] : voice} heard={heard} pending={pending} />}
+      {/* pictures and files on top; typed text and a voice message read as ONE bubble: the text, then the recording
+          and its transcript (the order Claude gets them in) */}
       {attachments.length > 0 && <AttachmentStrip paths={attachments} />}
+      {voice && !(text && !card) && <VoiceNote paths={voice === true ? [] : voice} heard={heard} pending={pending} />}
       {text && card && <MessageCard from={card} text={text} shown={shown} />}
       {text && !card && (
         <div className="relative max-w-full rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap text-secondary-foreground [overflow-wrap:anywhere]">
@@ -365,6 +376,11 @@ export function UserMessage({
             )}
             <ChipText text={quotes.length ? rest : text} mentions={mentions} path={path} />
           </Sensitive>
+          {voice && (
+            <div className="-mr-1.5 -ml-1.5 mt-2 border-t border-foreground/10 pt-2 whitespace-normal">
+              <VoiceNote paths={voice === true ? [] : voice} heard={heard} pending={pending} bare />
+            </div>
+          )}
         </div>
       )}
       <div className="flex h-4 items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -415,13 +431,16 @@ export function UserMessage({
 }
 
 /** A voice message sent directly: the recording, then its transcript (what Claude got) - or "Transcribing…". */
-export function VoiceNote({ paths, heard, pending }: { paths: string[]; heard?: { text: string; error: string | null; stopped?: boolean }; pending?: boolean }) {
+/** `bare`: inside the bubble of the message's typed text (no bubble of its own). */
+export function VoiceNote({ paths, heard, pending, bare }: { paths: string[]; heard?: { text: string; error: string | null; stopped?: boolean }; pending?: boolean; bare?: boolean }) {
   // One bubble like a typed message: a mic button (tap = listen to the recording, again = pause) and the transcript.
   const t = useT()
   const audio = React.useRef<HTMLAudioElement>(null)
   const [track, setTrack] = React.useState(0)
   const [playing, setPlaying] = React.useState(false)
-  const src = paths[track] ? fileRawUrl(paths[track]) : undefined
+  // its recording deleted once transcribed (Settings -> Attachments): the transcript stays, without a player
+  const lost = useAttachmentGone(paths[0] ?? '', !!paths[0] && !pending)
+  const src = paths[track] && !lost ? fileRawUrl(paths[track]) : undefined
   const toggle = () => {
     const a = audio.current
     if (!a) return
@@ -429,7 +448,14 @@ export function VoiceNote({ paths, heard, pending }: { paths: string[]; heard?: 
     else a.pause()
   }
   return (
-    <div className="flex max-w-full items-start gap-2.5 rounded-2xl rounded-br-md bg-secondary py-2 pr-3.5 pl-2 text-[14px] leading-relaxed text-secondary-foreground" data-testid="voice-note">
+    <div className={cn('flex max-w-full items-start gap-2.5 text-[14px] leading-relaxed text-secondary-foreground', !bare && 'rounded-2xl rounded-br-md bg-secondary py-2 pr-3.5 pl-2')} data-testid="voice-note">
+      {lost ? (
+        <Tooltip content={t('sessions.fileExpired')}>
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground max-md:size-10 pointer-coarse:size-10" aria-label={t('sessions.fileExpired')} data-testid="voice-expired">
+            <MicOff className="size-4" />
+          </span>
+        </Tooltip>
+      ) : (
       <button
         type="button"
         onClick={toggle}
@@ -443,6 +469,7 @@ export function VoiceNote({ paths, heard, pending }: { paths: string[]; heard?: 
       >
         {playing ? <Pause className="size-3.5 fill-current" /> : <Mic className="size-4" />}
       </button>
+      )}
       {src && (
         <audio
           ref={audio}
@@ -470,8 +497,11 @@ export function VoiceNote({ paths, heard, pending }: { paths: string[]; heard?: 
           heard.stopped ? (
             <span className="text-muted-foreground">{t('voice.stoppedMsg')}</span>
           ) : (
-            <span className="text-destructive">{heard.error ? t('voice.notTranscribed', { error: heard.error }) : t('voice.noSpeech')}</span>
+            <span className="text-destructive [overflow-wrap:anywhere]">{heard.error ? t('voice.notTranscribed', { error: heard.error }) : t('voice.noSpeech')}</span>
           )
+        ) : lost ? (
+          // gone without a transcript (its turn never ended): nothing more will come
+          <span className="text-muted-foreground">{t('sessions.fileExpired')}</span>
         ) : (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
             <Spinner className="size-3" /> {t('voice.transcribingMsg')}
@@ -496,48 +526,73 @@ export function AttachmentStrip({ paths, className }: { paths: string[]; classNa
   const masked = usePresentation()
   return (
     <div className={cn('flex max-w-full flex-wrap justify-end gap-1.5', className)}>
-      {paths.map((p) =>
-        isAudio(p) ? (
-          <div key={p} data-mx-file={p} className="w-72 max-w-full">
-            <MediaPlayer path={p} kind="audio" keepAlive onOpen={() => open(p)} className="gap-2 p-3" />
-          </div>
-        ) : isImage(p) || isVideo(p) ? (
-          <button
-            key={p}
-            type="button"
-            data-mx-file={p}
-            draggable
-            onClick={() => open(p)}
-            onPointerEnter={() => prefetchMedia(p)}
-            onFocus={() => prefetchMedia(p)}
-            className="relative size-20 shrink-0 overflow-hidden rounded-lg border bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            aria-label={masked ? 'Attachment' : baseName(p)}
-          >
-            {masked ? null : <Thumb path={p} w={160} h={320} anim loading="lazy" className="size-full object-cover" />}
-            {isGif(p) && <GifBadge />}
-            {isVideo(p) && (
-              <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                <Play className="size-5 fill-white text-white" />
-              </span>
-            )}
-          </button>
-        ) : (
-          <button
-            key={p}
-            type="button"
-            data-mx-file={p}
-            draggable
-            onClick={() => open(p)}
-            className="inline-flex h-8 max-w-56 items-center gap-1.5 rounded-lg border bg-card px-2 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate">
-              <Sensitive length={8}>{baseName(p)}</Sensitive>
-            </span>
-          </button>
-        ),
-      )}
+      {/* the same file twice in a message (kept once by the server): one key each */}
+      {paths.map((p, i) => (
+        <StripItem key={`${i}:${p}`} p={p} open={open} masked={masked} />
+      ))}
     </div>
+  )
+}
+
+/** One file of a sent message; "File expired" once it is gone (Settings -> Attachments, deleted, moved). */
+function StripItem({ p, open, masked }: { p: string; open: (p: string) => void; masked: boolean }) {
+  const t = useT()
+  const media = isImage(p) || isVideo(p)
+  if (useAttachmentGone(p))
+    return media ? (
+      <div
+        data-testid="attachment-expired"
+        title={masked ? undefined : baseName(p)}
+        className="flex size-20 shrink-0 flex-col items-center justify-center gap-1 rounded-lg border border-dashed bg-muted px-1 text-center text-[10px] leading-tight text-muted-foreground"
+      >
+        <FileX2 className="size-4" />
+        {t('sessions.fileExpired')}
+      </div>
+    ) : (
+      <span data-testid="attachment-expired" className="inline-flex h-8 max-w-64 items-center gap-1.5 rounded-lg border border-dashed px-2 text-xs text-muted-foreground">
+        <FileX2 className="size-3.5 shrink-0" />
+        <span className="truncate">
+          <Sensitive length={8}>{baseName(p)}</Sensitive>
+        </span>
+        <span className="shrink-0">· {t('sessions.fileExpired')}</span>
+      </span>
+    )
+  return isAudio(p) ? (
+    <div data-mx-file={p} className="w-72 max-w-full">
+      <MediaPlayer path={p} kind="audio" keepAlive onOpen={() => open(p)} className="gap-2 p-3" />
+    </div>
+  ) : media ? (
+    <button
+      type="button"
+      data-mx-file={p}
+      draggable
+      onClick={() => open(p)}
+      onPointerEnter={() => prefetchMedia(p)}
+      onFocus={() => prefetchMedia(p)}
+      className="relative size-20 shrink-0 overflow-hidden rounded-lg border bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      aria-label={masked ? 'Attachment' : baseName(p)}
+    >
+      {masked ? null : <Thumb path={p} w={160} h={320} anim loading="lazy" className="size-full object-cover" />}
+      {isGif(p) && <GifBadge />}
+      {isVideo(p) && (
+        <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+          <Play className="size-5 fill-white text-white" />
+        </span>
+      )}
+    </button>
+  ) : (
+    <button
+      type="button"
+      data-mx-file={p}
+      draggable
+      onClick={() => open(p)}
+      className="inline-flex h-8 max-w-56 items-center gap-1.5 rounded-lg border bg-card px-2 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+    >
+      <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="truncate">
+        <Sensitive length={8}>{baseName(p)}</Sensitive>
+      </span>
+    </button>
   )
 }
 
@@ -732,10 +787,10 @@ function ToolCard({ item, live }: { item: Extract<Item, { kind: 'tool' }>; live:
   const [open, setOpen] = useCardOpen(use.id)
   const kind = kindOf(use)
   const Icon = toolIcon(use.name, kind)
-  const { running } = React.useContext(ItemContext)
+  const { running, known } = React.useContext(ItemContext)
   // A sub-agent or a background command: its own state, not its tool result ("launched" comes back at once).
   const task = isShownTask(item.task) ? item.task : undefined
-  const status = task ? taskStatus(task, running) : null
+  const status = task ? taskStatus(task, known === false ? undefined : running) : null
   const pendingNow = status ? status === 'running' : !result && live
   const err = status ? status === 'failed' : result?.is_error
   const root = React.useRef<HTMLDivElement>(null)
@@ -743,8 +798,9 @@ function ToolCard({ item, live }: { item: Extract<Item, { kind: 'tool' }>; live:
   const input = (use.input && typeof use.input === 'object' ? use.input : {}) as Record<string, unknown>
   // A long Write comes clipped: the server sends the file's real line count.
   const writeLines = kind === 'write' ? (use.input_lines?.content ?? (typeof input.content === 'string' ? input.content.split('\n').length : 0)) : 0
-  const diff = React.useMemo(() => (open || kind === 'edit' || kind === 'write' ? toolDiff(use.name, input, writeLines, false, kind) : null), [open, use.name, kind, input, writeLines])
-  const stats = diff ? (kind === 'write' ? { add: writeLines, del: 0 } : diffStats(diff)) : null
+  // an Edit's +/- counts need its diff; a Write's are its line count: its diff is built only when opened
+  const diff = React.useMemo(() => (open || kind === 'edit' ? toolDiff(use.name, input, writeLines, false, kind) : null), [open, use.name, kind, input, writeLines])
+  const stats = kind === 'write' ? { add: writeLines, del: 0 } : diff ? diffStats(diff) : null
   const authServer = authServerOf(use)
   const name = toolName(use.name, kind, use.server)
   const { topicDir = null, wsRoot = null, path: sessionPath } = React.useContext(ItemContext)
@@ -1024,16 +1080,26 @@ function LoneChanges({ ev }: { ev: ChangesEvent }) {
   ) : null
 }
 
-function ResultRow({ ev, ms, changes, stopped }: { ev: Extract<Item, { kind: 'result' }>['ev']; ms?: number; changes?: ChangesEvent; stopped?: boolean }) {
+type ResultRowProps = { ev: Extract<Item, { kind: 'result' }>['ev']; ms?: number; changes?: ChangesEvent; stopped?: boolean }
+
+/** A session column provides the facts once (ResultFactsProvider); elsewhere (previews) the row reads them itself. */
+function ResultRow(props: ResultRowProps) {
+  const facts = React.useContext(ResultFactsContext)
+  if (facts) return <ResultLine {...props} facts={facts} />
+  return (
+    <ResultFactsProvider>
+      <ResultFactsContext.Consumer>{(f) => f && <ResultLine {...props} facts={f} />}</ResultFactsContext.Consumer>
+    </ResultFactsProvider>
+  )
+}
+
+function ResultLine({ ev, ms, changes, stopped, facts }: ResultRowProps & { facts: ResultFacts }) {
   const took = ms ?? ev.duration_ms
   const t = useT()
   const lang = useLang()
   const { models, sid } = React.useContext(ItemContext)
-  const { hidden } = useResultLine()
-  const billed = useCostIsBilled()
-  const active = useActiveEngine().id
-  const answered = useAnsweredBy(sid)
-  const ownCost = ownCostTexts(ev.engine || answered || active) // the engine of this answer (older lines: the session's last, else Harness's)
+  const { hidden, billed } = facts
+  const ownCost = ownCostTexts(ev.engine || facts.engine) // the engine of this answer (older lines: the session's last, else Harness's)
   const [details, setDetails] = React.useState(false)
   const show = (f: ResultField) => !hidden.includes(f)
   const u = ev.usage

@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from maxxing.engines import contract, helper, mcp_bridge, skills
+from maxxing.engines import contract, helper, mcp_bridge, pricelist, skills
 
 ID, LABEL = "codex", "Codex"
 SUBSCRIPTION = {"id": "chatgpt", "label": "ChatGPT subscription", "quota": "chatgpt", "url": "https://chatgpt.com"}
@@ -48,7 +48,7 @@ CAPS: dict = {
     "vendor": "OpenAI", "status": "beta", "rules": "sandbox", "auth": ["subscription", "api_key"], "resume": True, "steer": True,
     "inject": False, "aside": False, "plan_mode": False, "approvals": False, "modes": ["bypass", "sandbox"],
     "sandbox": "harness", "memory": "injected", "skills": True, "mcp": True, "cost": "estimated", "quotas":
-    False, "effort": ["low", "medium", "high", "xhigh"], "models": "default", "images": False, "thinking": True,
+    True, "effort": ["low", "medium", "high", "xhigh"], "models": "default", "images": False, "thinking": True,
     "agents": True, "oneshot": True, "via": ["openrouter"],
     "subagents": False, "ask_user": False, "voice": True,
 }
@@ -56,6 +56,8 @@ FORWARDED_ENV = ("MAXXING_CODEX_BIN", "FAKE_CODEX_DIR")   # what the runner unit
 PIN = "0.172.0"                      # the Codex version Harness was tested with (bump: docs/dev/ENGINES.md)
 ADAPTER_VERSION = "3"
 COST_KIND = "estimated"              # Codex says tokens, not dollars: priced at list prices (none when unpriced)
+LIST_PRICES = True                   # its results carry this turn's own tokens: Harness may price them at OpenAI's list
+                                     # prices (model_prices.py) when its own price list is out of reach or lacks the model
 DEFAULT_MODEL = ""                   # "" = Codex's own default for the account (its catalogue's first model)
 WINDOW = 272_000                     # when neither Codex nor its catalogue says
 
@@ -151,7 +153,7 @@ def limits(now: float | None = None) -> dict | None:
         out.append({"minutes": mins, "pct": 0.0 if gone else min(max(round(pct, 1), 0.0), 100.0),
                     "resets_at": None if gone else reset})
     plan = d.get("plan") if isinstance(d.get("plan"), str) else ""
-    return {"windows": out, "plan": plan, "seen_at": d.get("at")} if out else None
+    return {"windows": out, "plan": plan, "seen_at": _finite(d.get("at"))} if out else None
 
 
 RUST = {("linux", "x64"): "x86_64-unknown-linux-musl", ("linux", "arm64"): "aarch64-unknown-linux-musl",
@@ -357,8 +359,8 @@ def _when(ev: dict) -> float | None:
         if isinstance(ts, (int, float)) and not isinstance(ts, bool):
             return float(ts) if math.isfinite(ts) else None   # Infinity / NaN: no time
         if isinstance(ts, str) and ts:
-            import datetime
-            return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+            from maxxing import workspace_time
+            return workspace_time.to_ts(ts, workspace_time.UTC)     # an engine's stamp: no offset = UTC
     except (ValueError, OverflowError):
         pass
     return None
@@ -765,8 +767,9 @@ def _prices() -> dict[str, dict]:
         hit = json.loads(f.read_text())
         if not isinstance(hit, dict) or not isinstance(hit.get("models") or {}, dict):
             raise ValueError("damaged prices cache")
+        hit["models"] = _valid_prices(hit.get("models") or {})
         if time.time() - float(hit.get("at") or 0) < PRICES_MAX_AGE:
-            return hit.get("models") or {}
+            return hit["models"]
     except (OSError, ValueError, TypeError):       # missing, truncated, rewritten as a list...: fetched again
         hit = {}
     if time.time() - _prices_failed["at"] < PRICES_RETRY_S:    # the catalogue did not answer: never once per event
@@ -786,14 +789,10 @@ def _prices() -> dict[str, dict]:
         p = m.get("pricing") if isinstance(m, dict) else None
         if not isinstance(p, dict):       # missing, null or odd ("free"): no list price
             continue
-        try:
-            row = {"prompt": float(p.get("prompt") or 0), "completion": float(p.get("completion") or 0),
-                   "cache_read": float(p.get("input_cache_read") or p.get("prompt") or 0)}
-            if min(row.values()) < 0:      # "-1" = no fixed price (a router: openrouter/auto)
-                continue
+        row = _price_row({"prompt": p.get("prompt") or 0, "completion": p.get("completion") or 0,
+                          "cache_read": p.get("input_cache_read") or p.get("prompt") or 0})
+        if row and "id" in m:              # "-1" = no fixed price (a router: openrouter/auto), NaN, inf: left out
             got[str(m["id"])] = row
-        except (KeyError, TypeError, ValueError):
-            continue
     if not got:                            # an empty answer: the last list stays, asked again in PRICES_RETRY_S
         _prices_failed["at"] = time.time()
         return hit.get("models") or {}
@@ -803,6 +802,20 @@ def _prices() -> dict[str, dict]:
     except OSError:
         pass
     return got
+
+
+def _price_row(p: object) -> dict | None:
+    """{prompt, completion, cache_read} as finite prices >= 0 (pricelist's rule); None for anything else (NaN, inf,
+    a boolean, a negative price, a row edited by hand): such a price would never let a budget stop a turn."""
+    try:
+        return {k: pricelist._price(p[k]) for k in ("prompt", "completion", "cache_read")}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _valid_prices(models: dict) -> dict[str, dict]:
+    """The rows of a kept prices.json that are prices; the others left out."""
+    return {str(k): row for k, r in models.items() if (row := _price_row(r))}
 
 
 def cost_of(model: str, usage: dict, table: dict | None = None) -> float:

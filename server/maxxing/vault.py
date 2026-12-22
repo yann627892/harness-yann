@@ -64,9 +64,19 @@ def check_name(name: str) -> None:
         raise VaultError(f"{name} is a reserved environment variable", "reserved_name")
 
 
+# Public markers that only tell the kind of a key (most specific first: a short sk-proj- key must not fall back to sk-).
+PUBLIC_PREFIXES = ("sk-ant-", "sk-or-", "sk-proj-", "sk-", "ghp_", "github_pat_", "gho_", "glpat-", "xoxb-", "xoxp-",
+                   "AKIA", "AIza", "hf_", "r8_", "pk_live_", "sk_live_", "rk_live_", "whsec_")
+MIN_PRIVATE_CHARS = 12
+
+
 def preview(value: str) -> str:
-    """First 4 characters + '…' (only '…' for short values, which 4 characters would half reveal)."""
-    return (value[:4] + "…") if len(value) >= 8 else "…"
+    """What the list shows of a value: its public kind marker ("sk-proj-…") when it has one and enough characters
+    after it, else only "…". Never a slice of the value itself (the first letters of a password are part of it)."""
+    for prefix in PUBLIC_PREFIXES:
+        if value.startswith(prefix):
+            return prefix + "…" if len(value) >= len(prefix) + MIN_PRIVATE_CHARS else "…"
+    return "…"
 
 
 def check_topics(topics: Any) -> list[str]:
@@ -175,6 +185,14 @@ def record_check(name: str, command: str, ok: bool, out: str, at: float) -> bool
     return True
 
 
+def connection_ref(name: str) -> str:
+    """A public vault name and independent revision, never derived from its value."""
+    entry = _vault().get(name) if name else None
+    if not entry or not in_scope(entry, ""):
+        return ""
+    return name + ("@" + entry["revision"] if entry.get("revision") else "")
+
+
 def get(name: str) -> str | None:
     e = _vault().get(name)
     return e["value"] if e else None
@@ -236,6 +254,9 @@ def put(name: str, value: str | None = None, note: str | None = None, expose: bo
                 raise VaultError("value must be text without a null byte", "invalid_value")
             if value != cur.get("value") and isinstance(cur.get("check"), dict):   # its last result was the old value's
                 cur["check"] = {"command": cur["check"].get("command")}
+            if value != cur.get("value"):
+                import uuid
+                cur["revision"] = uuid.uuid4().hex[:12]
             cur["value"] = value
         if not cur.get("value"):
             raise VaultError("a new secret needs a value", "value_required")
