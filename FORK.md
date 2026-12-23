@@ -19,6 +19,7 @@ Branches: `stable` and `gateway-providers` are the same commit (the server updat
 | Run a command on a server from the Infra page | `POST /api/infra/exec`; **Run a command** | `server/maxxing/api/infra.py`, `web/src/features/infra/RunCommand.tsx`, `InfraPage.tsx` |
 | OVHcloud as an Infra source: domains with expiry/auto-renew and DNS zone records | Settings -> Keys -> OVHcloud (`OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY`, optional `OVH_ENDPOINT`); Infra page | `server/maxxing/infra/platforms.py` (`ovh`), `web/src/features/infra/{shared,places}.tsx` |
 | Docker image update indicator (read-only, never pulls or restarts) | Infra -> a server's details: images to update, or up to date | `server/maxxing/infra/{probe,images,build}.py`, `web/src/features/infra/{InfraPage,shared}.tsx` |
+| AllModels provider (abliterated models over its OpenAI-compatible router) for Maxxing Code and OpenCode | Settings -> Providers -> AllModels (`ALLMODELS_API_KEY`); Engine favourites; `providers.allmodels` in Maxxing Code settings / OpenCode config | `server/maxxing/providers.py` (`allmodels`, `allmodels_models`), `engines/maxxing_code.py` (`allmodels_provider`, `settings_of`), `engines/opencode.py` (`allmodels_provider`, `config_for`, `models`) |
 
 State: `config.json` `gateways = {id: {provider, base_url, models}}` + `secrets.json`
 `gateway_key_<id>`; `config.json` `suggestions`. An older install's single gateway (`config.gateway`,

@@ -55,7 +55,8 @@ PROTOCOL = 2
 # key providers it accepts (providers.KEY_PROVIDERS): every API key it can use and Harness lists
 PROVIDERS = ("openrouter", "anthropic", "openai", "gemini", "mistral", "xai", "alibaba", "moonshotai", "deepseek",
              "kimi-code-plan-global", "alibaba-coding-plan", "groq", "cerebras", "togetherai", "fireworks-ai",
-             "deepinfra", "nvidia", "zai", "zai-coding-plan", "minimax", "minimax-coding-plan", "opencode", "opencode-go")
+             "deepinfra", "nvidia", "zai", "zai-coding-plan", "minimax", "minimax-coding-plan", "opencode",
+             "opencode-go", "allmodels")
 CAPS: dict = {
     "vendor": "open source (MIT)", "status": "beta", "rules": "native", "auth": ["api_key"], "resume": True,
     "steer": True, "inject": True, "aside": True, "plan_mode": True, "approvals": True,
@@ -80,7 +81,13 @@ API_DOMAINS = ["openrouter.ai", "api.anthropic.com", "api.openai.com", "generati
                "api.mistral.ai", "api.x.ai", "dashscope-intl.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com",
                "api.moonshot.ai", "api.deepseek.com", "api.kimi.ai", "api.groq.com", "api.cerebras.ai",
                "api.together.xyz", "api.fireworks.ai", "api.deepinfra.com", "integrate.api.nvidia.com", "api.z.ai",
-               "api.minimax.io", "opencode.ai", "models.dev"]
+               "api.minimax.io", "opencode.ai", "api.allmodels.io", "models.dev"]
+# AllModels is not in models.dev: its provider block is written in settings.json (OpenAI Chat Completions at its
+# OpenAI address, the key Harness gives the turn). Its models' context is 524k at least: a safe value for all of them.
+ALLMODELS = "allmodels"
+ALLMODELS_URL = "https://api.allmodels.io/oai"
+ALLMODELS_KEY_ENV = "ALLMODELS_API_KEY"
+ALLMODELS_CONTEXT = 524_288
 NOTE = ["Harness's deny rules are written to its settings and applied by it in every mode; an agent's own rules "
         "(checked before each tool call) are refused.",
         "It is updated by `maxxing-code update` on the server, not by Harness."]
@@ -218,10 +225,19 @@ def _natives(rules: list) -> list[str]:
     return out
 
 
+def allmodels_provider(model: str) -> dict:
+    """Maxxing Code's provider block for AllModels: `provider/model` (the model id itself holds a `provider/model`
+    path, as AllModels names it), Chat Completions on its OpenAI address, the key Harness exposes to the turn."""
+    mid = model.split("/", 1)[1] if "/" in model else model
+    return {"name": "AllModels", "protocol": "openai-chat", "baseURL": ALLMODELS_URL,
+            "models": [mid] if mid else [], "context": ALLMODELS_CONTEXT, "apiKeyEnv": ALLMODELS_KEY_ENV}
+
+
 def settings_of(spec) -> dict:
     """The settings.json Harness writes into the thread's home before a message: the deny rules, and what passes
     without asking (the turn's pre-allowed tools, a topic's "Always allow"; a rule it cannot write still asks). A
-    plan-mode turn gets no allow rule: they come before its mode, which refuses every change."""
+    plan-mode turn gets no allow rule: they come before its mode, which refuses every change. AllModels (when its key
+    is selected or the turn runs on it) gets its provider block: Maxxing Code does not know it from models.dev."""
     out: dict = {"permissions": {"deny": _natives([*spec.tools_off, *spec.policy.deny])}}
     allow = [] if spec.mode == "plan" else _natives([*spec.tools_free, *spec.policy.allow])
     if allow:
@@ -229,6 +245,14 @@ def settings_of(spec) -> dict:
     shell_ruled = any(R.parse(str(r))[0] == "shell" for r in [*spec.tools_off, *spec.policy.deny])
     if not spec.ephemeral and not shell_ruled:
         out["trustedFolders"] = [str(Path(spec.cwd).resolve())]
+    model = str(spec.model or "").strip()
+    try:
+        from maxxing import config, providers
+        if model.startswith(ALLMODELS + "/") or providers.connected(config.load_config(), ALLMODELS):
+            out["providers"] = {ALLMODELS: allmodels_provider(model)}
+    except Exception:  # noqa: BLE001 - a settings file that cannot read the config still runs the turn
+        if model.startswith(ALLMODELS + "/"):
+            out["providers"] = {ALLMODELS: allmodels_provider(model)}
     return out
 
 

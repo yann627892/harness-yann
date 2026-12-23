@@ -324,7 +324,7 @@ def test_engines_api_and_cli(client, oc, capsys, tmp_path, monkeypatch):
                                                "moonshotai", "deepseek", "kimi-code-plan-global",
                                                "alibaba-coding-plan", "groq", "cerebras", "togetherai", "fireworks-ai",
                                                "deepinfra", "nvidia", "zai", "zai-coding-plan", "minimax",
-                                               "minimax-coding-plan", "opencode", "opencode-go"}
+                                               "minimax-coding-plan", "opencode", "opencode-go", "allmodels"}
     r = client.put("/api/engines", json={"engine": "opencode"})
     assert r.status_code == 409 and r.json()["error"] == "not_ready"           # never to an engine that cannot answer
     assert client.put("/api/engines", json={"engine": "codex"}).status_code == 409   # not installed

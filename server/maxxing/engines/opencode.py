@@ -41,7 +41,8 @@ ID, LABEL = "opencode", "OpenCode"
 # key providers it accepts (providers.KEY_PROVIDERS): their ids are the ones OpenCode knows them by
 PROVIDERS = ("openrouter", "anthropic", "openai", "mistral", "xai", "alibaba", "moonshotai", "deepseek",
              "kimi-code-plan-global", "alibaba-coding-plan", "groq", "cerebras", "togetherai", "fireworks-ai",
-             "deepinfra", "nvidia", "zai", "zai-coding-plan", "minimax", "minimax-coding-plan", "opencode", "opencode-go")
+             "deepinfra", "nvidia", "zai", "zai-coding-plan", "minimax", "minimax-coding-plan", "opencode",
+             "opencode-go", "allmodels")
 CREDENTIAL_ENV = ("OPENCODE_API_KEY",)                # its own sign-in variable: no other engine gets it
 # What Harness supports with this engine today (the keys: engines/__init__.py; docs/dev/ENGINES.md section 3)
 CAPS: dict = {
@@ -87,7 +88,24 @@ API_DOMAINS = ["openrouter.ai", "api.anthropic.com", "api.openai.com", "api.mist
                "dashscope-intl.aliyuncs.com", "api.moonshot.ai", "api.deepseek.com",
                "api.kimi.ai", "coding-intl.dashscope.aliyuncs.com", "api.groq.com", "api.cerebras.ai", "api.together.xyz",
                "api.fireworks.ai", "api.deepinfra.com", "integrate.api.nvidia.com", "api.z.ai", "api.minimax.io",
-               "models.dev", "opencode.ai"]
+               "models.dev", "opencode.ai", "api.allmodels.io"]
+# AllModels: an OpenAI-compatible router OpenCode does not know from models.dev. Its provider block is written in the
+# config of a turn that runs on it (Chat Completions, the key Harness exposes as ALLMODELS_API_KEY); 524k is the
+# smallest context among its models, 32k the safest output limit.
+ALLMODELS = "allmodels"
+ALLMODELS_URL = "https://api.allmodels.io/oai"
+ALLMODELS_KEY_ENV = "ALLMODELS_API_KEY"
+
+
+def allmodels_provider(model: str) -> dict:
+    """OpenCode's provider block for AllModels (base URL, key from the environment, the model and its limits)."""
+    mid = model.split("/", 1)[1] if "/" in model else model
+    out: dict = {"npm": "@ai-sdk/openai-compatible", "name": "AllModels",
+                 "options": {"baseURL": ALLMODELS_URL, "apiKey": "{env:ALLMODELS_API_KEY}"},
+                 "models": {}}
+    if mid:
+        out["models"][mid] = {"limit": {"context": 524_288, "output": 32_768}}
+    return out
 
 def home() -> Path:
     from maxxing import config
@@ -195,6 +213,9 @@ def config_for(run: "helper.Run") -> dict:
         cfg["permissions"] = permissions
     if servers:
         cfg["mcp"] = {"servers": servers}
+    model = model_of(spec)
+    if model.startswith(ALLMODELS + "/"):
+        cfg["provider"] = {ALLMODELS: allmodels_provider(model)}
     return cfg
 
 
@@ -332,7 +353,7 @@ PROVIDER_KEYS = {"openrouter": ["OPENROUTER_API_KEY"], "anthropic": ["ANTHROPIC_
                  "cerebras": ["CEREBRAS_API_KEY"], "deepinfra": ["DEEPINFRA_API_KEY"], "nvidia": ["NVIDIA_API_KEY"],
                  "zai": ["ZHIPU_API_KEY"], "zai-coding-plan": ["ZHIPU_API_KEY"], "minimax": ["MINIMAX_API_KEY"],
                  "minimax-coding-plan": ["MINIMAX_API_KEY"], "opencode": ["OPENCODE_API_KEY"],
-                 "opencode-go": ["OPENCODE_API_KEY"]}
+                 "opencode-go": ["OPENCODE_API_KEY"], "allmodels": ["ALLMODELS_API_KEY"]}
 _models: dict = {"at": 0.0, "list": []}
 
 
@@ -353,6 +374,12 @@ def models(max_age_s: float = 3600) -> list[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     got = sorted({ln.strip() for ln in out.splitlines() if re.fullmatch(r"[\w.-]+/\S+", ln.strip())})
+    try:                                                     # AllModels is not in models.dev: its public catalogue
+        from maxxing import config, providers
+        if providers.connected(config.load_config(), ALLMODELS):
+            got = sorted(set(got) | {m["id"] for m in providers.catalog(ALLMODELS)})
+    except Exception:  # noqa: BLE001 - its list is a bonus, never why OpenCode is missing
+        pass
     if got:
         _models.update(at=time.time(), list=got)
     return got

@@ -89,6 +89,10 @@ KEY_PROVIDERS: list[dict] = [
      "openai": "https://opencode.ai/inference/openai/v1", "catalog": "models.dev", "url": "https://opencode.ai/auth"},
     {"id": "opencode-go", "label": "OpenCode Go", "kind": "key", "plan": True, "env": "OPENCODE_API_KEY", "quota": "",
      "openai": "https://opencode.ai/inference/go/openai/v1", "catalog": "models.dev", "url": "https://opencode.ai/auth"},
+    # AllModels: an OpenAI-compatible router of abliterated models (no Anthropic API, no models.dev entry)
+    {"id": "allmodels", "label": "AllModels", "kind": "key", "env": "ALLMODELS_API_KEY", "quota": "",
+     "openai": "https://api.allmodels.io/oai", "catalog": "https://api.allmodels.io/oai/models",
+     "url": "https://dash.allmodels.io"},
     {"id": "github-copilot", "label": "GitHub Copilot plan", "kind": "key", "plan": True,
      "env": "COPILOT_GITHUB_TOKEN", "quota": "", "catalog": "models.dev",
      "url": "https://github.com/settings/personal-access-tokens/new"},
@@ -416,3 +420,39 @@ def catalog(pid: str, max_age_s: float = 3600) -> list[dict]:
         return old
     _cache["catalog:" + pid] = (time.time(), {"list": got})
     return got
+
+
+_allmodels: dict = {"at": 0.0, "models": {}}
+
+
+def allmodels_models(max_age_s: float = 3600) -> dict[str, dict]:
+    """AllModels' public catalogue (GET /oai/models, OpenAI format): {model id: {context?, output?}} in tokens.
+    Cached an hour; the last good reading when the site is unreachable ({} before the first one). A helper reads it
+    only in the server process; the agent helpers keep a default context and the model of the turn."""
+    now = time.time()
+    if _allmodels["models"] and now - _allmodels["at"] < max_age_s:
+        return {k: dict(v) for k, v in _allmodels["models"].items()}
+    failed = _cache.get("allmodels-failed")
+    if failed and now - failed[0] < CATALOG_RETRY_S:
+        return {k: dict(v) for k, v in _allmodels["models"].items()}
+    out: dict[str, dict] = {}
+    try:
+        req = urllib.request.Request(f"{get('allmodels')['openai']}/models", headers={"User-Agent": "harness"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = (json.loads(r.read()) or {}).get("data") or []
+    except Exception:  # noqa: BLE001 - offline: keep the previous reading
+        _cache["allmodels-failed"] = (now, None)
+        return {k: dict(v) for k, v in _allmodels["models"].items()}
+    _cache.pop("allmodels-failed", None)
+    for m in data if isinstance(data, list) else []:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            continue
+        lim: dict[str, int] = {}
+        for src, key in (("context_length", "context"), ("max_completion_tokens", "output")):
+            v = m.get(src)
+            if isinstance(v, int) and 0 < v < 100_000_000:
+                lim[key] = v
+        out[m["id"]] = lim
+    if out:
+        _allmodels.update(at=now, models=out)
+    return {k: dict(v) for k, v in (_allmodels["models"] or out).items()}

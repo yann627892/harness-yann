@@ -44,7 +44,7 @@ application keeps the upstream attribution in About and the Harness Maxxing name
 
 ## Changes
 
-Five features are kept on top of upstream, merged with every upstream release (see `FORK.md` for the files,
+Six features are kept on top of upstream, merged with every upstream release (see `FORK.md` for the files,
 the invariants and the merge checklist).
 
 **Several LLM gateways at once.** An Anthropic-compatible endpoint can be connected beside a subscription token
@@ -82,6 +82,10 @@ account (Settings -> Keys -> OVHcloud); `server/maxxing/infra/platforms.py`, `we
 
 **Docker image updates in Infra (read-only).** Per server, the images whose registry has a newer tag than the
 running container, or up to date; `server/maxxing/infra/{probe,images,build}.py`, `web/src/features/infra/…`.
+
+**AllModels provider.** AllModels (allmodels.io) is an OpenAI-compatible router of abliterated models, offered as a
+key provider for the Maxxing Code and OpenCode engines (`ALLMODELS_API_KEY`, base `https://api.allmodels.io/oai`);
+`server/maxxing/providers.py`, `server/maxxing/engines/{maxxing_code,opencode}.py`.
 
 Documentation, tests and the built UI (`web/dist`, committed as upstream does) are updated with them:
 `docs/dev/API.md`, `docs/dev/INTERNALS.md`, `docs/user/04-sessions.md`, `docs/user/11-settings-and-keys.md`,

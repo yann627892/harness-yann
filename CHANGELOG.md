@@ -94,6 +94,9 @@ Fixed:
 - **Run a command** on a server from the Infra page, with its exit code, output and duration.
 - **OVHcloud domains** in Infra: expiry, auto-renew and DNS zone records.
 - **Docker image updates** per server in Infra, read-only.
+- **AllModels** as a key provider for Maxxing Code and OpenCode: its abliterated models (DeepSeek V4.1 Flash, GLM 5.3,
+  Qwen3.8...) run through its OpenAI-compatible router (`https://api.allmodels.io/oai`) with an `ALLMODELS_API_KEY`
+  key chosen in Settings -> Providers, and its catalogue is listed with the other favourites.
 
 ## 2.3.0 - 2026-12-18
 
