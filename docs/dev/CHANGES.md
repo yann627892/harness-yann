@@ -20,6 +20,16 @@ shown in the product. Newest first, same version headings as `CHANGELOG.md`.
   (`web/mock/server.mjs`) answers `/api/sessions/:id/suggestions` for Jarvis's session (`MOCK_SUGGESTIONS` changes the
   text) and gives that session `turns: 2`, so the chip can be checked without a model call.
 
+- AllModels provider (`providers.KEY_PROVIDERS` entry `allmodels`: `ALLMODELS_API_KEY`, OpenAI base
+  `https://api.allmodels.io/oai`, catalogue `https://api.allmodels.io/oai/models`; helper `providers.allmodels_models()`
+  reads context/output limits, cached an hour with the `CATALOG_RETRY_S` back-off). It has no Anthropic Messages API,
+  so it is not a Claude Code gateway (a `/v1/messages` probe answers 404). Engines: `maxxing-code` and `opencode`
+  list it in `PROVIDERS`/`API_DOMAINS`; Maxxing Code's `settings_of()` writes `providers.allmodels`
+  (`protocol: openai-chat`, `baseURL`, `apiKeyEnv: ALLMODELS_API_KEY`, the model of the turn, context 524288) when
+  the turn runs on it or its key is selected; OpenCode's `config_for()` writes its `@ai-sdk/openai-compatible`
+  provider block the same way and `models()` adds its catalogue when its key is selected. Tests:
+  `server/tests/test_allmodels.py`.
+
 ## 2.4.0 - 2026-12-21
 
 - `claude_models.CHECK_EVERY_S` 24 h -> 1 h; its loop also keeps `<state>/engines/prices.json` fresh (`pricelist.table`,
